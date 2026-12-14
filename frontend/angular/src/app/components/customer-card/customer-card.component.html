@@ -1,39 +1,25 @@
-<p-card [style]="{width: '316px'}" styleClass="p-card-shadow text-center">
-  <ng-template pTemplate="header">
+<p-card class="customer-card text-center" data-testid="customer-card">
+  <ng-template #header>
     <div>
-      <img class="border-round-top cover"
+      <img class="border-round-top cover w-full"
            height="120"
-           alt="Card"
-           src="https://images.unsplash.com/photo-1612865547334-09cb8cb455da?ixid=MXwxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHw%3D&ixlib=rb-1.2.1&auto=format&fit=crop&w=634&q=80"
-      >
+           alt=""
+           src="https://images.unsplash.com/photo-1612865547334-09cb8cb455da?ixid=MXwxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHw%3D&ixlib=rb-1.2.1&auto=format&fit=crop&w=634&q=80">
     </div>
     <div class="flex justify-content-center" style="margin-top: -50px">
-      <img
-        class="customer-avatar"
-        [src]="customerImage"
-      >
+      <img class="customer-avatar" [src]="customerImage()" [alt]="customer().name">
     </div>
   </ng-template>
-  <ng-template pTemplate="content">
-    <p-badge
-      [value]="'' + (customerIndex + 1)"
-    ></p-badge>
-    <h2>{{customer.name}}</h2>
-    <p class="text-gray-600">{{customer.email}}</p>
-    <p class="text-gray-600">{{customer.age}} | {{customer.gender}}</p>
-  </ng-template>
-  <ng-template pTemplate="footer">
-    <button
-      pButton
-      label="Update"
-      class="p-button-secondary p-button-outlined p-button-rounded"
-      (click)="onUpdate()"
-    ></button>
-    <button
-      pButton
-      label="Delete"
-      class="p-button-danger p-button-outlined p-button-rounded ml-3"
-      (click)="onDelete()"
-    ></button>
+  <p-badge [value]="'' + (customerIndex() + 1)" />
+  <h2>{{ customer().name }}</h2>
+  <p class="text-gray-600">{{ customer().email }}</p>
+  <p class="text-gray-600">{{ customer().age }} | {{ customer().gender }}</p>
+  <ng-template #footer>
+    <div class="flex justify-content-center gap-3">
+      <p-button label="Update" severity="secondary" [outlined]="true" [rounded]="true"
+                (onClick)="update.emit(customer())" />
+      <p-button label="Delete" severity="danger" [outlined]="true" [rounded]="true"
+                (onClick)="delete.emit(customer())" />
+    </div>
   </ng-template>
 </p-card>

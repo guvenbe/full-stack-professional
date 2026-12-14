@@ -1,6 +1,7 @@
 package com.amigoscode.exception;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -50,6 +51,28 @@ public class DefaultExceptionHandler {
         );
 
         return new ResponseEntity<>(apiError, HttpStatus.UNAUTHORIZED);
+    }
+
+    /**
+     * Optimistic locking: someone else updated the row since we read it
+     * (version mismatch). Thrown by the JDBC DAO and, for JPA, by Hibernate
+     * (ObjectOptimisticLockingFailureException is a subclass). The client should
+     * re-read and retry, so 409 Conflict is the right status.
+     * DuplicateResourceException is also a conflict; without this handler the
+     * catch-all below would turn it into a 500.
+     */
+    @ExceptionHandler({OptimisticLockingFailureException.class, DuplicateResourceException.class})
+    public ResponseEntity<ApiError> handleConflict(RuntimeException e,
+                                                   HttpServletRequest request) {
+        ApiError apiError = new ApiError(
+                request.getRequestURI(),
+                e instanceof OptimisticLockingFailureException
+                        ? "customer was modified concurrently, please reload and retry"
+                        : e.getMessage(),
+                HttpStatus.CONFLICT.value(),
+                LocalDateTime.now()
+        );
+        return new ResponseEntity<>(apiError, HttpStatus.CONFLICT);
     }
 
     @ExceptionHandler(Exception.class)

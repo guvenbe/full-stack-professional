@@ -5,7 +5,6 @@ import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.userdetails.UserDetails;
 
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
@@ -65,6 +64,15 @@ public class Customer implements UserDetails {
             unique = true
     )
     private String profileImageId;
+
+    /**
+     * Optimistic locking. JPA increments it and adds "WHERE version = ?" on every
+     * update; the JDBC DAO does the same by hand. Deliberately NOT part of
+     * equals/hashCode: two snapshots of the same customer data are still equal.
+     */
+    @Version
+    @Column(nullable = false)
+    private Integer version;
 
     public Customer() {
     }
@@ -154,6 +162,14 @@ public class Customer implements UserDetails {
         this.profileImageId = profileImageId;
     }
 
+    public Integer getVersion() {
+        return version;
+    }
+
+    public void setVersion(Integer version) {
+        this.version = version;
+    }
+
     @Override
     public Collection<? extends GrantedAuthority> getAuthorities() {
         return List.of(new SimpleGrantedAuthority("ROLE_USER"));
@@ -210,8 +226,8 @@ public class Customer implements UserDetails {
                 ", email='" + email + '\'' +
                 ", age=" + age +
                 ", gender=" + gender +
-                ", password='" + password + '\'' +
                 ", profileImageId='" + profileImageId + '\'' +
+                ", version=" + version +
                 '}';
     }
 }

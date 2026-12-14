@@ -1,0 +1,1085 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 4: Testing the backend · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Step-by-step backend testing for the Spring Boot 4 customer API: Mockito and AssertJ unit tests, a @WebMvcTest with real security and MockMvcTester, a @JsonTest contract test, Testcontainers singleton containers with @ServiceConnection and tmpfs, @DataJpaTest and JDBC DAO tests, RestTestClient journey tests, ArchUnit rules, JaCoCo, and surefire versus failsafe in the Maven lifecycle.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 4</p>
+    <h1>Testing the backend, one boundary at a time</h1>
+    <p class="lede">We'll walk through every kind of test the API has, from a millisecond Mockito test to a full journey over HTTP against real Postgres 19 and Kafka, and finish with all 94 of them green from one Maven command.</p>
+    <div class="meta"><span>~75 min</span><span>JUnit 6</span><span>Mockito</span><span>MockMvcTester</span><span>Testcontainers 2</span><span>RestTestClient</span><span>ArchUnit</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Nested boxes showing test boundaries. The innermost box is a unit test around CustomerService with mocks. Around it, a web slice test adds the controller and real security. Around that, the full Spring Boot app on a random port. Outermost, Docker runs real Postgres 19 and Kafka 4 from Testcontainers.">
+      <defs><marker id="h4a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="14" width="500" height="302" rx="16" fill="rgb(255 255 255 / .2)" stroke-dasharray="6 4"/>
+        <rect x="30" y="48" width="330" height="250" rx="14" fill="rgb(255 255 255 / .25)"/>
+        <rect x="50" y="84" width="290" height="196" rx="12" fill="rgb(255 255 255 / .3)"/>
+        <rect x="70" y="150" width="250" height="110" rx="10" fill="rgb(255 255 255 / .4)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="390" y="70" width="104" height="70" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="390" y="200" width="104" height="70" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M360 120H386" stroke="#ff7a1a" stroke-width="2.2" marker-end="url(#h4a)"/>
+        <path d="M360 230H386" stroke="#ff7a1a" stroke-width="2.2" marker-end="url(#h4a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600">
+        <text x="24" y="36">Docker · Testcontainers</text>
+        <text x="44" y="72">@SpringBootTest · CustomerIT</text>
+        <text x="64" y="108">@WebMvcTest · web + security</text>
+        <text x="84" y="176">unit · CustomerService</text>
+        <text x="442" y="102" text-anchor="middle">Postgres</text>
+        <text x="442" y="232" text-anchor="middle">Kafka</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+        <text x="84" y="200">mocks: CustomerDao,</text>
+        <text x="84" y="216">CustomerEventOutbox, AuditLogService</text>
+        <text x="84" y="240">milliseconds</text>
+        <text x="442" y="120" text-anchor="middle">19 · tmpfs</text>
+        <text x="442" y="250" text-anchor="middle">4.4 · KRaft</text>
+        <text x="200" y="136" text-anchor="middle">service mocked, filters real</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Five boundaries, one command</h2>
+<p>In <a href="03-testing-strategy.html">Chapter 3</a> we drew the map. Now we walk it. The backend has five kinds of test, and each one draws its boundary in a different place: what's real, what's faked, what it can see. The hero picture above is the whole idea: every ring adds more real stuff, costs a bit more time, and catches a new class of bug.</p>
+<p>Here's what lives in <code>backend/src/test/java/com/amigoscode</code> today. These counts come from my own <code>mvn verify</code> run, not from a wish list.</p>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Test class</th><th>Kind</th><th>Tests</th><th>Docker?</th><th>Runs in</th></tr></thead>
+  <tbody>
+    <tr><td><code>jwt/JWTUtilTest</code></td><td>unit</td><td>7</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>outbox/OutboxRelayTest</code></td><td>unit (mocked Kafka + transaction manager)</td><td>3</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>customer/CustomerServiceTest</code></td><td>unit, verifies outbox and audit</td><td>20</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>customer/event/CustomerEventOutboxTest</code>, <code>CustomerJPADataAccessServiceTest</code>, <code>CustomerRowMapperTest</code>, <code>s3/S3ServiceTest</code></td><td>unit</td><td>1 + 8 + 1 + 3</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>customer/CustomerControllerTest</code></td><td><code>@WebMvcTest</code> + real security</td><td>6</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>customer/event/CustomerEventJsonTest</code></td><td><code>@JsonTest</code> contract</td><td>2</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>architecture/ArchitectureTest</code></td><td>ArchUnit</td><td>5</td><td>no</td><td>surefire</td></tr>
+    <tr><td><code>TestcontainersTest</code>, <code>customer/CustomerJDBCDataAccessServiceTest</code>, <code>customer/CustomerRepositoryTest</code></td><td>real Postgres</td><td>1 + 17 + 6</td><td>yes</td><td>surefire</td></tr>
+    <tr><td><code>journey/CustomerIT</code>, <code>journey/AuthenticationIT</code></td><td>full app + RestTestClient</td><td>5 + 2</td><td>yes</td><td>failsafe</td></tr>
+    <tr><td><code>journey/CustomerOutboxKafkaIT</code></td><td>HTTP → outbox → Kafka (<a href="09-testing-events.html">Chapter 9</a>)</td><td>1</td><td>yes</td><td>failsafe</td></tr>
+    <tr><td><code>customer/CustomerTransactionsIT</code></td><td>rollback, propagation, locking (<a href="05-transactions.html">Chapter 5</a>)</td><td>6</td><td>yes</td><td>failsafe</td></tr>
+  </tbody>
+</table>
+</div>
+<p>80 tests in surefire, 14 in failsafe. Wait, what are surefire and failsafe? Good question. Let's start there, because it decides <em>when</em> every one of these runs.</p>
+
+<h2 id="lifecycle">Surefire, Failsafe and the Maven lifecycle</h2>
+<p>Maven builds in <strong>phases</strong>, always in the same order. When you type <code>mvn verify</code>, Maven runs every phase up to and including <code>verify</code>. Plugins attach goals to phases. Two plugins run tests:</p>
+<ul>
+  <li><strong>Surefire</strong> runs in the <code>test</code> phase, <em>before</em> the jar is built. Its job is fast feedback: if a unit test fails, why bother packaging?</li>
+  <li><strong>Failsafe</strong> runs in the <code>integration-test</code> phase, <em>after</em> <code>package</code>. Its name is the clue: if a test fails, it doesn't fail the build immediately. It records the failure, lets <code>post-integration-test</code> run (that's where you'd stop servers you started), and only then fails the build in <code>verify</code>. That "always clean up" behaviour is why integration tests traditionally live there.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 250" role="img" aria-label="Maven lifecycle for mvn verify. JaCoCo prepare-agent runs first. Then compile, test-compile, test where surefire runs the star-Test classes, package builds the jar, integration-test where failsafe runs the star-IT classes, post-integration-test, and verify where failsafe checks results and JaCoCo writes the report.">
+  <defs>
+    <marker id="m4life" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="10" y="60" width="96" height="50" rx="8"/><text class="lbl" x="58" y="82" text-anchor="middle">initialize</text><text class="sm" x="58" y="99" text-anchor="middle">jacoco agent</text>
+  <rect class="box" x="122" y="60" width="96" height="50" rx="8"/><text class="lbl" x="170" y="90" text-anchor="middle">compile</text>
+  <rect class="box" x="234" y="60" width="96" height="50" rx="8"/><text class="lbl" x="282" y="90" text-anchor="middle">test-compile</text>
+  <rect class="box hl" x="346" y="60" width="96" height="50" rx="8"/><text class="lbl" x="394" y="90" text-anchor="middle">test</text>
+  <rect class="box" x="458" y="60" width="96" height="50" rx="8"/><text class="lbl" x="506" y="90" text-anchor="middle">package</text>
+  <rect class="box hl" x="570" y="60" width="96" height="50" rx="8"/><text class="lbl" x="618" y="82" text-anchor="middle">integration-</text><text class="lbl" x="618" y="99" text-anchor="middle">test</text>
+  <rect class="box hl" x="682" y="60" width="96" height="50" rx="8"/><text class="lbl" x="730" y="90" text-anchor="middle">verify</text>
+  <path class="ln" d="M106 85H118" marker-end="url(#m4life)"/>
+  <path class="ln" d="M218 85H230" marker-end="url(#m4life)"/>
+  <path class="ln" d="M330 85H342" marker-end="url(#m4life)"/>
+  <path class="ln" d="M442 85H454" marker-end="url(#m4life)"/>
+  <path class="ln" d="M554 85H566" marker-end="url(#m4life)"/>
+  <path class="ln" d="M666 85H678" marker-end="url(#m4life)"/>
+  <text class="sm" x="430" y="30" text-anchor="middle">mvn verify runs every phase left to right (a few minor phases omitted)</text>
+  <rect class="box sky" x="300" y="140" width="190" height="88" rx="10"/>
+  <text class="ttl" x="395" y="164" text-anchor="middle">surefire</text>
+  <text class="lbl" x="395" y="186" text-anchor="middle">*Test.java</text>
+  <text class="sm" x="395" y="206" text-anchor="middle">unit, slices, DAO tests · 80</text>
+  <rect class="box sky" x="520" y="140" width="190" height="88" rx="10"/>
+  <text class="ttl" x="615" y="164" text-anchor="middle">failsafe</text>
+  <text class="lbl" x="615" y="186" text-anchor="middle">*IT.java, *IntegrationTest.java</text>
+  <text class="sm" x="615" y="206" text-anchor="middle">full app journeys · 14</text>
+  <rect class="box" x="730" y="140" width="120" height="88" rx="10"/>
+  <text class="lbl" x="790" y="170" text-anchor="middle">failsafe:verify</text>
+  <text class="lbl" x="790" y="192" text-anchor="middle">jacoco:report</text>
+  <text class="sm" x="790" y="212" text-anchor="middle">target/site/jacoco</text>
+  <path class="ln dash" d="M394 110V136"/>
+  <path class="ln dash" d="M618 110V136"/>
+  <path class="ln dash" d="M760 110V136"/>
+</svg>
+<figcaption>Where each test class runs. The naming convention (<code>*Test</code> vs <code>*IT</code>) is the only thing that routes a class to surefire or failsafe.</figcaption>
+</figure>
+
+<p>Here's how the pom wires it. Surefire excludes the IT names; failsafe includes only them:</p>
+<figure class="code"><figcaption>backend/pom.xml (excerpt)</figcaption>
+<pre><code class="language-xml">&lt;plugin&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+        &lt;excludes&gt;
+            &lt;exclude&gt;**/*IntegrationTest.java&lt;/exclude&gt;
+            &lt;exclude&gt;**/*IT.java&lt;/exclude&gt;
+        &lt;/excludes&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;
+&lt;plugin&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-failsafe-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+        &lt;classesDirectory&gt;${project.build.outputDirectory}&lt;/classesDirectory&gt;
+        &lt;includes&gt;
+            &lt;include&gt;**/*IntegrationTest.java&lt;/include&gt;
+            &lt;include&gt;**/*IT.java&lt;/include&gt;
+        &lt;/includes&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre></figure>
+<p>Two details worth your attention. <code>&lt;classesDirectory&gt;</code> makes failsafe test against <code>target/classes</code> instead of the repackaged Spring Boot fat jar, whose nested layout the test classpath can't read directly. And the funny <code>argLine</code> deserves its own callout.</p>
+
+<div class="callout warn">
+  <p class="t">Gotcha: Mockito, JaCoCo and the argLine</p>
+  <p>On JDK 21+ Mockito's inline mock maker loads a Java agent at runtime, which prints a warning and will be blocked by default in a future JDK. So we attach Mockito explicitly with <code>-javaagent:${org.mockito:mockito-core:jar}</code>. That property only exists because the <code>maven-dependency-plugin</code>'s <code>properties</code> goal publishes every dependency's jar path. The <code>@{argLine}</code> at the start (late-evaluated, note the <code>@</code>) keeps JaCoCo's own agent, which <code>jacoco:prepare-agent</code> puts into <code>argLine</code>. And an empty <code>&lt;argLine/&gt;</code> in the pom's <code>&lt;properties&gt;</code> keeps the build from failing when JaCoCo is skipped. Three lines of XML, three separate lessons.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">You add a new test class called <code>CustomerEmailIT</code>. Which command runs it?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>mvn test</code></button>
+    <button data-k="b" type="button"><code>mvn verify</code> (failsafe picks it up in the integration-test phase)</button>
+    <button data-k="c" type="button">Neither: you must register it in the pom</button>
+  </div>
+  <p class="explain">b. The <code>IT</code> suffix routes it to failsafe, which isn't bound to the <code>test</code> phase. That's a classic "why isn't my test running?" moment: <code>mvn test</code> stops before failsafe ever starts. (Your IDE doesn't care about the suffix and runs it either way.)</p>
+</div>
+
+<h2 id="unit">Unit tests: Mockito and AssertJ</h2>
+<p>Let's start at the centre of the target. <code>CustomerService</code> is where the business rules live: you can't register a taken email, an update with no changes is rejected, and every change writes an event to the outbox in the same transaction (<a href="07-kafka-outbox.html">Chapter 7</a> explains why). A unit test is perfect for rules like these.</p>
+
+<ol class="steps">
+  <li><h4>Build the class under test by hand</h4>
+  <p>No Spring. <code>@ExtendWith(MockitoExtension.class)</code> creates a mock for each <code>@Mock</code> field, and we call the constructor ourselves. That's the payoff of constructor injection: the class doesn't care whether Spring or a test wires it.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@ExtendWith(MockitoExtension.class)
+class CustomerServiceTest {
+
+    @Mock
+    private CustomerDao customerDao;
+    @Mock
+    private PasswordEncoder passwordEncoder;
+    @Mock
+    private S3Service s3Service;
+    @Mock
+    private S3Buckets s3Buckets;
+    @Mock
+    private CustomerEventOutbox customerEventOutbox;
+    @Mock
+    private AuditLogService auditLogService;
+    private CustomerService underTest;
+    private final CustomerDTOMapper customerDTOMapper = new CustomerDTOMapper();
+
+    @BeforeEach
+    void setUp() {
+        underTest = new CustomerService(customerDao, customerDTOMapper, passwordEncoder, s3Service, s3Buckets,
+                customerEventOutbox, auditLogService);
+    }</code></pre></figure>
+  <p>Notice <code>CustomerDTOMapper</code> is <em>real</em>. It's a pure function with no I/O, so mocking it would only make the test more fragile. Mock the boundaries, keep the rest real.</p>
+  <p><code>MockitoExtension</code> is also strict by default: if you stub something the test never uses, it fails with <code>UnnecessaryStubbingException</code>. Annoying the first time, then you realise it's keeping your tests honest.</p></li>
+
+  <li><h4>Stub the inputs, capture the outputs</h4>
+  <p>Registering a customer has three side effects we care about: insert the customer with the <em>hashed</em> password, append a <code>CUSTOMER_REGISTERED</code> event carrying the generated id, and write an audit row. None of them is a return value, so we verify them on the mocks. <code>ArgumentCaptor</code> grabs the object passed in so we can inspect it with AssertJ.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void addCustomer() {
+    // Given
+    String email = "alex@gmail.com";
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(false);
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+    String passwordHash = "¢5554ml;f;lsd";
+    when(passwordEncoder.encode(request.password())).thenReturn(passwordHash);
+    when(customerDao.insertCustomer(any())).thenReturn(42);
+
+    // When
+    underTest.addCustomer(request);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+    verify(customerDao).insertCustomer(customerArgumentCaptor.capture());
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+    assertThat(capturedCustomer.getId()).isNull();
+    assertThat(capturedCustomer.getName()).isEqualTo(request.name());
+    assertThat(capturedCustomer.getEmail()).isEqualTo(request.email());
+    assertThat(capturedCustomer.getAge()).isEqualTo(request.age());
+    assertThat(capturedCustomer.getPassword()).isEqualTo(passwordHash);
+
+    // and a CUSTOMER_REGISTERED event carrying the generated id goes to the outbox
+    ArgumentCaptor&lt;CustomerEvent&gt; eventCaptor = ArgumentCaptor.forClass(CustomerEvent.class);
+    verify(customerEventOutbox).append(eventCaptor.capture());
+    assertThat(eventCaptor.getValue())
+            .satisfies(event -&gt; {
+                assertThat(event.eventId()).isNotNull();
+                assertThat(event.occurredAt()).isNotNull();
+            })
+            .extracting(CustomerEvent::type, CustomerEvent::customerId,
+                    CustomerEvent::name, CustomerEvent::email)
+            .containsExactly(CustomerEventType.CUSTOMER_REGISTERED, 42, "Alex", email);
+
+    // and the attempt is audited
+    verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email);
+}</code></pre></figure>
+  <p>Look at <code>thenReturn(42)</code> and then <code>containsExactly(..., 42, ...)</code>. That pair proves the service takes the id the DAO generated (via Postgres <code>RETURNING id</code>) and puts it into the event. Before the upgrade, <code>insertCustomer</code> returned <code>void</code> and there was no id to put in an event; this test is what made that change visible.</p>
+  <p>AssertJ's <code>extracting(...).containsExactly(...)</code> compares four fields in one readable line, and when it fails it prints all four expected and actual values. That's much nicer than four separate <code>assertEquals</code> calls that stop at the first mismatch.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>CustomerServiceTest</code>, <kbd>Enter</kbd> to open the test</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the test methods; pick the registration test and land inside it</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs just that nearest test; <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows its output if it goes red</li>
+  <li>Change <code>thenReturn(42)</code> to <code>41</code> with <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd>, rerun with <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd>, read AssertJ's four-field diff, then <kbd>u</kbd> to undo</li>
+</ul></div></li>
+
+  <li><h4>Prove that failures write nothing</h4>
+  <p>The negative cases matter just as much. If the email is taken, nothing should be inserted and <em>no event</em> should be emitted. A phantom <code>CUSTOMER_REGISTERED</code> event for a customer that doesn't exist would send someone a welcome email for an account they don't have.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void optimisticLockFailureFromDaoPropagatesAndNoEventIsWritten() {
+    // Given
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    customer.setVersion(0);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+    doThrow(new OptimisticLockingFailureException("stale"))
+            .when(customerDao).updateCustomer(any());
+
+    // When / Then
+    assertThatThrownBy(() -&gt; underTest.updateCustomer(id, new CustomerUpdateRequest("New", null, null)))
+            .isInstanceOf(OptimisticLockingFailureException.class);
+    verifyNoInteractions(customerEventOutbox);
+}</code></pre></figure>
+  <p><code>doThrow(...).when(mock).method(...)</code> is the form you need for <code>void</code> methods (you can't write <code>when(voidCall())</code>). And <code>verifyNoInteractions</code> is the strongest "nothing happened" you can say.</p></li>
+
+  <li><h4>When order matters, say so</h4>
+  <p>The outbox relay's unit test needs one more tool. The relay must send a row to Kafka <em>before</em> marking it published, and commit at the end. <code>InOrder</code> checks the sequence:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java (excerpt)</figcaption>
+<pre><code class="language-java">InOrder inOrder = inOrder(kafkaTemplate, outboxRepository, transactionManager);
+inOrder.verify(kafkaTemplate).send(TOPIC, "1", first.payload());
+inOrder.verify(outboxRepository).markPublished(first.id());
+inOrder.verify(kafkaTemplate).send(TOPIC, "2", second.payload());
+inOrder.verify(outboxRepository).markPublished(second.id());
+inOrder.verify(transactionManager).commit(any());</code></pre></figure>
+  <p>It even mocks the <code>PlatformTransactionManager</code> (returning a <code>SimpleTransactionStatus</code>) so a <code>TransactionTemplate</code> works without a database. That's a neat trick to keep in your pocket.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>OutboxRelayTest</code>, then <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> to run the whole file</li>
+  <li>Cursor on <code>markPublished</code>, <kbd>g</kbd><kbd>d</kbd> jumps into <code>OutboxRepository</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>markPublished</code> lists every caller: the relay and its tests, nothing else</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the neotest summary so you can see each test's pass/fail at a glance</li>
+</ul></div></li>
+</ol>
+
+<h2 id="web-slice">@WebMvcTest: the web layer with real security</h2>
+<p>A unit test can't tell you whether <code>GET /api/v1/customers</code> without a token gets a 403, whether the JSON field is called <code>email</code> or <code>emailAddress</code>, or whether an <code>OptimisticLockingFailureException</code> turns into a 409. That's framework behaviour: request mapping, filters, Jackson, <code>@ControllerAdvice</code>. For that we use a <strong>slice</strong>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 280" role="img" aria-label="What the WebMvcTest slice loads. MockMvcTester sends a request through the real security filter chain with the JWT filter and JWTUtil, into the real CustomerController and DefaultExceptionHandler. CustomerService and CustomerUserDetailsService are Mockito mocks. DAOs, JPA, Postgres, the outbox and Kafka are not loaded at all.">
+  <defs>
+    <marker id="m4slice" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="10" y="20" width="620" height="240" rx="14"/>
+  <text class="ttl" x="30" y="46">@WebMvcTest(CustomerController.class) + @Import(security…)</text>
+  <rect class="box sky" x="30" y="80" width="120" height="60" rx="10"/>
+  <text class="lbl" x="90" y="106" text-anchor="middle">MockMvcTester</text>
+  <text class="sm" x="90" y="124" text-anchor="middle">no real HTTP</text>
+  <rect class="box hl" x="180" y="70" width="170" height="80" rx="10"/>
+  <text class="lbl" x="265" y="94" text-anchor="middle">SecurityFilterChain</text>
+  <text class="sm" x="265" y="112" text-anchor="middle">JWTAuthenticationFilter</text>
+  <text class="sm" x="265" y="128" text-anchor="middle">JWTUtil · CorsConfig</text>
+  <rect class="box hl" x="380" y="70" width="230" height="80" rx="10"/>
+  <text class="lbl" x="495" y="98" text-anchor="middle">CustomerController</text>
+  <text class="sm" x="495" y="118" text-anchor="middle">+ DefaultExceptionHandler</text>
+  <text class="sm" x="495" y="134" text-anchor="middle">+ Jackson</text>
+  <rect class="box" x="180" y="180" width="170" height="56" rx="10" stroke-dasharray="5 4"/>
+  <text class="lbl" x="265" y="204" text-anchor="middle">@MockitoBean</text>
+  <text class="sm" x="265" y="222" text-anchor="middle">CustomerUserDetailsService</text>
+  <rect class="box" x="380" y="180" width="230" height="56" rx="10" stroke-dasharray="5 4"/>
+  <text class="lbl" x="495" y="204" text-anchor="middle">@MockitoBean</text>
+  <text class="sm" x="495" y="222" text-anchor="middle">CustomerService</text>
+  <path class="ln" d="M150 110H176" marker-end="url(#m4slice)"/>
+  <path class="ln" d="M350 110H376" marker-end="url(#m4slice)"/>
+  <path class="ln dash" d="M265 150V176" marker-end="url(#m4slice)"/>
+  <path class="ln dash" d="M495 150V176" marker-end="url(#m4slice)"/>
+  <rect class="box" x="660" y="20" width="190" height="240" rx="14" stroke-dasharray="3 5"/>
+  <text class="ttl" x="755" y="46" text-anchor="middle">not loaded</text>
+  <text class="sm" x="755" y="84" text-anchor="middle">CustomerDao, JPA</text>
+  <text class="sm" x="755" y="110" text-anchor="middle">DataSource, Flyway</text>
+  <text class="sm" x="755" y="136" text-anchor="middle">Postgres</text>
+  <text class="sm" x="755" y="162" text-anchor="middle">outbox, OutboxRelay</text>
+  <text class="sm" x="755" y="188" text-anchor="middle">Kafka</text>
+  <text class="sm" x="755" y="214" text-anchor="middle">RandomCustomerSeeder</text>
+  <text class="lbl acc" x="265" y="166" text-anchor="middle">real</text>
+  <text class="lbl acc" x="495" y="166" text-anchor="middle">real</text>
+</svg>
+<figcaption>Orange outlines are the real code under test; dashed boxes are mocks. The slice boots in about 2 seconds because everything on the right is never created.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><h4>Load the controller plus <em>our</em> security</h4>
+  <p><code>@WebMvcTest</code> only picks up web components (controllers, <code>@ControllerAdvice</code>, filters, converters). Our security setup lives in <code>@Configuration</code> classes, which a slice doesn't scan, so we import them explicitly. That's a deliberate choice: we want the test to fail if someone breaks the real filter chain, not to test against Spring's default security.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@WebMvcTest(CustomerController.class)
+@Import({
+        SecurityConfig.class,
+        SecurityFilterChainConfig.class,
+        CorsConfig.class,
+        DelegatedAuthEntryPoint.class,
+        JWTAuthenticationFilter.class,
+        JWTUtil.class
+})
+class CustomerControllerTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @Autowired
+    private JWTUtil jwtUtil;
+
+    @MockitoBean
+    private CustomerService customerService;
+
+    @MockitoBean
+    private CustomerUserDetailsService userDetailsService;</code></pre></figure>
+  <p><code>@MockitoBean</code> puts a Mockito mock into the Spring context in place of the real bean. It replaced Boot's <code>@MockBean</code>, which is gone in Boot 4.</p></li>
+
+  <li><h4>Assert with MockMvcTester</h4>
+  <p><code>MockMvcTester</code> (Spring Framework 6.2+) is MockMvc with an AssertJ face. Instead of the old <code>perform(...).andExpect(status().isOk()).andExpect(jsonPath(...))</code> chain, you get fluent assertions with JSON-path support built in:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void getCustomersWithoutAuthenticationIsForbidden() {
+    assertThat(mvc.get().uri("/api/v1/customers"))
+            .hasStatus(403);
+}
+
+@Test
+@WithMockUser // pretend a user is already authenticated, bypassing JWT
+void getCustomersReturnsJsonList() {
+    when(customerService.getAllCustomers()).thenReturn(List.of(ALEX));
+
+    MvcTestResult result = mvc.get().uri("/api/v1/customers").exchange();
+
+    assertThat(result)
+            .hasStatusOk()
+            .hasContentType(MediaType.APPLICATION_JSON)
+            .bodyJson()
+            .extractingPath("$[0].email").isEqualTo("alex@amigoscode.com");
+    assertThat(result).bodyJson()
+            .extractingPath("$[0].roles").asArray().containsExactly("ROLE_USER");
+}</code></pre></figure></li>
+
+  <li><h4>Go through the real JWT filter</h4>
+  <p><code>@WithMockUser</code> is handy, but it skips our filter. One test should exercise the real thing: issue a token with the real <code>JWTUtil</code> (signed with the configured <code>jwt.secret</code>), send it as a Bearer header, and let <code>JWTAuthenticationFilter</code> parse it.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void getCustomerWithRealJwtIsAuthenticatedByOurFilter() {
+    // a token signed with the configured jwt.secret, checked by JWTAuthenticationFilter
+    Customer alex = new Customer(1, "Alex", "alex@amigoscode.com", "hash", 21, Gender.MALE);
+    when(userDetailsService.loadUserByUsername("alex@amigoscode.com")).thenReturn(alex);
+    when(customerService.getCustomer(1)).thenReturn(ALEX);
+    String token = jwtUtil.issueToken("alex@amigoscode.com", "ROLE_USER");
+
+    assertThat(mvc.get().uri("/api/v1/customers/1")
+            .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+            .hasStatusOk()
+            .bodyJson()
+            .extractingPath("$.name").isEqualTo("Alex");
+}</code></pre></figure></li>
+
+  <li><h4>Check the error mapping</h4>
+  <p>Error responses are part of your API too. The frontend shows a "someone else changed this customer, reload" message only if it gets a 409, so we pin that down:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+@WithMockUser
+void concurrentModificationIsMappedTo409() {
+    doThrow(new OptimisticLockingFailureException("stale version"))
+            .when(customerService).updateCustomer(eq(1), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"New name"}
+                    """))
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.statusCode").isEqualTo(409);
+}</code></pre></figure>
+  <p>This works because <code>@WebMvcTest</code> includes <code>@ControllerAdvice</code> beans, so the real <code>DefaultExceptionHandler</code> runs.</p></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Gotcha: a @Bean in Main broke every slice</p>
+  <p>The original <code>Main</code> class declared a <code>@Bean CommandLineRunner</code> that seeded a random customer via <code>CustomerRepository</code>. <code>@Bean</code> methods on the <code>@SpringBootApplication</code> class are always processed, even in slices, so every <code>@WebMvcTest</code> and <code>@JsonTest</code> died with "No qualifying bean of type CustomerRepository". The fix was to move the seeder into its own <code>@Component</code> (<code>customer/RandomCustomerSeeder</code>), which slices filter out. Rule of thumb: keep your main class empty.</p>
+</div>
+
+<div class="callout tip">
+  <p class="t">Boot 4 moved the test annotations</p>
+  <p>If your imports don't compile after the upgrade, this is why. <code>@WebMvcTest</code> is now <code>org.springframework.boot.webmvc.test.autoconfigure</code> (from <code>spring-boot-starter-webmvc-test</code>), <code>@DataJpaTest</code> is <code>org.springframework.boot.data.jpa.test.autoconfigure</code>, <code>TestEntityManager</code> is <code>org.springframework.boot.jpa.test.autoconfigure</code>, <code>@AutoConfigureTestDatabase</code> is <code>org.springframework.boot.jdbc.test.autoconfigure</code>. <code>@JsonTest</code> stayed put but needs <code>spring-boot-starter-jackson-test</code> for Jackson 3. Each technology now has its own test starter, which is why the pom lists six of them.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Red squiggles on an old <code>@WebMvcTest</code> import? <kbd>]</kbd><kbd>d</kbd> jumps to the next diagnostic</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on the annotation offers the new <code>org.springframework.boot.webmvc.test.autoconfigure</code> import</li>
+  <li><kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> shows every broken import in the project in one Trouble list, so you can fix them file by file</li>
+  <li><kbd>K</kbd> on <code>MockMvcTester</code> pops up its Javadoc without leaving <code>CustomerControllerTest</code></li>
+</ul></div>
+
+<h2 id="contract">@JsonTest: a contract test for the Kafka payload</h2>
+<p>The backend and the notification-service are deployed separately and share exactly one thing: the JSON on <code>customer.events</code>. If the backend renames a field, nothing fails at compile time, because the notification-service has its <em>own</em> <code>CustomerEvent</code> record. It would just start failing to deserialise messages in production and dead-lettering them. That agreement deserves a test.</p>
+<p><code>@JsonTest</code> boots only Jackson with Boot's configuration, which is the same <code>JsonMapper</code> that <code>CustomerEventOutbox</code> uses to write the outbox payload. <code>JacksonTester</code> wraps it with assertion helpers.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/event/CustomerEventJsonTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@JsonTest
+class CustomerEventJsonTest {
+
+    @Autowired
+    private JacksonTester&lt;CustomerEvent&gt; json;
+
+    private static final CustomerEvent EVENT = new CustomerEvent(
+            UUID.fromString("3f1c1a3e-9d7b-4d6c-9a43-5d2b8d2f6b11"),
+            CustomerEventType.CUSTOMER_REGISTERED,
+            42,
+            "Jamila Ahmed",
+            "jamila@amigoscode.com",
+            Instant.parse("2026-01-15T10:15:30Z"));
+
+    @Test
+    void serializesToTheAgreedContract() throws Exception {
+        JsonContent&lt;CustomerEvent&gt; content = json.write(EVENT);
+
+        // strict comparison: no extra fields allowed, ISO-8601 instant, enum as name
+        assertThat(content).isStrictlyEqualToJson("""
+                {
+                  "eventId": "3f1c1a3e-9d7b-4d6c-9a43-5d2b8d2f6b11",
+                  "type": "CUSTOMER_REGISTERED",
+                  "customerId": 42,
+                  "name": "Jamila Ahmed",
+                  "email": "jamila@amigoscode.com",
+                  "occurredAt": "2026-01-15T10:15:30Z"
+                }
+                """);
+    }
+
+    @Test
+    void deserializesWhatTheConsumerWillSee() throws Exception {
+        String payload = """
+                {"eventId":"3f1c1a3e-9d7b-4d6c-9a43-5d2b8d2f6b11","type":"CUSTOMER_REGISTERED",
+                 "customerId":42,"name":"Jamila Ahmed","email":"jamila@amigoscode.com",
+                 "occurredAt":"2026-01-15T10:15:30Z"}
+                """;
+
+        assertThat(json.parseObject(payload)).isEqualTo(EVENT);
+    }
+}</code></pre></figure>
+<p>Everything is fixed: the UUID, the instant. That makes the expected JSON a literal you can read and diff. <code>isStrictlyEqualToJson</code> fails on extra fields too, so adding a field is a conscious, reviewed change. And note the date: <code>"2026-01-15T10:15:30Z"</code>, not a number. Jackson 3 turned <code>WRITE_DATES_AS_TIMESTAMPS</code> off by default, and this test is what proves we got ISO-8601 without extra configuration.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> and type <code>CustomerEvent</code>: you get two records, the backend's and the notification-service's. That's exactly the duplication this test guards</li>
+  <li><kbd>Space</kbd><kbd>|</kbd> splits vertically; open the other <code>CustomerEvent</code> on the right and compare fields side by side, moving with <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd></li>
+  <li>In <code>CustomerEventJsonTest</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs both directions (serialize and <code>deserializesWhatTheConsumerWillSee</code>)</li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Theory: consumer-driven contracts</p>
+  <p>Our test is written by the <em>producer</em>, describing what it sends. A stronger idea is the <strong>consumer-driven contract</strong>: the consumer (the notification-service) writes down what it <em>needs</em>, that expectation is published as an artifact, and the producer's build verifies against it. Then a producer change that breaks a consumer fails the producer's build, before deploy, even if the producer's own tests are happy. Two mature tools do this: <strong>Pact</strong> (language-agnostic, with a "broker" that stores contracts and tells you whether it's safe to deploy) and <strong>Spring Cloud Contract</strong> (Groovy or YAML contracts that generate producer tests and consumer stubs). For one producer and one consumer in one repo, our strict JSON test plus the notification-service's own deserialisation tests is a fair trade. With five teams and twenty consumers, you'd want Pact.</p>
+</div>
+
+<h2 id="testcontainers">Testcontainers: real Postgres 19 and Kafka, started once</h2>
+<p>Now the outer rings: tests that need a real database. <a href="03-testing-strategy.html">Chapter 3</a> argued <em>why</em> (our SQL uses <code>JSONB</code>, <code>SKIP LOCKED</code>, <code>RETURNING</code>, partial indexes). Here's <em>how</em>, and the three design decisions that make it fast.</p>
+
+<ol class="steps">
+  <li><h4>One set of containers per JVM: the singleton pattern</h4>
+  <p>The textbook Testcontainers setup is <code>@Testcontainers</code> on the class and <code>@Container</code> on a field. That starts and stops containers <em>per test class</em>. With ten classes, that's ten Postgres boots. Worse, Spring caches application contexts between test classes, and a cached context would still point at the port of a container that's already gone.</p>
+  <p>So we use the "singleton containers" pattern: static fields in a holder class, started once in a static initialiser, never stopped by us.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java</figcaption>
+<pre><code class="language-java">public final class SharedContainers {
+
+    // Testcontainers 2.x: package org.testcontainers.postgresql, no more generic self-type
+    public static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer("postgres:19.0-alpine")
+                    .withDatabaseName("amigoscode-test")
+                    .withUsername("amigoscode")
+                    .withPassword("password")
+                    // tmpfs: the data directory lives in RAM. Faster, and nothing is written to Docker's disk.
+                    // Since Postgres 18 the image keeps data under /var/lib/postgresql/&lt;major&gt;/docker.
+                    .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+    // org.testcontainers.kafka.KafkaContainer runs the official apache/kafka image in KRaft mode
+    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.4.0")
+            .withEnv("KAFKA_LOG_DIRS", "/var/lib/kafka/data")
+            // mode=1777: the apache/kafka image runs as a non-root user, a default tmpfs is root-only
+            .withTmpFs(Map.of("/var/lib/kafka/data", "rw,mode=1777", "/opt/kafka/logs", "rw,mode=1777"));
+
+    static {
+        // start both in parallel
+        Startables.deepStart(POSTGRES, KAFKA).join();
+    }
+
+    private SharedContainers() {
+    }
+}</code></pre></figure>
+  <p>The JVM runs a static initialiser exactly once, the first time any test touches the class. <code>Startables.deepStart(...)</code> boots Postgres and Kafka in parallel, so you wait for the slower one (Kafka, about 3.4 s in my run) rather than the sum. Who stops them? <strong>Ryuk</strong>, a tiny sidecar container Testcontainers starts first. It watches the JVM's connection and removes every container it labelled when the JVM exits, even if the JVM crashed. No leaked containers.</p>
+  <p>This is the Singleton pattern in its most honest form: the JVM's class-initialisation guarantees give you thread-safe, lazy, one-time setup for free.</p></li>
+
+  <li><h4>Put the data directory in RAM with tmpfs</h4>
+  <p><code>withTmpFs(...)</code> mounts an in-memory filesystem at the given path inside the container. Postgres writes its data files to RAM instead of the Docker VM's disk.</p>
+  <div class="callout warn">
+    <p class="t">The Docker-disk-full story</p>
+    <p>During the upgrade, Testcontainers suddenly failed with <code>initdb: could not create directory ... No space left on device</code>, plus a Kafka wait-strategy timeout. Nothing in the code had changed. The Docker Desktop VM's disk was at 100%: every test run had been leaving data volumes and layers behind. Moving the data directories to tmpfs fixed it for good, because the containers no longer write to the VM disk at all. It's also faster, since <code>fsync</code> to RAM is nearly free. If you hit the same error elsewhere: <code>docker system df</code> to see what's eating space, <code>docker image prune</code> and <code>docker builder prune</code> to reclaim it, or raise the disk limit in Docker Desktop.</p>
+  </div>
+  <p>Two details in that code are hard-won. Since Postgres 18, the official image keeps data under <code>/var/lib/postgresql/&lt;major&gt;/docker</code> rather than <code>/var/lib/postgresql/data</code>, so we mount the parent directory. And the <code>apache/kafka</code> image runs as a non-root user, while a default tmpfs is owned by root, so Kafka can't write to it. <code>mode=1777</code> (world-writable, sticky bit, like <code>/tmp</code>) fixes that.</p></li>
+
+  <li><h4>Wire Spring to the containers with @ServiceConnection</h4>
+  <p>The old way was a <code>@DynamicPropertySource</code> method copying the JDBC URL, username and password into Spring properties. <code>@ServiceConnection</code> does that for you: Boot sees a <code>PostgreSQLContainer</code> field and creates the connection details from it. It works for Kafka too (<code>spring.kafka.bootstrap-servers</code>).</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractIntegrationTest.java</figcaption>
+<pre><code class="language-java">@SpringBootTest(webEnvironment = RANDOM_PORT)
+@AutoConfigureRestTestClient
+public abstract class AbstractIntegrationTest {
+
+    @ServiceConnection
+    protected static final PostgreSQLContainer POSTGRES = SharedContainers.POSTGRES;
+
+    @ServiceConnection
+    protected static final KafkaContainer KAFKA = SharedContainers.KAFKA;
+
+    protected static final Faker FAKER = new Faker();
+
+    @Autowired
+    protected RestTestClient restTestClient;
+}</code></pre></figure>
+  <p>There's a second base class, <code>AbstractTestcontainers</code>, for tests that only need Postgres. It exposes the same <code>SharedContainers.POSTGRES</code> with <code>@ServiceConnection</code> for Spring slices, plus a plain <code>JdbcTemplate</code> for non-Spring tests, and runs Flyway in <code>@BeforeAll</code> (Flyway is idempotent, so running it again is harmless).</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>SharedContainers</code>, then <kbd>g</kbd><kbd>r</kbd> on <code>POSTGRES</code> to see that both base classes point at the same container</li>
+  <li>On the class name <code>AbstractIntegrationTest</code>, <kbd>g</kbd><kbd>I</kbd> lists its subclasses: <code>CustomerIT</code>, <code>AuthenticationIT</code>, <code>CustomerOutboxKafkaIT</code> and friends</li>
+  <li><kbd>Space</kbd><kbd>/</kbd> and search <code>withTmpFs</code> to find where the RAM data directory is set</li>
+</ul></div></li>
+</ol>
+
+<div class="callout tip">
+  <p class="t">Testcontainers 2 renames, in one place</p>
+  <p>Artifacts: <code>junit-jupiter</code> → <code>testcontainers-junit-jupiter</code>, <code>postgresql</code> → <code>testcontainers-postgresql</code>, plus <code>testcontainers-kafka</code>. Package: <code>org.testcontainers.containers.PostgreSQLContainer&lt;?&gt;</code> → <code>org.testcontainers.postgresql.PostgreSQLContainer</code>, with no generic self-type any more. The shaded helper classes some old tests imported (<code>org.testcontainers.shaded...</code>) are gone; we use Spring's <code>Resource.getContentAsByteArray()</code> instead.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Why does <code>SharedContainers</code> start containers in a static initialiser instead of using <code>@Container</code> fields on each test class?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Because <code>@Container</code> doesn't support Postgres 19</button>
+    <button data-k="b" type="button">Because static initialisers run in parallel across test classes</button>
+    <button data-k="c" type="button">So Postgres and Kafka start once per JVM, and cached Spring contexts keep pointing at a container that's still alive</button>
+  </div>
+  <p class="explain">c. Per-class containers mean a fresh boot (and a fresh random port) for every class. Spring's context cache would then hand the next class a context whose DataSource points at a dead port. One container set per JVM is both faster and correct with context caching.</p>
+</div>
+
+<h2 id="persistence">Persistence tests: @DataJpaTest and the JDBC DAO</h2>
+<p>The app has three <code>CustomerDao</code> implementations (list, JPA, JDBC; the Strategy pattern, picked by a <code>@Qualifier</code>). The two that hit a database get tested against real Postgres.</p>
+
+<ol class="steps">
+  <li><h4>@DataJpaTest, but on Postgres</h4>
+  <p><code>@DataJpaTest</code> boots JPA, Hibernate, Flyway and a DataSource, and wraps every test in a transaction that's rolled back at the end. By default it also <em>replaces</em> your DataSource with an embedded database. We say no to that with <code>Replace.NONE</code>, and <code>@ServiceConnection</code> from the base class supplies Postgres instead.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerRepositoryTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+@Import({TestConfig.class})
+class CustomerRepositoryTest extends AbstractTestcontainers {
+
+    @Autowired
+    private CustomerRepository underTest;
+
+    @Autowired
+    private TestEntityManager entityManager;
+
+    @Test
+    void jpaVersionAttributeDetectsConcurrentUpdates() {
+        // Given a customer that two "users" loaded at version 0
+        Customer saved = underTest.saveAndFlush(new Customer(
+                FAKER.name().fullName(), "v-" + UUID.randomUUID() + "@amigoscode.com",
+                "password", 30, Gender.FEMALE));
+        assertThat(saved.getVersion()).isZero();
+        entityManager.clear();
+
+        Customer userA = underTest.findById(saved.getId()).orElseThrow();
+        entityManager.clear();
+        Customer userB = underTest.findById(saved.getId()).orElseThrow();
+        entityManager.clear();
+
+        // When user A saves first, Hibernate bumps the version to 1
+        userA.setName("Changed by A");
+        underTest.saveAndFlush(userA);
+        entityManager.clear();
+
+        // Then user B's stale copy (version 0) is rejected
+        userB.setName("Changed by B");
+        assertThatThrownBy(() -&gt; underTest.saveAndFlush(userB))
+                .isInstanceOf(OptimisticLockingFailureException.class);
+    }
+}</code></pre></figure>
+  <p>The <code>entityManager.clear()</code> calls are the key. Without them, Hibernate's first-level cache would hand userB the <em>same</em> object as userA, and you'd never simulate two people with two stale copies. <code>saveAndFlush</code> forces the SQL to run now, inside the test, instead of at a commit that never comes (remember, the test transaction rolls back). Optimistic locking gets the full treatment in <a href="05-transactions.html">Chapter 5</a>.</p></li>
+
+  <li><h4>The JDBC DAO without Spring at all</h4>
+  <p><code>CustomerJDBCDataAccessServiceTest</code> is a plain JUnit class. It builds the DAO with a real <code>JdbcTemplate</code> pointed at the container. No context, so it's fast, and it tests our hand-written SQL directly:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
+
+    private CustomerJDBCDataAccessService underTest;
+    private final CustomerRowMapper customerRowMapper = new CustomerRowMapper();
+
+    @BeforeEach
+    void setUp() {
+        underTest = new CustomerJDBCDataAccessService(
+                getJdbcTemplate(),
+                customerRowMapper
+        );
+    }
+
+    @Test
+    void selectCustomerById() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(
+                FAKER.name().fullName(),
+                email,
+                "password", 20,
+                Gender.MALE);
+
+        underTest.insertCustomer(customer);
+
+        int id = underTest.selectAllCustomers()
+                .stream()
+                .filter(c -&gt; c.getEmail().equals(email))
+                .map(Customer::getId)
+                .findFirst()
+                .orElseThrow();
+
+        // When
+        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
+
+        // Then
+        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
+            assertThat(c.getId()).isEqualTo(id);
+            assertThat(c.getName()).isEqualTo(customer.getName());
+            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
+            assertThat(c.getAge()).isEqualTo(customer.getAge());
+        });
+    }</code></pre></figure>
+  <p>No rollback here: rows stay in the shared database. That's why every email ends with a UUID and every lookup filters by <em>its own</em> email. 17 tests share one Postgres and never collide. The file also has <code>insertCustomerReturnsGeneratedId</code>, <code>updateIncrementsVersion</code> and <code>updateWithStaleVersionThrowsOptimisticLockingFailure</code>, which test the version column we added for optimistic locking.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>CustomerDao</code> shows the three Strategy implementations (list, JPA, JDBC); pick <code>CustomerJDBCDataAccessService</code></li>
+  <li>Back in <code>CustomerJDBCDataAccessServiceTest</code>, put the cursor in <code>updateWithStaleVersionThrowsOptimisticLockingFailure</code> and <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> (Docker must be running)</li>
+  <li>Set a breakpoint on the <code>UPDATE</code> in <code>updateCustomer</code> with <kbd>Space</kbd><kbd>d</kbd><kbd>b</kbd> if you want to watch the version check; <kbd>Space</kbd><kbd>d</kbd><kbd>o</kbd> steps over</li>
+</ul></div></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Harmless warning you'll see</p>
+  <p>Flyway logs "Using PostgreSQL 19.0 which is newer than the version Flyway has been verified with". Flyway's verified-versions list lags behind new Postgres majors. The migrations run fine; it's a heads-up, not an error.</p>
+</div>
+
+<h2 id="journey">Journey tests with RestTestClient</h2>
+<p>The outermost ring: start the whole application on a random port, talk to it over real HTTP, with real Postgres and Kafka behind it. These are the tests that would catch "the app doesn't start", "Flyway migration V5 is broken" or "the JWT the API issues isn't accepted by its own filter".</p>
+
+<h3>Why RestTestClient replaced WebTestClient</h3>
+<p>The old tests used <code>WebTestClient</code>, the client from the reactive WebFlux world, which pulled Reactor onto the test classpath of a perfectly ordinary servlet app. In Boot 4, <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code> no longer auto-configures an HTTP test client at all, so we had to opt in to <em>something</em>. The choice was <code>@AutoConfigureWebTestClient</code> (keep WebFlux around just for tests) or <code>@AutoConfigureRestTestClient</code>. We picked <strong>RestTestClient</strong>: new in Spring Framework 7, blocking, built on <code>RestClient</code>, and with the same fluent <code>expectStatus()</code> / <code>expectBody()</code> style. Same ergonomics, no Reactor.</p>
+<figure class="code"><figcaption>Before and after (from the upgrade notes)</figcaption>
+<pre><code class="language-java">// before (WebTestClient)
+webTestClient.post().uri(PATH).body(Mono.just(request), CustomerRegistrationRequest.class).exchange()
+    .getResponseHeaders().get(AUTHORIZATION).get(0);
+// after (RestTestClient)
+restTestClient.post().uri(PATH).contentType(APPLICATION_JSON).body(request).exchange()
+    .getResponseHeaders().getFirst(AUTHORIZATION);</code></pre></figure>
+<p>Spot the <code>getFirst</code>: in Framework 7, <code>HttpHeaders</code> is no longer a <code>MultiValueMap</code>, so <code>get(...).get(0)</code> had to go.</p>
+
+<h3>What happens when CustomerIT runs</h3>
+<figure class="diagram">
+<svg viewBox="0 0 900 640" role="img" aria-label="Sequence diagram of CustomerIT. Failsafe loads the test class, which triggers SharedContainers to start Postgres and Kafka in Docker. Spring builds or reuses the cached application context, using ServiceConnection to point at Postgres, and Flyway migrates. Tomcat starts on a random port. The test calls register, RestTestClient posts to the app, the app inserts the customer and an outbox row in one transaction and returns 200 with a JWT. The test then gets all customers with the Bearer token, the app selects from Postgres and returns JSON, and the test asserts. When the JVM exits, Ryuk removes the containers.">
+  <defs>
+    <marker id="m4seq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="m4seqb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="120" height="44" rx="8"/><text class="lbl" x="80" y="47" text-anchor="middle">JUnit · failsafe</text>
+  <rect class="box sky" x="170" y="20" width="130" height="44" rx="8"/><text class="lbl" x="235" y="47" text-anchor="middle">SharedContainers</text>
+  <rect class="box" x="330" y="20" width="120" height="44" rx="8"/><text class="lbl" x="390" y="47" text-anchor="middle">Spring context</text>
+  <rect class="box" x="480" y="20" width="130" height="44" rx="8"/><text class="lbl" x="545" y="47" text-anchor="middle">RestTestClient</text>
+  <rect class="box hl" x="640" y="20" width="110" height="44" rx="8"/><text class="lbl" x="695" y="40" text-anchor="middle">App on Tomcat</text><text class="sm" x="695" y="56" text-anchor="middle">random port</text>
+  <rect class="box sky" x="780" y="20" width="100" height="44" rx="8"/><text class="lbl" x="830" y="47" text-anchor="middle">Postgres 19</text>
+  <path class="ln dash" d="M80 64V620"/><path class="ln dash" d="M235 64V620"/><path class="ln dash" d="M390 64V620"/>
+  <path class="ln dash" d="M545 64V620"/><path class="ln dash" d="M695 64V620"/><path class="ln dash" d="M830 64V620"/>
+
+  <path class="ln" d="M80 95H231" marker-end="url(#m4seq)"/><text class="sm" x="88" y="89">① first use → static { deepStart }</text>
+  <path class="ln" d="M235 125H826" marker-end="url(#m4seq)"/><text class="sm" x="245" y="119">docker run postgres:19.0-alpine (tmpfs), apache/kafka:4.4.0, ryuk</text>
+  <path class="ln dash" d="M830 150H239" marker-end="url(#m4seq)"/><text class="sm" x="600" y="144">ready on a random host port</text>
+
+  <path class="ln" d="M80 185H386" marker-end="url(#m4seq)"/><text class="sm" x="88" y="179">② @SpringBootTest: build (or reuse cached) context</text>
+  <path class="ln" d="M390 215H826" marker-end="url(#m4seq)"/><text class="sm" x="400" y="209">@ServiceConnection JDBC URL → Flyway V1…V5</text>
+  <path class="ln" d="M390 245H691" marker-end="url(#m4seq)"/><text class="sm" x="400" y="239">start Tomcat on port 0, relay, Kafka producer</text>
+
+  <path class="ln" d="M80 285H541" marker-end="url(#m4seq)"/><text class="sm" x="88" y="279">③ register(request)</text>
+  <path class="ln acc" d="M545 315H691" marker-end="url(#m4seqb)"/><text class="lbl acc" x="552" y="309">POST /customers</text>
+  <path class="ln acc" d="M695 345H826" marker-end="url(#m4seqb)"/><text class="sm" x="700" y="339">INSERT customer</text>
+  <text class="sm" x="700" y="361">+ outbox_event (1 tx)</text>
+  <path class="ln dash" d="M695 385H549" marker-end="url(#m4seq)"/><text class="sm" x="552" y="379">200 + JWT header</text>
+  <path class="ln dash" d="M545 410H84" marker-end="url(#m4seq)"/><text class="sm" x="300" y="404">token</text>
+
+  <path class="ln" d="M80 445H541" marker-end="url(#m4seq)"/><text class="sm" x="88" y="439">④ getAllCustomers(token)</text>
+  <path class="ln acc" d="M545 475H691" marker-end="url(#m4seqb)"/><text class="lbl acc" x="552" y="469">GET + Bearer</text>
+  <path class="ln" d="M695 505H826" marker-end="url(#m4seq)"/><text class="sm" x="704" y="499">SELECT …</text>
+  <path class="ln dash" d="M695 535H549" marker-end="url(#m4seq)"/><text class="sm" x="552" y="529">200 JSON list</text>
+  <path class="ln dash" d="M545 560H84" marker-end="url(#m4seq)"/><text class="sm" x="200" y="554">List&lt;CustomerDTO&gt; → assertThat(...).contains(expected)</text>
+
+  <path class="ln" d="M80 600H231" marker-end="url(#m4seq)"/><text class="sm" x="88" y="594">⑤ JVM exits</text>
+  <text class="sm" x="245" y="604">Ryuk removes all containers</text>
+</svg>
+<figcaption>Steps ① and ② happen once per JVM (and once per distinct context configuration). Every later journey test starts at ③, which is why the 5 CustomerIT tests plus AuthenticationIT and CustomerOutboxKafkaIT all share one app boot. Meanwhile the OutboxRelay polls in the background and ships the event to Kafka; CustomerOutboxKafkaIT is the test that watches that part.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><h4>Write small helpers that read like the client's actions</h4>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (excerpt)</figcaption>
+<pre><code class="language-java">/** Registers the customer and returns the JWT from the Authorization header. */
+private String register(CustomerRegistrationRequest request) {
+    return restTestClient.post()
+            .uri(CUSTOMER_PATH)
+            .accept(MediaType.APPLICATION_JSON)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(request)
+            .exchange()
+            .expectStatus()
+            .isOk()
+            .returnResult()
+            .getResponseHeaders()
+            .getFirst(AUTHORIZATION);
+}
+
+private List&lt;CustomerDTO&gt; getAllCustomers(String jwtToken) {
+    return restTestClient.get()
+            .uri(CUSTOMER_PATH)
+            .accept(MediaType.APPLICATION_JSON)
+            .header(AUTHORIZATION, "Bearer " + jwtToken)
+            .exchange()
+            .expectStatus()
+            .isOk()
+            .expectBody(CUSTOMER_LIST)
+            .returnResult()
+            .getResponseBody();
+}</code></pre></figure>
+  <p><code>CUSTOMER_LIST</code> is a <code>ParameterizedTypeReference&lt;List&lt;CustomerDTO&gt;&gt;</code>. Java erases generics at runtime, so this little anonymous subclass is how you tell the client "deserialise into a list of DTOs", not a list of maps.</p></li>
+
+  <li><h4>Then each test is a short story</h4>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void canDeleteCustomer() {
+    CustomerRegistrationRequest request = randomRegistrationRequest();
+    CustomerRegistrationRequest request2 = new CustomerRegistrationRequest(
+            request.name(), request.email() + ".uk", "password", request.age(), request.gender()
+    );
+
+    // create customer 1, then customer 2 (whose token we use)
+    register(request);
+    String jwtToken = register(request2);
+
+    int id = idOf(getAllCustomers(jwtToken), request.email());
+
+    // customer 2 deletes customer 1
+    restTestClient.delete()
+            .uri(CUSTOMER_PATH + "/{id}", id)
+            .header(AUTHORIZATION, "Bearer " + jwtToken)
+            .accept(MediaType.APPLICATION_JSON)
+            .exchange()
+            .expectStatus()
+            .isOk();
+
+    // customer 2 gets customer 1 by id
+    restTestClient.get()
+            .uri(CUSTOMER_PATH + "/{id}", id)
+            .accept(MediaType.APPLICATION_JSON)
+            .header(AUTHORIZATION, "Bearer " + jwtToken)
+            .exchange()
+            .expectStatus()
+            .isNotFound();
+}
+
+@Test
+void registeringTheSameEmailTwiceIsAConflict() {
+    CustomerRegistrationRequest request = randomRegistrationRequest();
+    register(request);
+
+    restTestClient.post()
+            .uri(CUSTOMER_PATH)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(request)
+            .exchange()
+            .expectStatus()
+            .isEqualTo(409);
+}</code></pre></figure>
+  <p>That last test has a history. During the upgrade, a duplicate email returned <strong>500</strong>: the catch-all <code>@ExceptionHandler(Exception.class)</code> in <code>DefaultExceptionHandler</code> beat the <code>@ResponseStatus(CONFLICT)</code> annotation on <code>DuplicateResourceException</code>. An explicit 409 handler fixed it, and this journey test makes sure it stays fixed.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> with the cursor on <code>DuplicateResourceException</code> greps every place it's thrown and handled</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>DefaultExceptionHandler</code>, then <kbd>/</kbd><code>CONFLICT</code> and <kbd>n</kbd> to hop between the 409 handlers</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>b</kbd> on the explicit 409 handler shows the blame line: the commit that fixed the 500</li>
+</ul></div>
+  <p><code>canUploadAndDownloadProfilePictures</code> goes further: it uploads <code>src/test/resources/female.jpeg</code> as multipart (a <code>MultipartBodyBuilder</code> body with <code>MULTIPART_FORM_DATA</code>), downloads it again, and compares the bytes. <code>FakeS3</code> stores the file, so no AWS needed.</p></li>
+
+  <li><h4>AuthenticationIT: the login journey</h4>
+  <p><code>canLogin</code> checks an unknown user gets 401, registers, logs in, and then checks the returned token's subject with the real <code>JWTUtil</code>. <code>wrongPasswordIsUnauthorized</code> covers the obvious-but-important negative case. Both extend the same base class, so they reuse the context <code>CustomerIT</code> already built.</p></li>
+</ol>
+
+<div class="callout theory">
+  <p class="t">Theory: Spring's test context cache</p>
+  <p>Spring caches application contexts keyed by their <em>configuration</em>: annotations, active profiles, properties, <code>@MockitoBean</code>s, and so on. Two test classes with identical configuration share one context. Change anything (add a <code>@MockitoBean</code>, a <code>@TestPropertySource</code>) and you get a second context. In our run there were exactly two full-app contexts: the shared one, and one for <code>CustomerTransactionsIT</code>, which has a spy bean and switches the relay off. Each extra context costs a full boot, so treat "new context" as a price, not a default.</p>
+</div>
+
+<h2 id="archunit">ArchUnit: architecture rules that fail the build</h2>
+<p>Every codebase has rules that live in people's heads: "controllers don't touch the database", "only the relay talks to Kafka". Heads forget, new people never knew. ArchUnit reads your compiled classes and turns those rules into tests.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/architecture/ArchitectureTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@AnalyzeClasses(packages = "com.amigoscode", importOptions = ImportOption.DoNotIncludeTests.class)
+class ArchitectureTest {
+
+    @ArchTest
+    static final ArchRule controllersDoNotTalkToPersistenceDirectly =
+            noClasses().that().areAnnotatedWith(RestController.class)
+                    .should().dependOnClassesThat().haveSimpleNameEndingWith("Dao")
+                    .orShould().dependOnClassesThat().haveSimpleNameEndingWith("Repository")
+                    .orShould().dependOnClassesThat().resideInAPackage("org.springframework.jdbc..")
+                    .because("controllers go through services; persistence is a service concern");
+
+    @ArchTest
+    static final ArchRule onlyTheOutboxTalksToKafka =
+            noClasses().that().resideOutsideOfPackage("com.amigoscode.outbox..")
+                    .should().dependOnClassesThat().resideInAnyPackage(
+                            "org.springframework.kafka..", "org.apache.kafka..")
+                    .because("events reach Kafka only through the transactional outbox relay");
+
+    @ArchTest
+    static final ArchRule outboxIsGenericInfrastructure =
+            noClasses().that().resideInAPackage("com.amigoscode.outbox..")
+                    .should().dependOnClassesThat().resideInAPackage("com.amigoscode.customer..")
+                    .because("the outbox must not know about the customer domain");
+
+    @ArchTest
+    static final ArchRule servicesDoNotDependOnTheWebLayer =
+            noClasses().that().areAnnotatedWith(Service.class)
+                    .should().dependOnClassesThat().areAnnotatedWith(RestController.class)
+                    .because("dependencies point inwards: web → service, never service → web");
+
+    @ArchTest
+    static final ArchRule noFieldInjection = NO_CLASSES_SHOULD_USE_FIELD_INJECTION;
+}</code></pre></figure>
+<p>Let's go through them, because each one encodes a real decision:</p>
+<ul>
+  <li><strong>Controllers don't talk to persistence.</strong> Transactions, auditing and outbox events live in the service. A controller that calls a repository directly bypasses all three. This is the Layered Architecture pattern, enforced.</li>
+  <li><strong>Only the outbox talks to Kafka.</strong> This is the most important one. If <code>CustomerService</code> called <code>kafkaTemplate.send(...)</code> directly, we'd be back to the dual-write bug from <a href="07-kafka-outbox.html">Chapter 7</a>: the database commit and the Kafka send can't be atomic, so one of them will eventually happen without the other. This rule makes that bug impossible to merge.</li>
+  <li><strong>The outbox is generic infrastructure.</strong> The <code>outbox</code> package stores and relays opaque JSON with an aggregate type and id. It must not import <code>Customer</code>; tomorrow an <code>Order</code> aggregate should be able to use it unchanged. Dependencies point from the domain to the infrastructure, not back.</li>
+  <li><strong>Services don't depend on the web layer.</strong> The Dependency Rule: outer layers depend on inner ones. A service that knows about a controller can't be reused from a Kafka listener or a scheduled job.</li>
+  <li><strong>No field injection.</strong> <code>@Autowired</code> on fields hides dependencies and makes classes impossible to build in a unit test without reflection. Constructor injection is what let us write <code>new CustomerService(...)</code> in <code>CustomerServiceTest</code>.</li>
+</ul>
+
+<div class="callout warn">
+  <p class="t">Gotcha: @Value counts as field injection</p>
+  <p>The field-injection rule flagged <code>S3Config</code> and <code>CorsConfig</code>, which had <code>@Value</code> on fields. We moved the values to <code>@Bean</code> method parameters. Bonus discovery: <code>@Value("${cors.allowed-origins}") List&lt;String&gt;</code> splits a comma-separated value by itself, so the old SpEL <code>#{'${...}'.split(',')}</code> wasn't needed.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">A developer adds <code>kafkaTemplate.send("customer.events", ...)</code> directly in <code>CustomerService.addCustomer</code>, "to make notifications faster". What happens on <code>mvn verify</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Everything passes; it's just a second way to publish</button>
+    <button data-k="b" type="button"><code>onlyTheOutboxTalksToKafka</code> fails, because <code>CustomerService</code> now depends on <code>org.springframework.kafka</code></button>
+    <button data-k="c" type="button">It doesn't compile, because <code>KafkaTemplate</code> isn't on the classpath</button>
+  </div>
+  <p class="explain">b. It compiles fine (spring-kafka is a dependency) and the behavioural tests might even pass. ArchUnit catches it because <code>com.amigoscode.customer</code> is outside <code>com.amigoscode.outbox..</code>. The <code>because(...)</code> text shows up in the failure message, so the developer learns <em>why</em> on the spot.</p>
+</div>
+
+<h2 id="coverage">JaCoCo: reading the coverage report</h2>
+<p>JaCoCo's <code>prepare-agent</code> goal sets <code>argLine</code> to attach its agent; both surefire and failsafe pick it up through <code>@{argLine}</code> and append to the same <code>target/jacoco.exec</code>. The <code>report</code> goal, bound to <code>verify</code>, turns that into HTML. So one <code>mvn verify</code> gives you coverage from unit <em>and</em> integration tests combined.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B -ntp verify
+open target/site/jacoco/index.html    # macOS; use xdg-open on Linux</code></pre></figure>
+<p>From my run's <code>target/site/jacoco/jacoco.csv</code>: <strong>545 of 609 lines (89.5%)</strong> and <strong>62 of 82 branches (75.6%)</strong>. Now do what <a href="03-testing-strategy.html">Chapter 3</a> said and read it as a smoke alarm. Where are the missed lines?</p>
+<ul>
+  <li><code>CustomerListDataAccessService</code>: 23 missed lines. That's the in-memory fake DAO, not used by the running app. Fine to ignore (or delete).</li>
+  <li><code>FakeS3</code>: 6 missed lines, mostly error paths of a test helper. Fine.</li>
+  <li><code>DefaultExceptionHandler</code>: 6 missed lines. Now that's interesting: some error mappings have no test. Which ones? Open the class in the report; red lines are never-executed, yellow diamonds are half-taken branches.</li>
+  <li><code>OutboxRelay</code> and <code>OutboxRepository</code>: 4 each. Worth a look, because the relay's failure paths are exactly where a bug would hurt.</li>
+</ul>
+<p>That's the right way to use coverage: not "get to 95%", but "which missed lines would I actually lose sleep over?"</p>
+
+<h2 id="run">Run the whole suite</h2>
+<p>Time to prove it all works. Docker must be running, with some free disk space (the containers themselves use tmpfs, but images still need room).</p>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: 94 tests, one command</p>
+  <p>Run this from the repo root. Here's the real tail of my run, trimmed to the interesting lines:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp verify
+
+[INFO] --- surefire:3.6.1:test (default-test) @ amigoscode-api ---
+... Container postgres:19.0-alpine started in PT1.793078S
+... Container apache/kafka:4.4.0 started in PT3.380679S
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.790 s -- in com.amigoscode.customer.CustomerControllerTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.303 s -- in com.amigoscode.customer.CustomerServiceTest
+[INFO] Tests run: 17, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.548 s -- in com.amigoscode.customer.CustomerJDBCDataAccessServiceTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.557 s -- in com.amigoscode.customer.CustomerRepositoryTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.854 s -- in com.amigoscode.architecture.ArchitectureTest
+[INFO] Results:
+[INFO] Tests run: 80, Failures: 0, Errors: 0, Skipped: 0
+
+[INFO] --- failsafe:3.6.1:integration-test (default) @ amigoscode-api ---
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 148.5 s -- in com.amigoscode.journey.CustomerIT
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.396 s -- in com.amigoscode.journey.CustomerOutboxKafkaIT
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.734 s -- in com.amigoscode.journey.AuthenticationIT
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.668 s -- in com.amigoscode.customer.CustomerTransactionsIT
+[INFO] Results:
+[INFO] Tests run: 14, Failures: 0, Errors: 0, Skipped: 0
+
+[INFO] --- failsafe:3.6.1:verify (default) @ amigoscode-api ---
+[INFO] --- jacoco:0.8.16:report (report) @ amigoscode-api ---
+[INFO] Analyzed bundle 'amigoscode-api' with 46 classes
+[INFO] BUILD SUCCESS
+[INFO] Total time:  03:04 min</code></pre></figure>
+  <p>You should see <strong>80</strong> surefire tests and <strong>14</strong> failsafe tests, all green. Look at the times: <code>CustomerServiceTest</code> ran 20 tests in 0.3 s, <code>CustomerJDBCDataAccessServiceTest</code> ran 17 against real Postgres in half a second. And then <code>CustomerIT</code>: 148.5 s. That's not the tests; the log says <code>Started CustomerIT in 141.234 seconds</code>. The first class in the failsafe JVM pays for booting the full app context, and my machine was busy with other builds during that run. The second context (<code>CustomerTransactionsIT</code>) started in 1.9 s. The earlier quiet runs recorded in the upgrade notes finished the whole build in about 42 s. Your numbers will vary; the 94 green tests shouldn't.</p>
+  <p>Running the finished repo instead of following along? Then you'll see <strong>87</strong> surefire and <strong>14</strong> failsafe tests, <strong>101</strong> in total: the tracing and retry work in <a href="16-observability.html">Chapter 16</a> adds seven unit tests.</p>
+</div>
+
+<div class="callout tip">
+  <p class="t">Run just a slice of the suite</p>
+  <p>No Docker handy? <code>mvn -B test -Dtest='JWTUtilTest,OutboxRelayTest,CustomerServiceTest,CustomerControllerTest,CustomerEventJsonTest,ArchitectureTest'</code> runs everything that doesn't need containers. One IT on its own: <code>mvn -B verify -Dit.test=CustomerIT -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false</code>.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal; run <code>cd backend &amp;&amp; mvn -B -ntp verify</code> there and hide it again with <kbd>Ctrl</kbd>+<kbd>/</kbd> while it churns</li>
+  <li>Prefer to watch the log next to your code? <kbd>Space</kbd><kbd>-</kbd> for a horizontal split, then <code>:term</code>; <kbd>Esc</kbd><kbd>Esc</kbd> leaves terminal-insert so you can scroll and <kbd>/</kbd>search for <code>FAIL</code></li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs all test files through neotest instead; the slower <code>*IT</code> classes are easier to run one at a time with <code>-Dit.test=CustomerIT</code> in the terminal</li>
+</ul></div>
+
+<h2 id="speed">Making it faster: reuse and parallelism</h2>
+<p>The suite is already quick, but here are the two knobs people reach for next, with honest caveats.</p>
+
+<h3>Testcontainers reuse</h3>
+<p>Normally Ryuk removes containers when the JVM exits, so every <code>mvn verify</code> boots Postgres and Kafka again (about 3.4 s in parallel). With reuse, the containers survive between runs and the next run attaches to them in milliseconds. Two steps: opt in on your machine, and mark the containers as reusable.</p>
+<figure class="code"><figcaption>~/.testcontainers.properties</figcaption>
+<pre><code class="language-properties">testcontainers.reuse.enable=true</code></pre></figure>
+<figure class="code"><figcaption>SharedContainers.java (the change)</figcaption>
+<pre><code class="language-java">new PostgreSQLContainer("postgres:19.0-alpine")
+        ...
+        .withReuse(true);</code></pre></figure>
+<p>Caveats: reused containers are not cleaned up by Ryuk, so you remove them yourself (<code>docker ps</code>, <code>docker rm -f</code>). Data survives between runs, which our UUID-suffixed test data tolerates, but a test that counts rows wouldn't. And it's a local-developer feature: leave the properties file off CI, where you want a clean slate every time. Since only your home-directory file enables it, <code>.withReuse(true)</code> is a no-op on machines that haven't opted in.</p>
+
+<h3>Parallel test execution</h3>
+<p>JUnit can run tests in parallel within one JVM (<code>junit.jupiter.execution.parallel.enabled=true</code> in <code>src/test/resources/junit-platform.properties</code>), and surefire can fork several JVMs (<code>forkCount</code>). Before you flip either switch, look at what's shared:</p>
+<ul>
+  <li><strong>The database.</strong> Most of our tests use unique emails and are safe. But <code>CustomerRepositoryTest</code> calls <code>underTest.deleteAll()</code> in <code>@BeforeEach</code>. In sequence that's harmless, because <code>@DataJpaTest</code> rolls it back. In parallel, that open transaction holds a row lock on every existing customer until the test ends, so a JDBC DAO test updating its own customer at the same moment just blocks and waits. Tests that count rows would see different numbers depending on timing. Parallelism turns "fine in sequence" into slow or flaky.</li>
+  <li><strong>Containers per fork.</strong> The singleton is per JVM. With <code>forkCount=4</code> you get four Postgres and four Kafka containers. That can be fine, but it costs memory and startup time.</li>
+  <li><strong>Spring contexts.</strong> The context cache is per JVM too, so each fork boots its own app context.</li>
+</ul>
+<p>My advice: measure first. Our build spends more time booting the app context than running tests, so parallelism would buy little here. In a codebase with hundreds of slow ITs, it's worth the isolation work.</p>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">A @WebMvcTest for the duplicate-email 409</p>
+  <p><code>CustomerIT.registeringTheSameEmailTwiceIsAConflict</code> proves the 409 end to end, but it needs Docker and the full app. Write the same guarantee as a slice test in <code>CustomerControllerTest</code>: when the service throws <code>DuplicateResourceException("email already taken")</code>, the API returns 409, the body's <code>message</code> is <code>"email already taken"</code>, and <strong>no JWT is issued</strong>.</p>
+  <details><summary>Hint</summary>
+  <p>Registration is public, so you don't need <code>@WithMockUser</code>. Use <code>doThrow(...).when(customerService).addCustomer(any())</code> because <code>addCustomer</code> returns <code>void</code>. Call <code>.exchange()</code> to get an <code>MvcTestResult</code> so you can assert on both the JSON body and the response headers.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">// add: import com.amigoscode.exception.DuplicateResourceException;
+
+@Test
+void registeringATakenEmailIs409AndIssuesNoToken() {
+    doThrow(new DuplicateResourceException("email already taken"))
+            .when(customerService).addCustomer(any());
+
+    MvcTestResult result = mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"Jamila","email":"jamila@amigoscode.com",
+                     "password":"password","age":19,"gender":"FEMALE"}
+                    """)
+            .exchange();
+
+    assertThat(result)
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.message").isEqualTo("email already taken");
+    assertThat(result.getResponse().getHeader(HttpHeaders.AUTHORIZATION)).isNull();
+}</code></pre>
+  <p>I ran this against the current code: <code>CustomerControllerTest</code> goes from 6 to 7 tests, all green. The "no token" assertion is the subtle one. The controller only issues the token <em>after</em> <code>addCustomer</code> returns, so an exception skips it. If someone reorders those lines, this test catches it.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Add two ArchUnit rules (one will surprise you)</p>
+  <p>Add these two rules to <code>ArchitectureTest</code>: (1) every class that implements <code>CustomerDao</code> must be annotated with <code>@Repository</code>; (2) the top-level packages under <code>com.amigoscode</code> must be free of dependency cycles. Run the test. One of them fails on the current code. Read the failure, decide whether the rule or the code is wrong, and fix it.</p>
+  <details><summary>Hint</summary>
+  <p>Rule 1: <code>classes().that().implement(CustomerDao.class).should().beAnnotatedWith(Repository.class)</code>. Why it matters: <code>@Repository</code> enables Spring's exception translation, turning raw SQL exceptions into the <code>DataAccessException</code> hierarchy, which <code>OptimisticLockingFailureException</code> belongs to. Rule 2: <code>slices().matching("com.amigoscode.(*)..").should().beFreeOfCycles()</code> from <code>com.tngtech.archunit.library.dependencies.SlicesRuleDefinition</code>. When it fails, the message lists the exact constructor parameter that closes the cycle. Ask yourself: does the JWT filter really need to know about <em>customers</em>, or just about <em>users</em>?</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">// imports to add
+import com.amigoscode.customer.CustomerDao;
+import org.springframework.stereotype.Repository;
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
+import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
+
+@ArchTest
+static final ArchRule daoImplementationsAreRepositories =
+        classes().that().implement(CustomerDao.class)
+                .should().beAnnotatedWith(Repository.class)
+                .because("@Repository turns SQL exceptions into Spring's DataAccessException hierarchy");
+
+@ArchTest
+static final ArchRule noPackageCycles =
+        slices().matching("com.amigoscode.(*)..").should().beFreeOfCycles();</code></pre>
+  <p>Rule 1 passes: the list, JPA and JDBC DAOs are all <code>@Repository</code>. Rule 2 fails. Here's what it printed when I ran it:</p>
+<pre><code class="language-bash">Cycle detected: Slice customer -&gt;
+                Slice jwt -&gt;
+                Slice customer
+  1. Dependencies of Slice customer
+    - Constructor &lt;com.amigoscode.customer.CustomerController.&lt;init&gt;(com.amigoscode.customer.CustomerService, com.amigoscode.jwt.JWTUtil)&gt; has parameter of type &lt;com.amigoscode.jwt.JWTUtil&gt;
+  2. Dependencies of Slice jwt
+    - Constructor &lt;com.amigoscode.jwt.JWTAuthenticationFilter.&lt;init&gt;(com.amigoscode.jwt.JWTUtil, com.amigoscode.customer.CustomerUserDetailsService)&gt; has parameter of type &lt;com.amigoscode.customer.CustomerUserDetailsService&gt;</code></pre>
+  <p>The controller needs <code>JWTUtil</code> to issue tokens, fine. But the JWT filter asks for the concrete <code>CustomerUserDetailsService</code>, even though its field is already typed as Spring Security's <code>UserDetailsService</code> interface. That's the Dependency Inversion Principle waiting to happen: depend on the abstraction.</p>
+<pre><code class="language-java">// backend/src/main/java/com/amigoscode/jwt/JWTAuthenticationFilter.java
+// remove: import com.amigoscode.customer.CustomerUserDetailsService;
+public JWTAuthenticationFilter(JWTUtil jwtUtil,
+                               UserDetailsService userDetailsService) {
+    this.jwtUtil = jwtUtil;
+    this.userDetailsService = userDetailsService;
+}</code></pre>
+  <p>With that one-line change, both new rules pass, and so does <code>CustomerControllerTest</code> (the <code>@MockitoBean CustomerUserDetailsService</code> is still a <code>UserDetailsService</code>, so it gets injected). Run the full <code>mvn verify</code> afterwards to be sure the real app context is happy too. The rule found a real design smell that no behavioural test could see.</p>
+  </details>
+</div>
+
+<div class="callout human">
+  <p class="t">Want a third? Try mutation testing</p>
+  <p>The PIT mission at the end of <a href="03-testing-strategy.html#coverage">Chapter 3's coverage section</a> works on exactly the tests from this chapter. Run it on <code>CustomerService</code> and see whether our <code>verify(...)</code> calls kill every mutant. It's a humbling and very satisfying hour.</p>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Surefire runs <code>*Test</code> in the <code>test</code> phase; failsafe runs <code>*IT</code> after <code>package</code> and fails the build in <code>verify</code>. The suffix is the switch.</li>
+  <li>Unit tests: build the class by hand, mock the boundaries, capture side effects with <code>ArgumentCaptor</code>, prove failures write nothing with <code>verifyNoInteractions</code>.</li>
+  <li><code>@WebMvcTest</code> plus <code>@Import</code> of your real security config tests the HTTP contract, filters and error mapping in about 2 seconds. <code>MockMvcTester</code> gives you AssertJ-style assertions.</li>
+  <li><code>@JsonTest</code> with a strict JSON literal pins the Kafka payload; Pact or Spring Cloud Contract are the next step when consumers multiply.</li>
+  <li>Singleton containers, tmpfs and <code>@ServiceConnection</code>: real Postgres 19 and Kafka 4.4, started once per JVM, in RAM, with zero property plumbing.</li>
+  <li>RestTestClient drives journey tests over real HTTP without dragging WebFlux into a servlet app.</li>
+  <li>ArchUnit turns architecture decisions into failing builds, including the one that keeps Kafka behind the outbox.</li>
+</ul>
+<p>In <a href="05-transactions.html">Chapter 5</a> we open <code>CustomerTransactionsIT</code> and use tests to <em>prove</em> theory: rollbacks, propagation, read-only transactions and a lost update that never happens.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

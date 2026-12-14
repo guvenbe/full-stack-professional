@@ -1,0 +1,48 @@
+name: CI - Rust event pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - rust/**
+      - .github/workflows/rust-ci.yml
+  push:
+    branches:
+      - main
+    paths:
+      - rust/**
+      - .github/workflows/rust-ci.yml
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI builds from scratch every time: incremental compilation only costs disk.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./rust
+    steps:
+      - uses: actions/checkout@v4
+      # rustup is preinstalled on the runner; it reads rust/rust-toolchain.toml
+      # and installs the pinned version + rustfmt, clippy and the wasm32 target.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (all crates, tests, benches)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (dashboard for WASM)
+        run: cargo clippy -p analytics-dashboard --target wasm32-unknown-unknown --features web -- -D warnings
+      # The Kafka test starts apache/kafka with testcontainers: Docker is
+      # available on ubuntu-latest, so no service containers are needed.
+      - name: Test
+        run: cargo test --workspace
+      - name: Benches compile
+        run: cargo bench --workspace --no-run

@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 3: How to think about tests · Full Stack Professional 2026</title>
+<meta name="claude:search" content="A theory chapter on testing strategy grounded in this codebase: the test pyramid, testing trophy and honeycomb, what unit, slice, integration, contract and end-to-end tests mean here, and a map from every layer to its tool and a real test file. Covers test doubles, why Testcontainers beats H2, flakiness, determinism, naming, F.I.R.S.T., coverage, mutation testing and where each suite runs in CI.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 3</p>
+    <h1>How to think about tests before you write one</h1>
+    <p class="lede">Pyramid, trophy, honeycomb: they're all answers to one question, "where do I get the most confidence per second?" By the end you'll know which test in this repo answers which question, and which one would catch the next bug.</p>
+    <div class="meta"><span>~50 min</span><span>theory</span><span>test pyramid</span><span>test doubles</span><span>Testcontainers</span><span>mutation testing</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Three test shapes side by side. The pyramid has a wide base of unit tests, fewer integration tests and a small tip of end-to-end tests. The trophy has a static-analysis base, a modest unit layer, a big integration bulge and a small end-to-end cup. The honeycomb has a small implementation-detail cell, a big integration hexagon and a small integrated cell on top.">
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M20 280L160 280L90 60Z" fill="rgb(255 255 255 / .35)"/>
+        <path d="M58 160H122"/>
+        <path d="M39 220H141"/>
+        <path d="M39 220L20 280H160L141 220Z" fill="#ff7a1a" fill-opacity=".25" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="200" y="252" width="120" height="28" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="228" y="210" width="64" height="36" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="196" y="110" width="128" height="94" rx="22" fill="#ff7a1a" fill-opacity=".25" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="236" y="68" width="48" height="36" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="408" y="70" width="44" height="30" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <path d="M395 112H465L500 172L465 232H395L360 172Z" fill="#ff7a1a" fill-opacity=".25" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="408" y="244" width="44" height="30" rx="6" fill="rgb(255 255 255 / .35)"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="90" y="128">E2E</text>
+        <text x="90" y="198">integration</text>
+        <text x="90" y="258">unit</text>
+        <text x="260" y="270">static</text>
+        <text x="260" y="232">unit</text>
+        <text x="260" y="162">integration</text>
+        <text x="260" y="90">E2E</text>
+        <text x="430" y="90">E2E</text>
+        <text x="430" y="168">integration</text>
+        <text x="430" y="184" font-size="11">(real deps)</text>
+        <text x="430" y="263" font-size="11">detail</text>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="90" y="312">Pyramid</text>
+        <text x="260" y="312">Trophy</text>
+        <text x="430" y="312">Honeycomb</text>
+      </g>
+      <text x="260" y="30" fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">orange = where each shape puts most of its tests</text>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">A test is a question you ask your code</h2>
+<p>Before we touch a single annotation, let's agree on what a test is <em>for</em>. It isn't for coverage numbers, and it isn't for making the CI badge green. A test is a question you ask your code, written down so a machine can ask it again every time anything changes. "Does registration write an outbox row?" "Does an expired token get a 401?" "Does the Activity page show the newest notification first?"</p>
+<p>Every question has a price: how long it takes to run, how much it breaks when you refactor, and how often it lies to you (fails when nothing is wrong, or passes when something is). And every question buys you a certain amount of <strong>confidence</strong>. Testing strategy is just shopping: get the most confidence for the least time and maintenance.</p>
+<p>Here's the trade-off in one picture. Each dot is a real test file in this repo. Further right means the test exercises more real stuff (real database, real Kafka, real browser), so a green run means more. Further down means it's slower and has more moving parts that can wobble.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 420" role="img" aria-label="Scatter of test types. The horizontal axis is realism from mocks to the whole system; the vertical axis is speed from milliseconds at the top to minutes at the bottom. ArchitectureTest, CustomerServiceTest and OutboxRelayTest are fast and low realism. CustomerControllerTest and CustomerEventJsonTest are fast and a bit more real. Vitest with MSW sits in the middle. CustomerRepositoryTest and NotificationRepositoryTest are real Postgres and take seconds. CustomerIT and CustomerOutboxKafkaIT are the full app with real Postgres and Kafka. Playwright mocked is a real browser with a fake backend. Full-stack Playwright and Selenium are the most real and the slowest.">
+  <defs>
+    <marker id="m3axis" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <path class="ln" d="M70 380H830" marker-end="url(#m3axis)"/>
+  <path class="ln" d="M70 380V30" marker-end="url(#m3axis)"/>
+  <text class="lbl" x="450" y="410" text-anchor="middle">realism: mocks → real Postgres/Kafka → whole system in a browser</text>
+  <text class="lbl" x="30" y="205" text-anchor="middle" transform="rotate(-90 30 205)">speed (ms at the top, minutes at the bottom)</text>
+  <text class="sm" x="80" y="48">milliseconds</text>
+  <text class="sm" x="80" y="372">minutes</text>
+  <!-- unit -->
+  <circle cx="120" cy="70" r="7" style="fill:var(--sky)"/><text class="lbl" x="132" y="66">ArchitectureTest</text>
+  <circle cx="140" cy="100" r="7" style="fill:var(--sky)"/><text class="lbl" x="152" y="96">CustomerServiceTest</text>
+  <circle cx="160" cy="128" r="7" style="fill:var(--sky)"/><text class="lbl" x="172" y="124">OutboxRelayTest</text>
+  <!-- slices -->
+  <circle cx="300" cy="160" r="7" style="fill:var(--sky)"/><text class="lbl" x="312" y="156">CustomerEventJsonTest</text>
+  <circle cx="330" cy="190" r="7" style="fill:var(--sky)"/><text class="lbl" x="342" y="186">CustomerControllerTest</text>
+  <circle cx="390" cy="125" r="7" style="fill:var(--sky)"/><text class="lbl" x="402" y="121">Vitest + MSW (React, Angular)</text>
+  <!-- integration -->
+  <circle cx="470" cy="235" r="8" fill="#ff7a1a"/><text class="lbl" x="484" y="231">CustomerRepositoryTest</text>
+  <circle cx="560" cy="270" r="8" fill="#ff7a1a"/><text class="lbl" x="574" y="266">CustomerIT · CustomerOutboxKafkaIT</text>
+  <circle cx="440" cy="300" r="7" style="fill:var(--sky)"/><text class="lbl" x="300" y="324">Playwright, mocked backend</text>
+  <!-- e2e -->
+  <circle cx="770" cy="345" r="8" fill="currentColor"/><text class="lbl" x="760" y="335" text-anchor="end">full-stack Playwright · Selenium (Ch. 14)</text>
+  <path class="ln dash" d="M110 60C300 160 520 230 790 355"/>
+  <text class="sm" x="640" y="246">the usual trade-off line</text>
+</svg>
+<figcaption>Orange dots are the sweet spot this course leans on: real Postgres and Kafka in Docker, still fast enough to run on every push. Things above the dashed line are bargains (fast and fairly realistic); that's why slice tests and MSW are so popular.</figcaption>
+</figure>
+
+<p>Notice there's no single "best" dot. A <code>CustomerServiceTest</code> run takes milliseconds and pinpoints the broken line, but it can't tell you that Postgres rejects your SQL. A full-stack Playwright test proves a human could really sign up, but when it fails you get "timed out waiting for heading", which tells you almost nothing about <em>why</em>. You want a portfolio.</p>
+
+<h2 id="shapes">Pyramid, trophy, honeycomb: three shapes, one argument</h2>
+<p>People draw testing strategies as shapes, and the shape is just a bar chart of "how many tests of each kind" turned sideways. You'll hear all three in interviews and code reviews, so let's get them straight.</p>
+
+<h3>The test pyramid (Mike Cohn, 2009)</h3>
+<p>Lots of unit tests at the bottom, fewer integration tests in the middle, a handful of UI tests at the top. The argument: unit tests are fast, cheap and precise; UI tests were (in 2009) slow, brittle Selenium scripts that broke whenever someone moved a button. So: push as much testing down as you can.</p>
+<p>The pyramid is still right about one thing that never changes: <strong>the top is expensive</strong>. Full end-to-end tests need everything running, they're the slowest, and a failure is the hardest to diagnose. Keep them few and make each one cover a whole user journey.</p>
+
+<h3>The testing trophy (Kent C. Dodds, 2018)</h3>
+<p>Kent drew this for frontend code. From the bottom: static analysis (types, linters), a modest layer of unit tests, a <em>big</em> layer of integration tests, and a small E2E cup. His slogan: "Write tests. Not too many. Mostly integration." In a React app, a "unit test" of a single hook with everything mocked tells you little. Rendering <code>&lt;Login&gt;</code> with the real router, real Chakra components and a fake <em>network</em> tells you a lot, and it still runs in a few hundred milliseconds.</p>
+<p>That's exactly how our React and Angular tests work: they render real components and stub only the HTTP boundary with MSW or <code>HttpTestingController</code>. You'll build them in Chapters <a href="11-react-testing.html">11</a> and <a href="13-angular-testing.html">13</a>.</p>
+
+<h3>The testing honeycomb (Spotify, 2018)</h3>
+<p>Spotify's engineers drew this for microservices. A small cell of "implementation detail" tests at the bottom, a big hexagon of <strong>integration tests</strong> in the middle, a small cell of "integrated" tests (tests that need <em>other</em> services running) at the top. Their reasoning: in a microservice, most of the code is glue. It receives JSON, talks to a database, publishes a message. The bugs live in the glue, so test the service as a whole against real infrastructure, and stub only the neighbouring services.</p>
+<p>That's our backend and notification-service. The interesting bugs there are "the SQL doesn't work on Postgres", "the transaction didn't roll back", "Kafka redelivered and we made two notifications". A Mockito test can't see any of those. Testcontainers can.</p>
+
+<div class="bars">
+  <div class="row"><span>Pyramid</span><div class="track"><div class="fill" style="width:85%">mostly unit · some integration · few E2E</div></div></div>
+  <div class="row"><span>Trophy</span><div class="track"><div class="fill acc" style="width:70%">mostly integration (component + fake network)</div></div></div>
+  <div class="row"><span>Honeycomb</span><div class="track"><div class="fill acc" style="width:75%">mostly service tests on real infrastructure</div></div></div>
+</div>
+
+<div class="callout human">
+  <p class="t">How I actually use these shapes</p>
+  <p>I don't pick one shape for the whole system. I pick one <em>per deployable</em>. The Spring services get a honeycomb (plenty of Testcontainers tests, unit tests where there's real logic like <code>CustomerService</code> or <code>NotificationFactory</code>). The frontends get a trophy (component tests with a fake network). The system as a whole gets the pyramid's skinny tip: a few journeys through real browsers and real services (<a href="14-e2e-fullstack.html">Chapter 14</a>). The shapes don't argue with each other; they describe different layers.</p>
+</div>
+
+<div class="callout theory">
+  <p class="t">Theory: what changed since 2009</p>
+  <p>The pyramid's base was wide because integration tests used to be slow and painful: shared test databases, manual setup, flaky environments. Docker and Testcontainers changed the economics. Starting a real Postgres 19 takes a couple of seconds and it's throwaway, so a test against it is no longer "expensive". When the price of a test type drops, you buy more of it. That's the whole story of the honeycomb.</p>
+</div>
+
+<h2 id="vocabulary">What "unit", "slice", "integration", "contract" and "E2E" mean here</h2>
+<p>These words get used loosely, and two developers can argue for an hour because one of them means "a test of one class" and the other means "a test that doesn't need Docker". So here's what they mean <em>in this course</em>, with one example each.</p>
+
+<h4>Unit test</h4>
+<p>One class (or a small cluster) with its collaborators replaced by test doubles. No Spring context, no I/O, runs in milliseconds. Example: <code>CustomerServiceTest</code> builds a real <code>CustomerService</code> with Mockito mocks for the DAO, the outbox and the audit log, then checks what the service <em>did</em> with them. Good for logic: branches, validation, "if the email exists, throw and write nothing".</p>
+
+<h4>Slice test</h4>
+<p>A Spring Boot specialty. Boot starts <em>part</em> of the application context: just the web layer (<code>@WebMvcTest</code>), just JPA plus a database (<code>@DataJpaTest</code>), just Jackson (<code>@JsonTest</code>). You get the real framework behaviour (request mapping, security filters, JSON binding, Hibernate) without booting everything. Example: <code>CustomerControllerTest</code> loads our real <code>SecurityFilterChain</code> and JWT filter, and mocks only <code>CustomerService</code>.</p>
+
+<h4>Integration test</h4>
+<p>Several real pieces wired together, including real infrastructure. In the backend that means a full <code>@SpringBootTest</code> on a random port with Postgres and Kafka from Testcontainers. Example: <code>CustomerIT</code> registers a customer over real HTTP and reads it back. I sometimes call these <strong>journey tests</strong> because they follow what a client does, step by step.</p>
+
+<h4>Contract test</h4>
+<p>A test that pins down the agreement between two separately deployed things. Our backend and the notification-service only share one thing: the JSON shape of a <code>CustomerEvent</code> on the <code>customer.events</code> topic. <code>CustomerEventJsonTest</code> fails if that shape changes, before the notification-service finds out the hard way in production. The frontends have their own contract-ish tests: MSW handlers and Playwright route mocks encode what the frontend <em>expects</em> the API to return.</p>
+
+<h4>End-to-end (E2E) test</h4>
+<p>A real browser driving the real UI. We have two flavours. Playwright against a <strong>mocked</strong> backend (fast, runs in CI on every push, tests the frontend as a whole) and Playwright or Selenium against the <strong>whole stack</strong>: React, both Spring services, Postgres and Kafka. The second kind lives in <code>e2e-tests/</code> and gets its own chapter, <a href="14-e2e-fullstack.html">Chapter 14</a>.</p>
+
+<div class="callout tip">
+  <p class="t">The one-line definitions</p>
+  <p>Unit: no framework. Slice: part of the framework. Integration: all of the app, real infrastructure. Contract: the shape two services agree on. E2E: a real browser and (ideally) everything behind it.</p>
+</div>
+
+<h2 id="map">The map: every layer, its tool, and a real file</h2>
+<p>This is the table to come back to. Every row is a real test file you can open right now. If you ever wonder "where would I test this?", find the layer in the left column.</p>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Layer</th><th>Kind</th><th>Tools</th><th>Example in the repo</th><th>Docker?</th></tr></thead>
+  <tbody>
+    <tr><td>Business logic (backend)</td><td>unit</td><td>JUnit 6, Mockito, AssertJ</td><td><code>backend/…/customer/CustomerServiceTest.java</code>, <code>outbox/OutboxRelayTest.java</code>, <code>jwt/JWTUtilTest.java</code></td><td>no</td></tr>
+    <tr><td>Business logic (notifications)</td><td>unit</td><td>JUnit 6, Mockito, <code>Clock.fixed</code></td><td><code>notification-service/…/notification/NotificationServiceTest.java</code>, <code>NotificationFactoryTest.java</code></td><td>no</td></tr>
+    <tr><td>Token compatibility across services</td><td>unit</td><td>jjwt + Spring Security decoder</td><td><code>notification-service/…/security/JwtCompatibilityTest.java</code></td><td>no</td></tr>
+    <tr><td>REST controllers + security</td><td>slice</td><td><code>@WebMvcTest</code>, <code>MockMvcTester</code>, <code>@MockitoBean</code></td><td><code>backend/…/customer/CustomerControllerTest.java</code>, <code>notification-service/…/NotificationControllerTest.java</code></td><td>no</td></tr>
+    <tr><td>Kafka payload shape</td><td>contract</td><td><code>@JsonTest</code>, <code>JacksonTester</code></td><td><code>backend/…/customer/event/CustomerEventJsonTest.java</code></td><td>no</td></tr>
+    <tr><td>Architecture rules</td><td>static</td><td>ArchUnit</td><td><code>backend/…/architecture/ArchitectureTest.java</code></td><td>no</td></tr>
+    <tr><td>JPA repositories</td><td>slice + real DB</td><td><code>@DataJpaTest</code>, Testcontainers Postgres 19</td><td><code>backend/…/customer/CustomerRepositoryTest.java</code>, <code>notification-service/…/NotificationRepositoryTest.java</code></td><td>yes</td></tr>
+    <tr><td>Plain JDBC DAO</td><td>integration</td><td><code>JdbcTemplate</code>, Testcontainers, Flyway</td><td><code>backend/…/customer/CustomerJDBCDataAccessServiceTest.java</code></td><td>yes</td></tr>
+    <tr><td>Whole backend over HTTP</td><td>integration (journey)</td><td><code>@SpringBootTest</code>, RestTestClient, Datafaker</td><td><code>backend/…/journey/CustomerIT.java</code>, <code>AuthenticationIT.java</code></td><td>yes</td></tr>
+    <tr><td>Transactions and concurrency</td><td>integration</td><td><code>@MockitoSpyBean</code>, <code>TransactionTemplate</code>, <code>CyclicBarrier</code></td><td><code>backend/…/customer/CustomerTransactionsIT.java</code> (<a href="05-transactions.html">Chapter 5</a>)</td><td>yes</td></tr>
+    <tr><td>Outbox → Kafka</td><td>integration</td><td>Testcontainers Kafka 4.4, Awaitility</td><td><code>backend/…/journey/CustomerOutboxKafkaIT.java</code> (<a href="09-testing-events.html">Chapter 9</a>)</td><td>yes</td></tr>
+    <tr><td>Kafka consumer, dedupe, DLT</td><td>integration</td><td>Testcontainers Kafka, Awaitility, MockMvc</td><td><code>notification-service/…/kafka/CustomerEventIntegrationTest.java</code>, <code>TransactionalRollbackIntegrationTest.java</code></td><td>yes</td></tr>
+    <tr><td>React components</td><td>component (trophy "integration")</td><td>Vitest 5, Testing Library, MSW 3</td><td><code>frontend/react/src/components/login/Login.test.jsx</code>, <code>src/Notifications.test.jsx</code></td><td>no</td></tr>
+    <tr><td>React HTTP clients</td><td>unit at the network edge</td><td>Vitest, MSW</td><td><code>frontend/react/src/services/client.test.js</code>, <code>notificationClient.test.js</code></td><td>no</td></tr>
+    <tr><td>Angular services, guards, interceptors</td><td>unit</td><td>Vitest via <code>@angular/build:unit-test</code>, <code>HttpTestingController</code></td><td><code>frontend/angular/src/app/services/customer/customer.service.spec.ts</code>, <code>interceptor/auth.interceptor.spec.ts</code></td><td>no</td></tr>
+    <tr><td>Angular components</td><td>component</td><td>TestBed, signals inputs, <code>vi.fn()</code></td><td><code>frontend/angular/src/app/components/login/login.component.spec.ts</code>, <code>activity/activity.component.spec.ts</code></td><td>no</td></tr>
+    <tr><td>Frontend in a real browser, fake backend</td><td>E2E (mocked)</td><td>Playwright 1.66, <code>page.route()</code></td><td><code>frontend/react/e2e/smoke.spec.js</code>, <code>frontend/angular/e2e/login.spec.ts</code>, <code>activity.spec.ts</code></td><td>no</td></tr>
+    <tr><td>Frontend against a running stack</td><td>E2E (real)</td><td>Playwright, opt-in env var</td><td><code>frontend/react/e2e/fullstack.spec.js</code> (<code>E2E_FULLSTACK=1</code>), Angular with <code>E2E_REAL_BACKEND=true</code></td><td>compose</td></tr>
+    <tr><td>Whole system, started by the test</td><td>E2E (real)</td><td>Testcontainers + Playwright + Selenium</td><td><code>e2e-tests/</code>, see <a href="14-e2e-fullstack.html">Chapter 14</a></td><td>yes</td></tr>
+  </tbody>
+</table>
+</div>
+<p>(The <code>…</code> stands for <code>src/test/java/com/amigoscode</code> or <code>src/test/java/com/amigoscode/notification</code>.)</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> is fuzzy, so <code>notifsvctest</code> finds <code>NotificationServiceTest.java</code> and <code>outboxrelaytest</code> finds <code>OutboxRelayTest.java</code>; no need to type the <code>…</code> path</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens the neo-tree explorer if you would rather browse <code>src/test/java</code> folder by folder; <kbd>Enter</kbd> opens, <kbd>q</kbd> closes</li>
+  <li>Opened a few of them? <kbd>Space</kbd><kbd>,</kbd> switches between open buffers and <kbd>Shift</kbd>+<kbd>h</kbd> / <kbd>Shift</kbd>+<kbd>l</kbd> cycle through them</li>
+  <li>This page has Vim keys too: <kbd>j</kbd> / <kbd>k</kbd> scroll, <kbd>]</kbd><kbd>]</kbd> / <kbd>[</kbd><kbd>[</kbd> jump between sections, <kbd>?</kbd> lists the rest</li>
+</ul></div>
+
+<h2 id="bug-hunt">Bug hunt: which test would catch this?</h2>
+<p>Here's the game that makes the map stick. I describe a bug somebody could plausibly commit on a Friday afternoon. You tell me which test turns red. Some bugs can only be caught by one layer, and that's the whole argument for having layers.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Bug 1: someone renames the record component <code>occurredAt</code> to <code>timestamp</code> in <code>CustomerEvent</code> ("it reads better"). The backend compiles. Which test fails first?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>CustomerServiceTest</code>, because it checks the event</button>
+    <button data-k="b" type="button"><code>CustomerEventJsonTest</code>, because it compares the JSON strictly against the agreed contract</button>
+    <button data-k="c" type="button">The mocked Playwright smoke test</button>
+  </div>
+  <p class="explain">Right, b. <code>CustomerServiceTest</code> uses accessor methods and would just get recompiled against the new name; it never sees JSON. The mocked Playwright tests don't talk to the backend at all. Only the contract test notices that the wire format changed, and that's precisely the change that would break the notification-service.</p>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Bug 2: to "save a hop", a developer injects <code>CustomerRepository</code> straight into <code>CustomerController</code> and calls <code>findAll()</code> there. Every endpoint still returns the right JSON. What fails?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>ArchitectureTest</code>: controllers must not depend on DAOs or repositories</button>
+    <button data-k="b" type="button"><code>CustomerIT</code>: the response would be different</button>
+    <button data-k="c" type="button">Nothing, it's a style choice</button>
+  </div>
+  <p class="explain">a. Behaviour-wise nothing changed, so behavioural tests stay green. But the controller just skipped the service layer, which is where transactions, auditing and the outbox live. The next endpoint someone writes that way will forget to emit an event. An ArchUnit rule turns that design decision into a failing build.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Bug 3: in <code>OutboxRepository.insert</code>, someone "cleans up" the SQL and changes <code>?::jsonb</code> to plain <code>?</code>. Which test catches it?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>OutboxRelayTest</code>, it tests the outbox</button>
+    <button data-k="b" type="button"><code>CustomerEventOutboxTest</code>, it checks the outbox row</button>
+    <button data-k="c" type="button">Any Testcontainers test that registers a customer, because real Postgres refuses to put a varchar into a <code>JSONB</code> column</button>
+  </div>
+  <p class="explain">c. Both unit tests mock <code>OutboxRepository</code>, so the SQL never runs. The first test that sends the statement to a real Postgres (<code>CustomerIT.canRegisterCustomer</code>, <code>CustomerOutboxKafkaIT</code>, the transaction tests) fails with "column payload is of type jsonb but expression is of type character varying". An in-memory H2 database might not even have a <code>jsonb</code> type to complain about. Which brings us to the next section.</p>
+</div>
+
+<h2 id="doubles">Test doubles: dummy, stub, spy, mock, fake</h2>
+<p>"Mock" has become the word for every stand-in object, the way "Hoover" means every vacuum cleaner. Gerard Meszaros gave us better vocabulary in <em>xUnit Test Patterns</em> (2007), and Martin Fowler popularised it. The umbrella term is <strong>test double</strong> (like a stunt double), and there are five kinds. The difference is what the double <em>does</em> and what you <em>check</em>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 300" role="img" aria-label="Five test doubles on a line from least to most behaviour. Dummy: passed in, never used. Stub: returns canned answers. Spy: a real object that records calls. Mock: you verify the calls it received. Fake: a working, simplified implementation. Under each is an example from this repository.">
+  <defs>
+    <marker id="m3dbl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <path class="ln acc" d="M30 40H830" marker-end="url(#m3dbl)"/>
+  <text class="lbl acc" x="430" y="28" text-anchor="middle">more real behaviour →</text>
+  <rect class="box" x="20" y="60" width="152" height="220" rx="12"/>
+  <text class="ttl" x="96" y="88" text-anchor="middle">Dummy</text>
+  <text class="lbl" x="96" y="112" text-anchor="middle">fills a parameter,</text>
+  <text class="lbl" x="96" y="128" text-anchor="middle">never used</text>
+  <text class="sm" x="96" y="190" text-anchor="middle">onSuccess={vi.fn()}</text>
+  <text class="sm" x="96" y="206" text-anchor="middle">in CreateCustomerForm</text>
+  <text class="sm" x="96" y="222" text-anchor="middle">validation tests</text>
+  <rect class="box sky" x="190" y="60" width="152" height="220" rx="12"/>
+  <text class="ttl" x="266" y="88" text-anchor="middle">Stub</text>
+  <text class="lbl" x="266" y="112" text-anchor="middle">returns canned</text>
+  <text class="lbl" x="266" y="128" text-anchor="middle">answers</text>
+  <text class="sm" x="266" y="190" text-anchor="middle">when(dao.select…)</text>
+  <text class="sm" x="266" y="206" text-anchor="middle">.thenReturn(…)</text>
+  <text class="sm" x="266" y="222" text-anchor="middle">MSW handlers</text>
+  <rect class="box sky" x="360" y="60" width="152" height="220" rx="12"/>
+  <text class="ttl" x="436" y="88" text-anchor="middle">Spy</text>
+  <text class="lbl" x="436" y="112" text-anchor="middle">real object that</text>
+  <text class="lbl" x="436" y="128" text-anchor="middle">records calls</text>
+  <text class="sm" x="436" y="190" text-anchor="middle">@MockitoSpyBean</text>
+  <text class="sm" x="436" y="206" text-anchor="middle">CustomerEventOutbox</text>
+  <text class="sm" x="436" y="222" text-anchor="middle">vi.spyOn(router, …)</text>
+  <rect class="box hl" x="530" y="60" width="152" height="220" rx="12"/>
+  <text class="ttl" x="606" y="88" text-anchor="middle">Mock</text>
+  <text class="lbl" x="606" y="112" text-anchor="middle">you verify the</text>
+  <text class="lbl" x="606" y="128" text-anchor="middle">calls it received</text>
+  <text class="sm" x="606" y="190" text-anchor="middle">verify(outbox)</text>
+  <text class="sm" x="606" y="206" text-anchor="middle">.append(captor…)</text>
+  <text class="sm" x="606" y="222" text-anchor="middle">httpMock.expectOne(BASE)</text>
+  <rect class="box" x="700" y="60" width="140" height="220" rx="12"/>
+  <text class="ttl" x="770" y="88" text-anchor="middle">Fake</text>
+  <text class="lbl" x="770" y="112" text-anchor="middle">working, simpler</text>
+  <text class="lbl" x="770" y="128" text-anchor="middle">implementation</text>
+  <text class="sm" x="770" y="190" text-anchor="middle">FakeS3 (files</text>
+  <text class="sm" x="770" y="206" text-anchor="middle">on disk)</text>
+  <text class="sm" x="770" y="222" text-anchor="middle">e2e mockBackend.js</text>
+  <text class="sm" x="430" y="298" text-anchor="middle">Stubs feed the code under test; mocks are what you assert on. Same Mockito object can be either.</text>
+</svg>
+<figcaption>The five kinds of test double, each with a real example from this repo.</figcaption>
+</figure>
+
+<h3>Dummy: just filling a seat</h3>
+<p>A dummy gets passed in because a signature demands it, and nobody ever touches it. In <code>CreateCustomerForm.test.jsx</code> the validation tests render <code>&lt;CreateCustomerForm onSuccess={vi.fn()} /&gt;</code>. The form needs a callback, but those tests never submit, so the function is a dummy. On the backend, in <code>CustomerServiceTest.getAllCustomers()</code>, the <code>s3Service</code> and <code>s3Buckets</code> mocks are dummies too: the constructor wants them, the method under test never calls them.</p>
+
+<h3>Stub: canned answers</h3>
+<p>A stub answers questions with prepared replies so the code under test can take a particular path. You don't assert on the stub itself.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">// a stub: "if anybody asks for customer 10, here's Alex"
+when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+CustomerDTO actual = underTest.getCustomer(id);
+
+assertThat(actual).isEqualTo(expected);   // we assert on the RESULT, not on the stub</code></pre></figure>
+<p>MSW handlers are stubs too, just at the network boundary instead of the object boundary. <code>frontend/react/src/test/handlers.js</code> answers <code>POST /api/v1/auth/login</code> with a token when the password is <code>password</code> and a 401 otherwise. The React code under test is completely real, including axios; only the HTTP response is canned. That's why I like stubbing the network rather than <code>axios</code>: you can swap axios for <code>fetch</code> tomorrow and the tests don't care.</p>
+
+<h3>Spy: the real thing, with a notebook</h3>
+<p>A spy wraps a real object. It behaves normally unless you tell it otherwise, and it records what happened. <code>CustomerTransactionsIT</code> uses <code>@MockitoSpyBean CustomerEventOutbox</code>: the real bean writes real outbox rows, except in the one test that makes <code>append</code> throw to prove the whole transaction rolls back. In Angular, <code>login.component.spec.ts</code> does <code>vi.spyOn(TestBed.inject(Router), 'navigate')</code>: the real router, but now we can check it was asked to go to <code>/customers</code>.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: spying on a proxied bean</p>
+  <p>The first version of <code>CustomerTransactionsIT</code> spied <code>OutboxRepository</code>, which is <code>@Transactional</code> and therefore a CGLIB proxy. <code>doThrow(...).when(repo).insert(any())</code> went through the transaction interceptor, blew up with "No existing transaction found for propagation 'mandatory'", and left a half-finished stubbing behind that silently broke the <em>next</em> test. The fix was to spy a plain, unproxied bean. <a href="05-transactions.html">Chapter 5</a> tells the full story.</p>
+</div>
+
+<h3>Mock: assert on the conversation</h3>
+<p>A mock is a double you <em>verify</em>: the test passes or fails based on which calls it received. Use mocks when the interesting outcome is a side effect, something the method does to the outside world rather than something it returns. Our best example: "registration must write a <code>CUSTOMER_REGISTERED</code> event to the outbox".</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">ArgumentCaptor&lt;CustomerEvent&gt; eventCaptor = ArgumentCaptor.forClass(CustomerEvent.class);
+verify(customerEventOutbox).append(eventCaptor.capture());
+assertThat(eventCaptor.getValue())
+        .extracting(CustomerEvent::type, CustomerEvent::customerId,
+                CustomerEvent::name, CustomerEvent::email)
+        .containsExactly(CustomerEventType.CUSTOMER_REGISTERED, 42, "Alex", email);</code></pre></figure>
+<p>Angular's <code>HttpTestingController</code> is a mock of the HTTP backend: <code>httpMock.expectOne(BASE)</code> asserts that exactly one request went out, and <code>httpMock.verify()</code> in <code>afterEach</code> fails the test if any unexpected request was made.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>CustomerServiceTest</code>, then <kbd>/</kbd><code>eventCaptor</code> and <kbd>Enter</kbd> to land on the mock verification</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>append</code> jumps into <code>CustomerEventOutbox</code>, the real class behind the mock; <kbd>Ctrl</kbd>+<kbd>o</kbd> comes back</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on the <code>customerEventOutbox</code> field lists every stub and <code>verify</code> in the file: a quick feel for how mock-heavy the class is</li>
+  <li>Cursor inside the test method, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs just that test, no Docker needed</li>
+</ul></div>
+<div class="callout theory">
+  <p class="t">Theory: classicist vs mockist</p>
+  <p>There are two schools. <strong>Mockists</strong> ("London school") mock every collaborator and verify interactions. <strong>Classicists</strong> ("Detroit school") use real collaborators where they can and assert on state. Over-mocking couples your tests to <em>how</em> the code works, so refactors break tests even when behaviour is unchanged. My rule: mock at the boundary of what you own (DAO, outbox, S3 client, HTTP), use real objects inside it. Notice that <code>CustomerServiceTest</code> uses a <em>real</em> <code>CustomerDTOMapper</code>; there's no reason to fake a pure function.</p>
+</div>
+
+<h3>Fake: a working, simpler implementation</h3>
+<p>A fake actually works, it just takes a shortcut that makes it unsuitable for production. <code>backend/src/main/java/com/amigoscode/s3/FakeS3.java</code> implements the AWS <code>S3Client</code> interface by writing files under <code>~/.amigoscode/s3</code>. When <code>aws.s3.mock=true</code> (the default in <code>application.yml</code>), <code>S3Config</code> hands out a <code>FakeS3</code>, which is why <code>CustomerIT</code> can upload and download a real JPEG without an AWS account. <code>CustomerListDataAccessService</code> is a fake DAO backed by an <code>ArrayList</code>. And <code>frontend/react/e2e/support/mockBackend.js</code> calls itself "a tiny in-memory fake" of both services, installed with Playwright's <code>page.route()</code>: it really stores the customers you register during the test.</p>
+<p>In <a href="15-terraform-localstack.html">Chapter 15</a> we replace <code>FakeS3</code> with LocalStack, which is a much more faithful fake of AWS. That's the general direction of travel: the more faithful the stand-in, the more the test proves.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> and type <code>FakeS3</code> to jump to the class from anywhere in the workspace</li>
+  <li>In <code>S3Config</code>, <kbd>g</kbd><kbd>I</kbd> on <code>S3Client</code> lists its implementations; ours is the one under <code>com.amigoscode.s3</code></li>
+  <li><kbd>K</kbd> on any <code>S3Client</code> method shows the AWS javadoc, handy for seeing how much of the interface the fake skips</li>
+</ul></div>
+
+<h2 id="real-deps">Why we test against real Postgres, not H2</h2>
+<p>For years, Spring tutorials (including the original course, in places) ran repository tests on H2, an in-memory Java database, because it was instant and needed no setup. H2 has a "PostgreSQL compatibility mode" and it's tempting to believe it. Here's why we don't.</p>
+<p>Look at what our own migrations and SQL use. All of this is real code in the repo:</p>
+<figure class="code"><figcaption>backend/src/main/resources/db/migration/V3__Create_Outbox_Event.sql (excerpt)</figcaption>
+<pre><code class="language-sql">CREATE TABLE outbox_event (
+    id             UUID PRIMARY KEY,
+    ...
+    payload        JSONB       NOT NULL,           -- serialized CustomerEvent
+    -- clock_timestamp() (not now()) so rows inserted in one transaction still get
+    -- distinct, increasing timestamps: now() is frozen at transaction start.
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    published_at   TIMESTAMPTZ,
+    attempts       INT         NOT NULL DEFAULT 0
+);
+
+-- Partial index: the relay only ever looks at unpublished rows.
+CREATE INDEX outbox_event_unpublished_idx
+    ON outbox_event (created_at)
+    WHERE published_at IS NULL;</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRepository.java (excerpt)</figcaption>
+<pre><code class="language-sql">SELECT o.id, o.aggregate_type, o.aggregate_id, o.event_type,
+       o.payload::text AS payload, o.trace_parent, o.attempts
+FROM outbox_event o
+WHERE o.published_at IS NULL
+  AND o.next_attempt_at &lt;= now()
+  AND NOT EXISTS (SELECT 1
+                  FROM outbox_event earlier
+                  WHERE earlier.aggregate_id = o.aggregate_id
+                    AND earlier.published_at IS NULL
+                    AND earlier.created_at &lt; o.created_at)
+ORDER BY o.created_at
+LIMIT ?
+FOR UPDATE SKIP LOCKED</code></pre></figure>
+<p>Count the Postgres-isms: <code>JSONB</code>, the <code>::jsonb</code> and <code>::text</code> casts, <code>clock_timestamp()</code>, a partial index, <code>FOR UPDATE SKIP LOCKED</code>, and in the JDBC DAO an <code>INSERT … RETURNING id</code>. Some of these H2 can't parse at all. Others it parses but doesn't <em>behave</em> the same, and behaviour is what matters. <code>SKIP LOCKED</code> is the best example: the whole point is how Postgres's row locks interact between concurrent transactions. Even a database that accepts the keywords is testing its own locking engine, not the one you run in production.</p>
+<p>So H2 leaves you two bad options: avoid the features that make Postgres great (and that we teach in <a href="06-sql-workout.html">Chapter 6</a>), or keep two sets of SQL. And there's a third, sneakier problem: tests that pass on H2 and fail on Postgres. That's the worst kind of test, one that lies with a straight face.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>V3__</code> opens <code>V3__Create_Outbox_Event.sql</code></li>
+  <li>Cursor on <code>outbox_event</code> and <kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> greps the word across the repo: the migration, the SQL strings in <code>OutboxRepository</code>, and the tests that read the table</li>
+  <li>Count the Postgres-isms yourself: <kbd>/</kbd><code>SKIP LOCKED</code> then <kbd>n</kbd> to see if it appears anywhere else</li>
+</ul></div>
+
+<div class="tiles">
+  <div class="tile"><b>Same engine</b><span>Testcontainers runs <code>postgres:19.0-alpine</code>, the same major version as <code>docker-compose.yml</code></span></div>
+  <div class="tile"><b>Same migrations</b><span>Flyway runs V1, V2, V3… exactly as in production</span></div>
+  <div class="tile"><b>Throwaway</b><span>Data dir on tmpfs (RAM), container removed when the JVM exits</span></div>
+  <div class="tile"><b>Same for Kafka</b><span><code>apache/kafka:4.4.0</code> in KRaft mode instead of an embedded broker</span></div>
+</div>
+
+<div class="callout human">
+  <p class="t">When a fake is still fine</p>
+  <p>I'm not anti-fake. <code>FakeS3</code> is fine because we never test S3 behaviour itself; we test that <em>our</em> code stores and returns bytes. The test I'd ask before reaching for a fake: "do any of my bugs live in the difference between the fake and the real thing?" For S3 bytes, no. For SQL on Postgres, yes, constantly.</p>
+</div>
+
+<h2 id="flaky">Fast, deterministic, and never flaky</h2>
+<p>A flaky test passes and fails on the same code. It's worse than no test, because it teaches the whole team to click "re-run" instead of reading failures. Nearly all flakiness comes from three sources: <strong>time</strong>, <strong>shared state</strong> and <strong>randomness you don't control</strong>. Let's take them one at a time.</p>
+
+<h3>Never sleep. Wait for a condition.</h3>
+<p>Asynchronous code (our outbox relay runs every 500 ms; Kafka consumers run on their own threads) tempts you to write <code>Thread.sleep(2000)</code> and hope. On your laptop 2 seconds is plenty. On a busy CI runner it isn't, so the test fails one time in twenty. If you bump it to 10 seconds, every run is 10 seconds slower, forever.</p>
+<p>The fix is to <em>poll for the condition</em> with a timeout. Awaitility does exactly that:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerOutboxKafkaIT.java (excerpt)</figcaption>
+<pre><code class="language-java">private List&lt;ConsumerRecord&lt;String, String&gt;&gt; awaitRecords(String key, int count) {
+    return await()
+            .atMost(Duration.ofSeconds(30))
+            .pollInterval(Duration.ofMillis(200))
+            .until(() -&gt; consumer.recordsWithKey(key), records -&gt; records.size() &gt;= count);
+}</code></pre></figure>
+<p>This returns as soon as the records arrive (usually well under a second), and only waits the full 30 seconds if something is really broken. Fast when green, patient when slow, loud when red.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>/</kbd> then <code>Thread.sleep</code> greps the whole repo; in a healthy test suite the list should be empty or very short</li>
+  <li>In <code>CustomerOutboxKafkaIT</code>, <kbd>*</kbd> on <code>awaitRecords</code> highlights it and <kbd>n</kbd> steps through every caller in the file</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>await</code> takes you into Awaitility's source if you want to see the polling loop</li>
+</ul></div>
+<p>The browser world has the same idea built in. Playwright's <code>await expect(locator).toBeVisible()</code> retries until the element shows up or the timeout expires. That's called <strong>auto-waiting</strong>, and it's the main reason Playwright tests are less flaky than old Selenium scripts full of <code>Thread.sleep</code>. Testing Library's <code>findByText</code> and <code>waitFor</code> do the same inside Vitest. Selenium 4 has explicit waits (<code>WebDriverWait</code>) that you have to remember to use; you'll meet both tools in <a href="14-e2e-fullstack.html">Chapter 14</a>.</p>
+
+<h3>Control the clock</h3>
+<p>Code that calls <code>Instant.now()</code> produces a different value on every run, so you can't assert on it exactly. The notification-service solves this properly: it injects a <code>java.time.Clock</code> bean, and tests pass <code>Clock.fixed(NOW, ZoneOffset.UTC)</code>:</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">private static final Instant NOW = Instant.parse("2026-12-13T12:00:00Z");
+...
+underTest = new NotificationService(processedEvents, notifications, factory, sender,
+        Clock.fixed(NOW, ZoneOffset.UTC));
+...
+assertThat(inbox.getValue().getProcessedAt()).isEqualTo(NOW);   // exact, every time</code></pre></figure>
+<p>The backend is less strict. <code>CustomerEvent.create(...)</code> calls <code>Instant.now()</code> directly, so <code>CustomerServiceTest</code> can only say <code>assertThat(event.occurredAt()).isNotNull()</code>. That's an honest compromise, and also a nice refactoring exercise if you want one. On the frontend, <code>Notifications.test.jsx</code> uses Vitest's fake timers (<code>vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })</code>) to test the 5-second polling without actually waiting 5 seconds.</p>
+
+<h3>Random data, but unique and reproducible</h3>
+<p>Our Testcontainers tests share one Postgres for the whole run (that's what makes them fast). So tests must not step on each other's data. The trick is: every test creates its own data with unique keys, and never assumes the table is empty.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (excerpt)</figcaption>
+<pre><code class="language-java">static CustomerRegistrationRequest randomRegistrationRequest() {
+    String name = FAKER.name().fullName();
+    String email = FAKER.name().lastName() + "-" + UUID.randomUUID() + "@amigoscode.com";
+    int age = RANDOM.nextInt(1, 100);
+    Gender gender = age % 2 == 0 ? Gender.MALE : Gender.FEMALE;
+    return new CustomerRegistrationRequest(name, email, "password", age, gender);
+}</code></pre></figure>
+<p><a href="https://www.datafaker.net/">Datafaker</a> (the maintained successor of java-faker) gives realistic names, and the UUID guarantees uniqueness. Realistic data finds bugs that <code>"test"</code> and <code>"foo"</code> never will: apostrophes in names, long surnames, Unicode. Then the test looks up "the customer with <em>my</em> email" instead of "the first customer", so it doesn't care what other tests left behind.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: randomness that you can't replay</p>
+  <p>Random data has a cost: when a test fails because of one specific random value, you want to reproduce it. If that bites you, log the generated values in the assertion message, or seed the generator (<code>new Faker(new Random(seed))</code>) and print the seed. The CI log then contains everything you need to replay the failure.</p>
+</div>
+
+<h3>Isolate shared state</h3>
+<p>Other shared state to watch for: <code>localStorage</code> in frontend tests (our React <code>setup.js</code> clears it after every test, and resets MSW handlers), Spring's cached application context (a test that changes a bean's state leaks into the next test class that reuses the context), and Kafka topics (the notification-service's rollback test uses its own topic, <code>customer.events.rollback-test</code>, so other tests' messages can't interfere).</p>
+
+<h2 id="first">Good tests are F.I.R.S.T. and read like a story</h2>
+<p>The F.I.R.S.T. acronym (from Tim Ottinger and Brett Schuchert, popularised by <em>Clean Code</em>) is a handy checklist for reviewing a test:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Letter</th><th>Means</th><th>In this repo</th></tr></thead>
+  <tbody>
+    <tr><td><b>F</b>ast</td><td>Runs in milliseconds to seconds, so you run it constantly</td><td>Unit and slice tests need no Docker; Testcontainers start once per JVM</td></tr>
+    <tr><td><b>I</b>ndependent</td><td>No test depends on another having run first</td><td>UUID emails; MSW <code>resetHandlers()</code>; no shared mutable statics</td></tr>
+    <tr><td><b>R</b>epeatable</td><td>Same result on any machine, any time</td><td>Real Postgres in Docker instead of "the dev DB"; <code>Clock.fixed</code>; Awaitility instead of sleeps</td></tr>
+    <tr><td><b>S</b>elf-validating</td><td>Pass or fail, no reading logs to decide</td><td>AssertJ assertions everywhere; no <code>System.out.println</code> checks</td></tr>
+    <tr><td><b>T</b>imely</td><td>Written with (or before) the code, not months later</td><td>Every chapter in this course ends with a test proving the step</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>Given, when, then</h3>
+<p>A test is easier to read when it has three visible parts: the setup, the action, the check. Behaviour-driven development calls them <strong>given / when / then</strong>; others say arrange / act / assert. Same thing. Our backend tests mark the sections with comments:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void willThrowWhenEmailExistsWhileAddingACustomer() {
+    // Given
+    String email = "alex@gmail.com";
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(true);
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+
+    // When
+    assertThatThrownBy(() -&gt; underTest.addCustomer(request)).isInstanceOf(DuplicateResourceException.class).hasMessage("email already taken");
+
+    // Then
+    verify(customerDao, never()).insertCustomer(any());
+    verifyNoInteractions(customerEventOutbox);
+}</code></pre></figure>
+<p>And the name should say what behaviour is guaranteed, not which method is called. Compare <code>testAddCustomer2()</code> with the names in this repo:</p>
+<ul>
+  <li><code>optimisticLockFailureFromDaoPropagatesAndNoEventIsWritten</code></li>
+  <li><code>getCustomerWithRealJwtIsAuthenticatedByOurFilter</code></li>
+  <li><code>duplicateEventIsProcessedOnlyOnce</code></li>
+  <li><code>poisonPillGoesToDeadLetterTopicAndDoesNotBlockThePartition</code></li>
+  <li><code>whenOutboxInsertFails_customerInsertIsRolledBack_butAuditRowSurvives</code></li>
+</ul>
+<p>When one of those goes red in CI, you know what broke from the name alone. In JavaScript the <code>describe</code>/<code>it</code> nesting does the same job: <code>&lt;Login&gt; › keeps the Login button disabled until the form is valid</code> reads like a spec.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>CustomerServiceTest</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists every method: read the names top to bottom and you have the spec</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the neotest summary, the same names as a tree with green and red marks next to them</li>
+  <li>Cursor in <code>willThrowWhenEmailExistsWhileAddingACustomer</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd>; if it fails, <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the AssertJ message</li>
+  <li>Fancy a better name for a test? <kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on the method name renames it</li>
+</ul></div>
+
+<h2 id="coverage">Coverage is a smoke alarm, not a score</h2>
+<p>Coverage tools record which lines (and branches) ran during the tests. The backend uses <strong>JaCoCo</strong>: a Java agent attached to both surefire and failsafe writes <code>target/jacoco.exec</code>, and <code>mvn verify</code> turns it into an HTML report at <code>backend/target/site/jacoco/index.html</code>. The React app uses Vitest's <strong>v8</strong> provider (<code>npm run coverage</code>), which reads coverage straight from the V8 JavaScript engine. CI uploads both reports as build artifacts.</p>
+<p>Here's what coverage can and can't tell you:</p>
+<ul>
+  <li><strong>Low coverage is a real signal.</strong> If <code>OutboxRelay</code>'s error branch shows red, no test has ever seen a failed Kafka send. Go write one.</li>
+  <li><strong>High coverage proves nothing about assertions.</strong> A test that calls every method and asserts nothing gets 100% coverage and catches zero bugs.</li>
+  <li><strong>Turning it into a target backfires.</strong> Goodhart's law: "when a measure becomes a target, it ceases to be a good measure". Teams with a hard 90% gate write tests for getters and skip the hard concurrency test, because the gate counts lines, not value.</li>
+</ul>
+<p>So read the coverage report the way you'd read a smoke alarm. It tells you where to look. It doesn't tell you the house is safe.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> for the floating terminal, then <code>cd backend &amp;&amp; mvn -B verify</code>; hide it with <kbd>Ctrl</kbd>+<kbd>/</kbd> and keep reading code while it runs</li>
+  <li>When it finishes, <code>:!open backend/target/site/jacoco/index.html</code> opens the report in your browser (macOS) without leaving nvim</li>
+  <li>Found a red branch in <code>OutboxRelay</code>? <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> to open it, <kbd>Space</kbd><kbd>|</kbd> to split, and open <code>OutboxRelayTest</code> on the right to write the missing test next to the code</li>
+</ul></div>
+
+<h3>Mutation testing: who tests the tests?</h3>
+<p>If coverage measures "did this line run?", mutation testing measures "would a test notice if this line were wrong?" A mutation tool like <a href="https://pitest.org/">PIT</a> makes small changes to your compiled code, one at a time: flips <code>&lt;</code> to <code>&lt;=</code>, replaces a return value with <code>null</code>, deletes a void method call. Each changed version is a <strong>mutant</strong>. Then it runs your tests against each mutant. If a test fails, the mutant is <strong>killed</strong> (good). If all tests still pass, the mutant <strong>survived</strong>, which means that line could be broken and nobody would know.</p>
+<p>Imagine PIT deletes the call <code>customerEventOutbox.append(event)</code> from <code>CustomerService.addCustomer</code>. Does any test notice? Yes: <code>verify(customerEventOutbox).append(...)</code> in <code>CustomerServiceTest</code>. Mutant killed. Now imagine it deletes <code>auditLogService.record(...)</code>. Still killed, thanks to <code>verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", ...)</code>. That's the kind of assertion that turns "covered" into "actually tested".</p>
+<p>Mutation testing is slow (it runs your suite many times), so people run it on a module or a few classes, not on every push. It's a great tool for checking that the tests around your most important logic have teeth.</p>
+
+<div class="mission">
+  <p class="t">Run PIT on CustomerService</p>
+  <p>Add the PIT Maven plugin to <code>backend/pom.xml</code>, point it at <code>CustomerService</code> and <code>OutboxRelay</code> only, run it, and open the HTML report. Find one surviving mutant and write (or tighten) a test that kills it. Report the mutation score before and after.</p>
+  <details><summary>Hint</summary>
+  <p>PIT needs the <code>pitest-junit5-plugin</code> as a plugin dependency to discover JUnit Platform tests (JUnit 6 still runs on the JUnit Platform). Grab the latest versions of <code>pitest-maven</code> and <code>pitest-junit5-plugin</code> from Maven Central, and check the plugin's release notes for JUnit 6 support. Restrict <code>targetClasses</code> and <code>targetTests</code>, or it will try to mutate everything and run the Docker tests too. PIT runs tests in its own child JVMs and doesn't use surefire's <code>argLine</code>, so if Mockito complains about agents, pass <code>-javaagent</code> via PIT's <code>jvmArgs</code>.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-xml">&lt;!-- backend/pom.xml, inside &lt;build&gt;&lt;plugins&gt; --&gt;
+&lt;plugin&gt;
+    &lt;groupId&gt;org.pitest&lt;/groupId&gt;
+    &lt;artifactId&gt;pitest-maven&lt;/artifactId&gt;
+    &lt;version&gt;${pitest.version}&lt;/version&gt;   &lt;!-- latest from Maven Central --&gt;
+    &lt;dependencies&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.pitest&lt;/groupId&gt;
+            &lt;artifactId&gt;pitest-junit5-plugin&lt;/artifactId&gt;
+            &lt;version&gt;${pitest-junit5.version}&lt;/version&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+    &lt;configuration&gt;
+        &lt;targetClasses&gt;
+            &lt;param&gt;com.amigoscode.customer.CustomerService&lt;/param&gt;
+            &lt;param&gt;com.amigoscode.outbox.OutboxRelay&lt;/param&gt;
+        &lt;/targetClasses&gt;
+        &lt;targetTests&gt;
+            &lt;param&gt;com.amigoscode.customer.CustomerServiceTest&lt;/param&gt;
+            &lt;param&gt;com.amigoscode.outbox.OutboxRelayTest&lt;/param&gt;
+        &lt;/targetTests&gt;
+        &lt;jvmArgs&gt;
+            &lt;value&gt;-javaagent:${org.mockito:mockito-core:jar}&lt;/value&gt;
+        &lt;/jvmArgs&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre>
+<pre><code class="language-bash">cd backend
+mvn -B test-compile org.pitest:pitest-maven:mutationCoverage
+open target/pit-reports/index.html</code></pre>
+  <p>Typical survivors in code like this are boundary mutants (for example in the relay's attempt counting) and "removed call" mutants on side effects nobody verifies. Kill one by adding an exact assertion, re-run, and watch the score go up. If every mutant in <code>CustomerService</code> is already killed, take that as a compliment to the tests and try <code>CustomerJPADataAccessService</code> next.</p>
+  </details>
+</div>
+
+<h2 id="ci">Where each suite runs in CI</h2>
+<p>Tests nobody runs are decoration. Every app in this repo has its own GitHub Actions workflow under <code>.github/workflows/</code>, triggered only when files in that app's folder change (<code>paths:</code>), so a CSS change in React doesn't rebuild the Java services.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 330" role="img" aria-label="A push to GitHub triggers workflows by path. backend-ci runs mvn verify with surefire, failsafe, Testcontainers Postgres and Kafka, and uploads JaCoCo. notification-service-ci runs mvn verify with Testcontainers and uploads JaCoCo. frontend-react-ci runs a build plus Vitest coverage job and a separate Playwright mocked E2E job. frontend-angular-ci runs build, Vitest unit tests and Playwright mocked E2E. The full-stack e2e-tests suite is covered in Chapter 14.">
+  <defs>
+    <marker id="m3ci" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box hl" x="20" y="135" width="130" height="60" rx="12"/>
+  <text class="ttl" x="85" y="161" text-anchor="middle">git push</text>
+  <text class="sm" x="85" y="180" text-anchor="middle">or pull request</text>
+  <path class="ln" d="M150 165H185V45H226" marker-end="url(#m3ci)"/>
+  <path class="ln" d="M185 125H226" marker-end="url(#m3ci)"/>
+  <path class="ln" d="M185 165V205H226" marker-end="url(#m3ci)"/>
+  <path class="ln" d="M185 205V285H226" marker-end="url(#m3ci)"/>
+  <text class="sm" x="190" y="100">paths: filter</text>
+  <rect class="box" x="230" y="15" width="610" height="60" rx="10"/>
+  <text class="ttl" x="245" y="40">backend-ci.yml</text>
+  <text class="lbl" x="245" y="62">mvn verify: surefire + failsafe on Testcontainers · JaCoCo</text>
+  <rect class="box" x="230" y="95" width="610" height="60" rx="10"/>
+  <text class="ttl" x="245" y="120">notification-service-ci.yml</text>
+  <text class="lbl" x="245" y="142">mvn verify: unit, slices, Kafka integration tests · JaCoCo</text>
+  <rect class="box sky" x="230" y="175" width="610" height="60" rx="10"/>
+  <text class="ttl" x="245" y="200">frontend-react-ci.yml (two jobs)</text>
+  <text class="lbl" x="245" y="222">Vitest + v8 coverage  ∥  Playwright, mocked backend</text>
+  <rect class="box sky" x="230" y="255" width="610" height="60" rx="10"/>
+  <text class="ttl" x="245" y="280">frontend-angular-ci.yml</text>
+  <text class="lbl" x="245" y="302">build → Vitest (unit-test builder) → Playwright, mocked</text>
+</svg>
+<figcaption>No database "service" containers in the workflows: GitHub's Ubuntu runners have Docker, so Testcontainers starts Postgres and Kafka itself, exactly like on your laptop. The CD workflows (<code>backend-cd.yml</code>, <code>frontend-react-cd.yml</code>) run the same tests again before they build and ship an image.</figcaption>
+</figure>
+
+<p>The general rule is: fast tests gate every push, slow tests run where they add the most. Our backend suite is fast enough (about 45 seconds on a quiet laptop, a few minutes on a busy one) that we run all of it, Testcontainers included, on every push. The full-stack E2E suite is heavier: it starts every service. <a href="14-e2e-fullstack.html">Chapter 14</a> builds it, and <a href="20-cicd-next.html">Chapter 20</a> wires it into CI.</p>
+
+<div class="callout tip">
+  <p class="t">The same command locally and in CI</p>
+  <p>Notice the backend workflow runs exactly <code>mvn -ntp -B verify</code>, the same command you run locally. Keep it that way. The moment CI runs something different from what developers run, you get "but it passed on my machine", which is the sentence this whole chapter exists to eliminate.</p>
+</div>
+
+<h2 id="plan">Putting it together: a test plan for a new feature</h2>
+<p>Let's practise the thinking on something that doesn't exist yet. Product wants: <em>"When a customer changes their email, send a notification to the <strong>old</strong> address too, for security."</em> Before writing code, decide which tests you want. Have a go at the mission, then compare with mine.</p>
+
+<div class="mission">
+  <p class="t">Write the test plan, not the tests</p>
+  <p>For the "notify the old address on email change" feature, list the tests you'd write: which layer, which file (new or existing), and the one-line behaviour each test guarantees. Aim for 5 to 7 tests. Think about the contract between the services: does <code>CustomerEvent</code> need a new field?</p>
+  <details><summary>Hint</summary>
+  <p>Follow the data: service decides → event JSON → Kafka → notification-service builds a notification → REST → Activity page. Each hop that changes needs a test at the cheapest layer that can see the change. And yes, the event needs the old email, so the contract changes. Who has to agree to that?</p>
+  </details>
+  <details><summary>Solution</summary>
+  <p>One reasonable plan:</p>
+  <ol>
+    <li><strong>Unit</strong>, <code>CustomerServiceTest</code>: <code>updatingEmailEmitsCustomerUpdatedWithPreviousEmail</code>, and a second test that changing only the name leaves <code>previousEmail</code> null.</li>
+    <li><strong>Contract</strong>, <code>CustomerEventJsonTest</code>: update the strict JSON to include <code>previousEmail</code>. And add a matching test on the notification-service side that it can still read events <em>without</em> the field (old events already in Kafka).</li>
+    <li><strong>Unit</strong>, <code>NotificationFactoryTest</code>: an update event with <code>previousEmail</code> produces a security notice addressed to the old email.</li>
+    <li><strong>Integration</strong>, <code>CustomerOutboxKafkaIT</code>: after an email change, the record on <code>customer.events</code> carries <code>previousEmail</code>.</li>
+    <li><strong>Integration</strong>, <code>CustomerEventIntegrationTest</code>: one email-change event produces two notifications, and a duplicate delivery still produces only two.</li>
+    <li><strong>Component</strong>, React <code>Notifications.test.jsx</code>: the security notice renders with its own icon or type label (add an MSW fixture).</li>
+  </ol>
+  <p>No new E2E test: the existing journey covers the plumbing, and every new behaviour is visible at a cheaper layer. That restraint is the pyramid's top in action.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Testing is buying confidence per second. Every test type has a price and a payoff; pick a portfolio.</li>
+  <li>Pyramid, trophy and honeycomb all agree the top is expensive. We use a honeycomb for the Spring services, a trophy for the frontends, and a thin E2E tip for the system.</li>
+  <li>Unit = no framework. Slice = part of the framework. Integration = the whole app on real infrastructure. Contract = the shape two services share. E2E = a real browser.</li>
+  <li>Dummy, stub, spy, mock and fake are different tools. Stub the boundary, mock side effects you must verify, keep real objects inside.</li>
+  <li>Real Postgres beats H2 because our SQL uses Postgres features, and a test on a different engine can lie.</li>
+  <li>No sleeps, fixed clocks, unique data, isolated state. Name tests after behaviour.</li>
+  <li>Coverage points at gaps; mutation testing checks the tests have teeth.</li>
+</ul>
+<p>Next up, we stop talking and start writing: <a href="04-backend-testing.html">Chapter 4</a> builds every kind of backend test from this map, one step at a time.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

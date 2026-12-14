@@ -1,0 +1,116 @@
+# ---------------------------------------------------------------------------
+# The Rust side of Full Stack Professional: a real-time event pipeline.
+#
+#   Kafka (customer.events) -> event-gateway (actix-web) -> browsers (WS/SSE)
+#                                     \--gRPC bidi stream--> event-analytics (tonic + axum)
+#                                                                 \--SSE--> analytics-dashboard (Dioxus/WASM)
+#
+# A *workspace* shares one Cargo.lock and one target/ dir across all crates,
+# so every crate agrees on dependency versions and we compile each dep once.
+# ---------------------------------------------------------------------------
+[workspace]
+# Edition 2024 implies resolver "3" (MSRV-aware resolution); we spell it out anyway.
+resolver = "3"
+members = [
+    "crates/events-proto",
+    "crates/event-core",
+    "crates/event-gateway",
+    "crates/event-analytics",
+    "crates/analytics-dashboard",
+    "crates/loadgen",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85" # async closures + edition 2024 landed in 1.85
+license = "MIT"
+publish = false
+
+# One place to pin versions. Member crates write `tokio = { workspace = true }`.
+[workspace.dependencies]
+# --- our own crates
+events-proto = { path = "crates/events-proto" }
+event-core = { path = "crates/event-core", default-features = false }
+event-analytics = { path = "crates/event-analytics" }
+
+# --- async runtime + utilities
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tokio-stream = { version = "0.1.19", features = ["sync", "net"] }
+futures = "0.3.34"
+async-stream = "0.3.6"
+bytes = "1.12"
+bytestring = "1.4"
+
+# --- web
+actix-web = "4.23"
+actix-ws = "0.4.1"
+actix-cors = "0.7.2"
+axum = "0.8.9"
+tower = "0.5"
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
+
+# --- gRPC / protobuf
+tonic = "0.14.10"
+tonic-prost = "0.14.10"
+tonic-prost-build = "0.14.10"
+prost = "0.14.6"
+protoc-bin-vendored = "3.3.0"
+
+# --- Kafka (librdkafka bindings, built from source with cmake)
+rdkafka = { version = "0.40.0", features = ["cmake-build", "tokio"] }
+
+# --- errors
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+
+# --- data
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", default-features = false, features = ["serde", "std", "clock"] }
+uuid = { version = "1.29", features = ["serde"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+figment = { version = "0.10.19", features = ["env"] }
+
+# --- observability
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
+opentelemetry = "0.33.1"
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+tracing-opentelemetry = "0.34.0"
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+
+# --- resilience / concurrency
+backon = "1.7.0"
+hyperloglogplus = "0.4.1"
+
+# --- CLI + benchmarking
+clap = { version = "4.6", features = ["derive", "env"] }
+hdrhistogram = "7.6.0"
+humantime = "2"
+
+# --- testing
+proptest = "1.12.0"
+criterion = { version = "0.8.2", features = ["async_tokio"] }
+insta = { version = "1.49.0", features = ["json", "redactions"] }
+testcontainers = "0.29.2"
+testcontainers-modules = { version = "0.16.0", features = ["kafka"] }
+tokio-tungstenite = "0.30.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+# Pedantic is great for a course, but noisy; we cherry-pick a few useful ones.
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "allow" # tests use unwrap freely; binaries use anyhow + context()
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -2,11 +2,12 @@ package com.amigoscode.jwt;
 
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.SignatureAlgorithm;
 import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.security.Key;
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Date;
 import java.util.List;
@@ -17,15 +18,21 @@ import static java.time.temporal.ChronoUnit.DAYS;
 @Service
 public class JWTUtil {
 
-    private static final String SECRET_KEY =
-            "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
+    static final String ISSUER = "https://amigoscode.com";
 
+    private final SecretKey signingKey;
+
+    // The secret now comes from configuration (jwt.secret) so the notification-service
+    // can validate the very same HMAC-SHA tokens.
+    public JWTUtil(@Value("${jwt.secret}") String secret) {
+        this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
 
     public String issueToken(String subject) {
         return issueToken(subject, Map.of());
     }
 
-    public String issueToken(String subject, String ...scopes) {
+    public String issueToken(String subject, String... scopes) {
         return issueToken(subject, Map.of("scopes", scopes));
     }
 
@@ -33,24 +40,19 @@ public class JWTUtil {
         return issueToken(subject, Map.of("scopes", scopes));
     }
 
-
-    public String issueToken(
-            String subject,
-            Map<String, Object> claims) {
-        String token = Jwts
-                .builder()
-                .setClaims(claims)
-                .setSubject(subject)
-                .setIssuer("https://amigoscode.com")
-                .setIssuedAt(Date.from(Instant.now()))
-                .setExpiration(
-                        Date.from(
-                                Instant.now().plus(15, DAYS)
-                        )
-                )
-                .signWith(getSigningKey(), SignatureAlgorithm.HS256)
+    public String issueToken(String subject, Map<String, Object> claims) {
+        Instant now = Instant.now();
+        // Builder pattern: jjwt 0.12+ dropped the setXxx() style for fluent names
+        return Jwts.builder()
+                .claims(claims)
+                .subject(subject)
+                .issuer(ISSUER)
+                .issuedAt(Date.from(now))
+                .expiration(Date.from(now.plus(15, DAYS)))
+                // pin HS256: signWith(key) alone would pick HS512 for a 68-byte key,
+                // and consumers such as NimbusJwtDecoder default to HS256.
+                .signWith(signingKey, Jwts.SIG.HS256)
                 .compact();
-        return token;
     }
 
     public String getSubject(String token) {
@@ -58,17 +60,11 @@ public class JWTUtil {
     }
 
     private Claims getClaims(String token) {
-        Claims claims = Jwts
-                .parserBuilder()
-                .setSigningKey(getSigningKey())
+        return Jwts.parser()
+                .verifyWith(signingKey)
                 .build()
-                .parseClaimsJws(token)
-                .getBody();
-        return claims;
-    }
-
-    private Key getSigningKey() {
-        return Keys.hmacShaKeyFor(SECRET_KEY.getBytes());
+                .parseSignedClaims(token)
+                .getPayload();
     }
 
     public boolean isTokenValid(String jwt, String username) {
@@ -77,7 +73,6 @@ public class JWTUtil {
     }
 
     private boolean isTokenExpired(String jwt) {
-        Date today = Date.from(Instant.now());
-        return getClaims(jwt).getExpiration().before(today);
+        return getClaims(jwt).getExpiration().before(new Date());
     }
 }

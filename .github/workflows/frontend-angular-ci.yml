@@ -1,0 +1,61 @@
+name: Frontend Angular CI
+
+on:
+  push:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  pull_request:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-angular-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: frontend/angular
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Angular 22 requires Node ^22.22.3 || ^24.15.0 || >=26
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/angular/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/angular/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (production)
+        run: npm run build
+
+      - name: Unit tests (Vitest via @angular/build:unit-test)
+        run: npm test
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E tests (Playwright, mocked backend)
+        run: npm run e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/angular/playwright-report
+          retention-days: 7

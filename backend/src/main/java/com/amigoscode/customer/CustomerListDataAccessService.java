@@ -47,8 +47,11 @@ public class CustomerListDataAccessService implements CustomerDao {
     }
 
     @Override
-    public void insertCustomer(Customer customer) {
+    public Integer insertCustomer(Customer customer) {
+        int id = customers.stream().mapToInt(Customer::getId).max().orElse(0) + 1;
+        customer.setId(id);
         customers.add(customer);
+        return id;
     }
 
     @Override

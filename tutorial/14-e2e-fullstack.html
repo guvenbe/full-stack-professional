@@ -1,0 +1,1664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 14: Full-stack end-to-end tests · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Full-stack end-to-end tests for the whole system: Testcontainers boots Postgres 19 and Kafka 4.4, the two real Spring Boot fat jars start behind an AppUnderTest strategy, the React production build is served by vite preview, and Playwright for Java and Selenium 4 drive real browsers through Page Objects. Covers the contract bug the first run caught, the top of the testing pyramid, auto-waiting and Awaitility instead of sleeps, Playwright vs Selenium, traces on failure, and the GitHub Actions workflow.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 14</p>
+    <h1>Boot the whole system, then click through it like a user</h1>
+    <p class="lede">You'll build one Maven project that starts Postgres, Kafka, both Spring Boot apps and the React build on random ports, then drives a real browser through the journeys that matter, with Playwright and Selenium side by side. On its very first run it caught a bug that hundreds of green tests had missed.</p>
+    <div class="meta"><span>~90 min</span><span>Testcontainers 2</span><span>Playwright for Java</span><span>Selenium 4</span><span>Awaitility</span><span>JUnit 6</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A test JVM drives a real browser. The browser loads the React production build and calls the backend and notification-service, which run as the real jars. Postgres and Kafka run inside a Testcontainers network on tmpfs.">
+      <defs>
+        <marker id="e14h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="e14h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="20" width="150" height="66" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="132" width="150" height="66" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="200" y="20" width="140" height="66" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="200" y="132" width="140" height="66" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="370" y="132" width="136" height="66" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="228" width="320" height="90" rx="14" stroke-dasharray="7 5"/>
+        <rect x="206" y="252" width="134" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="358" y="252" width="136" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M89 86V128" marker-end="url(#e14h-a)"/>
+        <path d="M164 165H196" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#e14h-b)"/>
+        <path d="M164 150C180 110 180 60 196 56" marker-end="url(#e14h-a)"/>
+        <path d="M120 132C200 112 330 112 400 128" stroke="#ff7a1a" stroke-width="2.4" stroke-dasharray="5 4" marker-end="url(#e14h-b)"/>
+        <path d="M270 198V248" marker-end="url(#e14h-a)"/>
+        <path d="M438 198V248" marker-end="url(#e14h-a)"/>
+        <path d="M340 278H354" marker-end="url(#e14h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="89" y="50">Test JVM</text>
+        <text x="89" y="162">Browser</text>
+        <text x="270" y="50">React build</text>
+        <text x="270" y="162">backend</text>
+        <text x="438" y="162">notification</text>
+        <text x="273" y="276">Postgres 19</text>
+        <text x="426" y="276">Kafka 4.4</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle">
+        <text x="89" y="70">JUnit 6 · failsafe</text>
+        <text x="89" y="182">Playwright | Selenium</text>
+        <text x="270" y="70">vite preview :random</text>
+        <text x="270" y="182">java -jar :random</text>
+        <text x="438" y="182">java -jar :random</text>
+        <text x="273" y="294">2 DBs · tmpfs</text>
+        <text x="426" y="294">KRaft · tmpfs</text>
+        <text x="350" y="244" text-anchor="middle">Testcontainers network</text>
+        <text x="58" y="112">drives</text>
+        <text x="300" y="108" fill="#ff7a1a">REST + JWT</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="story">The first run caught a bug that every unit test missed</h2>
+<p>Let me tell you how this chapter started, because it's the best argument for end-to-end tests I could have invented, and I didn't have to invent it.</p>
+<p>By the end of <a href="13-angular-testing.html">Chapter 13</a> we had a lot of tests. The backend, the notification-service, React and Angular each had their own suite: unit tests, slices, Testcontainers integration tests, Vitest with MSW, Playwright against a mocked backend. Roughly 300 of them, all green. Then we wrote the suite in this chapter, which boots the <em>real</em> system and clicks through it in a real browser, and ran it for the first time:</p>
+<figure class="code"><figcaption>Terminal (the first run ever, trimmed)</figcaption>
+<pre><code class="language-bash">$ mvn -B verify -De2e.node.dir=$NODE24
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 19.44 s -- in Sign-up journey (Selenium)
+[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 97.81 s &lt;&lt;&lt; FAILURE! -- in Customer journeys (Playwright)
+[ERROR] com.amigoscode.e2e.playwright.CustomerJourneyPlaywrightE2E.activityLabelsRegistrationEvent(Page) -- Time elapsed: 30.86 s &lt;&lt;&lt; FAILURE!
+Locator expected to be visible
+Error: element(s) not found
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.686 s -- in Customer event chain (API)
+[ERROR] Tests run: 8, Failures: 1, Errors: 0, Skipped: 0
+[ERROR] BUILD FAILURE</code></pre></figure>
+<p>The failing test signs up a customer, opens the Activity page and expects a green "Registered" item. The screenshot the harness saved on failure shows something else: the Welcome notifications <em>are</em> there, but every one of them has a grey "Event" badge with a "?" icon, and the counters at the top read "0 Registered / 0 Updated / 0 Deleted". The data made it all the way through Kafka. The page just didn't know what it was looking at.</p>
+<p>The cause, once you see it, is almost funny. The notification-service's API returns its own enum in the <code>type</code> field: <code>WELCOME</code>, <code>PROFILE_UPDATED</code>, <code>GOODBYE</code>. Both frontends were keyed on the <em>Kafka event</em> names: <code>CUSTOMER_REGISTERED</code>, <code>CUSTOMER_UPDATED</code>, <code>CUSTOMER_DELETED</code>. The lookup missed, and the fallback "unknown type" style kicked in.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1000 300" role="img" aria-label="Why every suite was green: the notification-service test asserts type WELCOME against its own enum. The React test mocks the API with type CUSTOMER_REGISTERED, its own assumption. Both pass. On the real wire the service sends WELCOME, React's lookup misses and renders a grey question mark.">
+  <defs>
+    <marker id="e14c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="e14c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="300" height="110" rx="12"/>
+  <text class="ttl" x="40" y="48">notification-service tests</text>
+  <text class="lbl" x="40" y="76">assert type == "WELCOME"</text>
+  <text class="sm" x="40" y="98">true for its own NotificationType enum</text>
+  <text class="lbl acc" x="40" y="120">green</text>
+  <rect class="box" x="680" y="20" width="300" height="110" rx="12"/>
+  <text class="ttl" x="700" y="48">React / Angular tests</text>
+  <text class="lbl" x="700" y="76">mock API: type "CUSTOMER_REGISTERED"</text>
+  <text class="sm" x="700" y="98">true for the Kafka event contract</text>
+  <text class="lbl acc" x="700" y="120">green</text>
+  <rect class="box sky" x="380" y="40" width="240" height="70" rx="12" stroke-dasharray="5 4"/>
+  <text class="lbl" x="500" y="70" text-anchor="middle">each side mocks the other</text>
+  <text class="sm" x="500" y="90" text-anchor="middle">with its OWN idea of the contract</text>
+  <rect class="box hl" x="20" y="180" width="300" height="90" rx="12"/>
+  <text class="ttl" x="40" y="210">real notification-service</text>
+  <text class="lbl" x="40" y="238">{"type": "WELCOME", ...}</text>
+  <rect class="box hl" x="680" y="180" width="300" height="90" rx="12"/>
+  <text class="ttl" x="700" y="210">real React build</text>
+  <text class="lbl" x="700" y="238">TYPES["WELCOME"] → undefined → "?"</text>
+  <path class="ln acc" d="M320 225H676" marker-end="url(#e14c-b)"/>
+  <text class="lbl acc" x="498" y="214" text-anchor="middle">only an E2E (or contract) test sees this wire</text>
+  <path class="ln dash" d="M170 130V176" marker-end="url(#e14c-a)"/>
+  <path class="ln dash" d="M830 130V176" marker-end="url(#e14c-a)"/>
+</svg>
+<figcaption>Two green suites, one broken product. The mocks were consistent with their own side, not with each other.</figcaption>
+</figure>
+
+<p>Here's the uncomfortable lesson. A mock is a <strong>claim about someone else's code</strong>. The React test's MSW handler said "the API sends <code>CUSTOMER_REGISTERED</code>". Nobody ever checked that claim against the real service, so the test was internally consistent and externally wrong. The same goes for the service's tests: they checked the service against itself. No unit test, however good, can catch a disagreement between two codebases, because by definition it only runs one of them.</p>
+<p>Two kinds of test can catch it. An <strong>end-to-end test</strong> runs both sides for real and looks at the result, which is what happened here. A <strong>contract test</strong> catches it cheaper and earlier: the consumer writes down what it expects, and the provider's build verifies it can deliver exactly that. We'll get to contracts in a second mission.</p>
+
+<h3>The fix: the API is the source of truth</h3>
+<p>Which side was wrong? The notification-service's response is a published API; the frontends are its clients. So the frontends adapt. Here's where the repo stands as I write this:</p>
+<ul>
+  <li>React's <code>notificationTypes.js</code> and Angular's <code>models/notification.ts</code> now key on <code>WELCOME</code> / <code>PROFILE_UPDATED</code> / <code>GOODBYE</code>, with a comment explaining that these are <em>not</em> the Kafka event names.</li>
+  <li>There's one shared fixture at the repo root, <code>contracts/notification-response.example.json</code>, and <strong>both</strong> frontends' tests import it (React's <code>src/test/handlers.js</code>, Angular's <code>src/testing/notification-contract.ts</code>). Two frontends can no longer invent two different shapes.</li>
+  <li>React even has a "contract guard" test: the set of keys in <code>NOTIFICATION_TYPES</code> must equal the set of <code>type</code> values in the fixture.</li>
+  <li>The E2E test that found the bug, <code>activityLabelsRegistrationEvent</code>, spent its first days <strong>quarantined</strong> with <code>@Tag("known-bug")</code>. With the fix in, the tag is gone, the test looks for <code>data-type="WELCOME"</code>, and it's back in the default run as a regression test. (The quarantine itself is a technique worth knowing; it's in the Playwright section.)</li>
+</ul>
+<figure class="code"><figcaption>contracts/notification-response.example.json (first item of three)</figcaption>
+<pre><code class="language-json">[
+  {
+    "id": 1,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e01",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "WELCOME",
+    "subject": "Welcome to Amigoscode, Jamila!",
+    "message": "Hi Jamila, thanks for registering with Amigoscode. Your account is ready to use.",
+    "sentAt": "2026-12-13T10:00:00Z"
+  }
+]</code></pre></figure>
+<p>A shared hand-written fixture is a big step up from two private ones, but notice it's still hand-written: nothing forces the real service to produce that shape. The next step is a consumer-driven contract (Pact, or Spring Cloud Contract stubs) that the notification-service's own build verifies. That's mission 2.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">The React tests and the notification-service tests were both green, yet the Activity page was broken. Why couldn't any of those tests catch it?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Their coverage was too low; more unit tests would have found it.</button>
+    <button data-k="b" type="button">Each suite ran only one side and replaced the other with a mock built from its own assumptions, so the disagreement between the two was never exercised.</button>
+    <button data-k="c" type="button">MSW doesn't support JSON enums.</button>
+  </div>
+  <p class="explain">The bug lives <em>between</em> two codebases. A test that runs one of them and fakes the other can only check consistency with the fake. Running both for real (E2E) or verifying the consumer's expectations against the real provider (contract test) are the ways to close that gap.</p>
+</div>
+
+<h2 id="theory">The top of the pyramid: few tests, each one big</h2>
+<p>You met the testing pyramid in <a href="03-testing-strategy.html">Chapter 3</a>. Here's the same picture in this repo's actual numbers:</p>
+<div class="bars">
+  <div class="row"><span>Unit</span><div class="track"><div class="fill" style="width:100%">hundreds · ms each · points at one method</div></div></div>
+  <div class="row"><span>Integration</span><div class="track"><div class="fill" style="width:45%">dozens · seconds · points at one seam</div></div></div>
+  <div class="row"><span>E2E</span><div class="track"><div class="fill acc" style="width:12%">8 · ~10 s boot</div></div></div>
+</div>
+<p>E2E tests are the most realistic tests you can write: real browser, real CORS, real JWTs signed by one service and checked by another, real Kafka, real Postgres. They're also the most expensive in every way that hurts. They're slow to start, they have the most moving parts, and when one fails the message is "something in this chain of six components is wrong", which is the least helpful message a test can give.</p>
+<p>So the rule is: <strong>few E2E tests, each one a critical user journey</strong>. Sign up and find yourself. Update a customer. See the registration event arrive on the Activity page. Delete someone through the confirmation dialog. You do <em>not</em> test "age must be positive" here. That rule is already pinned by a millisecond unit test that tells you exactly which line broke. Repeating it at the top just buys you a slower, vaguer copy.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: what only E2E can do</p>
+  <p>Lower layers check that each component keeps its promises. E2E checks that the promises <em>fit together</em>: that the URL the React build calls is the one the backend serves, that the CORS allow-list includes the frontend's origin, that both services use the same JWT secret, that the event the backend publishes is the one the consumer parses, and (as we learned) that the JSON the API returns is the JSON the UI expects. Those are configuration and contract seams. They're invisible to a test that mocks either side.</p>
+</div>
+
+<h3>Flakiness, and why we never sleep</h3>
+<p>A flaky test passes and fails on the same code. In E2E the classic cause is timing. Our Activity page sits at the end of an <strong>eventually consistent</strong> chain: the backend commits, the outbox relay polls every 500 ms, Kafka delivers, the consumer writes, and the page polls the API every 5 seconds. How long until the item shows up? Somewhere between "already there" and "a few seconds". On a loaded CI runner, maybe more.</p>
+<p>The tempting fix is <code>Thread.sleep(10_000)</code>. It's wrong in both directions at once: too long when the event arrives in one second (you waste nine, in every run, forever), and too short on the one slow runner where it takes eleven. The right tool is a <strong>condition with a deadline</strong>: check repeatedly, pass the moment the condition holds, fail only after a generous timeout.</p>
+<ul>
+  <li>In the browser, Playwright does this for you. Every action waits until its element is visible, enabled and stable, and every <code>assertThat(locator)</code> retries until it holds or times out.</li>
+  <li>In plain Java (API calls, process readiness), <strong>Awaitility</strong> does the same: <code>await().atMost(30s).pollInterval(250ms).untilAsserted(...)</code>.</li>
+</ul>
+<p>The proof that this works: the Activity journey took 5.9 s in the first run (the event landed just after the page's first fetch, so it waited one polling cycle) and 0.8 s in a later run (the event was already there). Same test, different timing, both green. A fixed sleep can't give you that.</p>
+
+<h3>Test data isolation</h3>
+<p>All E2E tests in a run share one database. Starting a fresh stack per test would be clean but would cost ~11 seconds each. So we accept sharing and follow one rule: <strong>no test ever assumes an empty table or relies on another test's data</strong>. Every test makes its own customer with a unique email (<code>TestCustomer.random()</code>) and finds things by that email. Run them in any order, run them twice; they don't collide.</p>
+
+<h3>Hermetic environments beat shared staging</h3>
+<p>The traditional place for E2E tests is a shared "staging" environment. It's real, sure, but it's shared: someone else's half-deployed branch, someone else's test data, a database that's been accumulating junk since 2023. When a test fails there, you first have to figure out whose fault it is.</p>
+<p>A <strong>hermetic</strong> environment is one the test run creates from scratch and throws away. Testcontainers makes that cheap: Postgres and Kafka start in about 3.5 seconds, data lives in RAM (tmpfs), every port is random so nothing clashes with whatever you have running, and the whole thing vanishes at the end. Same versions as production, same <code>init.sql</code> as docker-compose, nobody else in it. Staging still has a place (real DNS, real cloud services, smoke tests after deploy), but your merge gate should be hermetic.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">The Activity item usually appears within 1 second but occasionally takes 7 on CI. Which wait is right?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>Thread.sleep(8_000)</code> before the assertion</button>
+    <button data-k="b" type="button">Retry the whole test up to 3 times with a Maven rerun flag</button>
+    <button data-k="c" type="button"><code>assertThat(item).isVisible(new IsVisibleOptions().setTimeout(30_000))</code></button>
+  </div>
+  <p class="explain">A retrying assertion with a generous deadline passes the instant the item appears (1 s on a good day) and still tolerates the slow day. The sleep wastes 7 seconds every run and still breaks at 9. Rerunning failed tests hides flakiness instead of removing it.</p>
+</div>
+
+<h2 id="architecture">The harness: one JVM holds the whole system</h2>
+<p>Here's what <code>mvn verify</code> in <code>e2e-tests/</code> actually builds. Take a minute with it; every step in the build section is one box.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1100 560" role="img" aria-label="Harness architecture. The test JVM, run by Maven failsafe with JUnit 6, contains FullStackExtension which owns the FullStack facade, PlaywrightExtension, SeleniumExtension and ApiClient. Through the Testcontainers API it starts a Docker network with postgres 19 alpine, holding the customer and notification databases created by init.sql on tmpfs, and apache kafka 4.4 in KRaft mode with an in-network listener kafka:19092. Through ProcessBuilder it starts backend and notification-service, the real fat jars, behind the AppUnderTest strategy, on random ports with one shared random JWT secret. It runs vite build with the real URLs baked in, then vite preview on a random port. It drives Chromium via Playwright or Chrome via Selenium. The browser loads the React bundle from vite preview and calls both APIs cross-origin.">
+  <defs>
+    <marker id="e14a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="e14a-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="16" width="1060" height="120" rx="14"/>
+  <text class="ttl" x="40" y="42">test JVM · mvn verify → failsafe · JUnit 6</text>
+  <rect class="box hl" x="40" y="58" width="280" height="62" rx="10"/>
+  <text class="lbl" x="56" y="82">FullStackExtension → FullStack</text>
+  <text class="sm" x="56" y="102">Facade · once per run · root Store</text>
+  <rect class="box" x="340" y="58" width="240" height="62" rx="10"/>
+  <text class="lbl" x="356" y="82">PlaywrightExtension</text>
+  <text class="sm" x="356" y="102">Browser/class · Context/test · trace</text>
+  <rect class="box" x="600" y="58" width="220" height="62" rx="10"/>
+  <text class="lbl" x="616" y="82">SeleniumExtension</text>
+  <text class="sm" x="616" y="102">local Chrome | container</text>
+  <rect class="box" x="840" y="58" width="220" height="62" rx="10"/>
+  <text class="lbl" x="856" y="82">ApiClient</text>
+  <text class="sm" x="856" y="102">java.net.http + Jackson 3</text>
+
+  <rect class="box sky" x="20" y="210" width="380" height="320" rx="14" stroke-dasharray="7 5"/>
+  <text class="ttl" x="40" y="238">Docker network (Network.newNetwork())</text>
+  <rect class="box" x="40" y="256" width="340" height="120" rx="10"/>
+  <text class="lbl" x="56" y="282">postgres:19.0-alpine · alias "postgres"</text>
+  <text class="sm" x="56" y="304">DBs customer + notification</text>
+  <text class="sm" x="56" y="322">created by docker/postgres/init.sql</text>
+  <text class="sm" x="56" y="340">data on tmpfs (RAM)</text>
+  <text class="sm" x="56" y="360">host: localhost:&lt;mapped&gt;</text>
+  <rect class="box" x="40" y="392" width="340" height="120" rx="10"/>
+  <text class="lbl" x="56" y="418">apache/kafka:4.4.0 · alias "kafka"</text>
+  <text class="sm" x="56" y="440">KRaft, no ZooKeeper</text>
+  <text class="sm" x="56" y="458">listeners: host-mapped + kafka:19092</text>
+  <text class="sm" x="56" y="476">log dirs on tmpfs (mode 1777)</text>
+
+  <rect class="box hl" x="450" y="210" width="300" height="250" rx="14"/>
+  <text class="ttl" x="470" y="238">AppUnderTest (Strategy)</text>
+  <text class="sm" x="470" y="256">JarProcessApp | ContainerApp</text>
+  <rect class="box" x="470" y="270" width="260" height="70" rx="10"/>
+  <text class="lbl" x="486" y="296">backend (amigoscode-api)</text>
+  <text class="sm" x="486" y="318">real fat jar · SERVER_PORT random</text>
+  <rect class="box" x="470" y="352" width="260" height="70" rx="10"/>
+  <text class="lbl" x="486" y="378">notification-service</text>
+  <text class="sm" x="486" y="400">real fat jar · CORS = frontend origin</text>
+  <text class="lbl acc" x="470" y="446">same random JWT_SECRET</text>
+
+  <rect class="box" x="800" y="210" width="280" height="110" rx="14"/>
+  <text class="ttl" x="820" y="238">React production build</text>
+  <text class="sm" x="820" y="260">vite build, VITE_* = real API URLs</text>
+  <text class="sm" x="820" y="280">→ target/react-dist</text>
+  <text class="sm" x="820" y="300">vite preview :random (SPA fallback)</text>
+  <rect class="box sky" x="800" y="370" width="280" height="110" rx="14"/>
+  <text class="ttl" x="820" y="398">Browser (headless)</text>
+  <text class="sm" x="820" y="420">Chromium via Playwright (CDP)</text>
+  <text class="sm" x="820" y="440">Chrome via Selenium (WebDriver)</text>
+  <text class="sm" x="820" y="460">viewport 1400×1000</text>
+
+  <path class="ln" d="M180 136V206" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="188" y="176">Testcontainers API</text>
+  <path class="ln" d="M600 136V206" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="608" y="176">ProcessBuilder: java -jar</text>
+  <path class="ln" d="M900 136V206" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="908" y="176">node vite.js</text>
+  <path class="ln" d="M1060 136C1100 200 1100 330 1084 400" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="1010" y="352">drives</text>
+  <path class="ln" d="M470 305H384" marker-end="url(#e14a-a)"/>
+  <path class="ln" d="M470 390H430V440H384" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="388" y="296">jdbc, kafka</text>
+  <path class="ln" d="M940 370V324" marker-end="url(#e14a-a)"/>
+  <text class="sm" x="948" y="352">loads bundle</text>
+  <path class="ln acc" d="M800 440H760V340H734" marker-end="url(#e14a-b)"/>
+  <text class="lbl acc" x="770" y="500" text-anchor="middle">REST + JWT, cross-origin</text>
+  <path class="ln acc" d="M800 460H770V490H740V400H734" marker-end="url(#e14a-b)"/>
+</svg>
+<figcaption>Everything the tests touch is real and production-shaped; only the "where" is test-specific (random ports, tmpfs, a fresh JWT secret per run).</figcaption>
+</figure>
+
+<p>A few things are worth saying out loud:</p>
+<ul>
+  <li><strong>The apps are the real fat jars</strong>, built by their own Maven builds, configured purely through environment variables, exactly like a deployment. The tests don't import a single class from <code>backend/</code> or <code>notification-service/</code>; they only know the HTTP contract.</li>
+  <li><strong>How the apps run is a Strategy.</strong> <code>AppUnderTest</code> has two implementations: <code>JarProcessApp</code> (a <code>java -jar</code> child process) and <code>ContainerApp</code> (the same jar inside an <code>eclipse-temurin:25-jre</code> container on the shared network). One flag swaps them: <code>-De2e.apps=container</code>.</li>
+  <li><strong>The React app is the production bundle</strong>, not the dev server. Users get minified, code-split JavaScript with the API URLs inlined at build time, so that's what we test.</li>
+  <li><strong>Every port is random</strong> (<code>new ServerSocket(0)</code>). On the machine where this was written, 8080, 8081 and 5433 were all taken by other projects. The suite didn't care.</li>
+</ul>
+
+<h3>Startup, then one journey</h3>
+<p>Order matters, and the reason for each step is a dependency you can point to:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1100 700" role="img" aria-label="Sequence diagram. Test JVM picks a free frontend port, then starts Postgres and Kafka in parallel through Testcontainers, about 3.5 seconds. It starts backend and notification-service in parallel with env vars and polls actuator health until UP, about 6 more seconds. It runs vite build with the API URLs and starts vite preview, about 1.6 seconds; the full stack is ready after about 11 seconds. Then journey 3: the browser opens /signup from Vite, posts the form to the backend, which writes the customer and outbox rows in one transaction. The relay publishes to Kafka, the notification-service consumes and stores the notification. The browser polls the notification API with the JWT, and the retrying assertion passes as soon as the item is visible.">
+  <defs>
+    <marker id="e14s-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="e14s-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box hl" x="20" y="14" width="130" height="40" rx="8"/><text class="lbl" x="85" y="39" text-anchor="middle">Test JVM</text>
+  <rect class="box sky" x="200" y="14" width="150" height="40" rx="8"/><text class="lbl" x="275" y="39" text-anchor="middle">Postgres + Kafka</text>
+  <rect class="box" x="400" y="14" width="120" height="40" rx="8"/><text class="lbl" x="460" y="39" text-anchor="middle">backend</text>
+  <rect class="box" x="570" y="14" width="140" height="40" rx="8"/><text class="lbl" x="640" y="39" text-anchor="middle">notification</text>
+  <rect class="box" x="760" y="14" width="140" height="40" rx="8"/><text class="lbl" x="830" y="39" text-anchor="middle">vite preview</text>
+  <rect class="box sky" x="950" y="14" width="130" height="40" rx="8"/><text class="lbl" x="1015" y="39" text-anchor="middle">Browser</text>
+  <path class="ln dash" d="M85 54V690"/><path class="ln dash" d="M275 54V690"/><path class="ln dash" d="M460 54V690"/><path class="ln dash" d="M640 54V690"/><path class="ln dash" d="M830 54V690"/><path class="ln dash" d="M1015 54V690"/>
+
+  <text class="sm" x="95" y="80">① Ports.free() for the frontend (CORS needs the origin up front)</text>
+  <path class="ln" d="M85 104H271" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="95" y="98">② deepStart(postgres, kafka) · ~3.5 s</text>
+  <path class="ln" d="M85 144H456" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="95" y="138">③ java -jar, env: JDBC, KAFKA, JWT_SECRET</text>
+  <path class="ln" d="M85 166H636" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="290" y="160">same JWT_SECRET + CORS origin</text>
+  <path class="ln" d="M460 186H279" marker-end="url(#e14s-a)"/>
+  <path class="ln" d="M640 196H279" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="290" y="212">Flyway migrates, consumer joins</text>
+  <path class="ln dash" d="M85 236H456" marker-end="url(#e14s-a)"/>
+  <path class="ln dash" d="M85 246H636" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="95" y="262">poll /actuator/health until "UP" (Awaitility) · ~6 s more</text>
+  <path class="ln" d="M85 296H826" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="95" y="290">④ vite build (VITE_API_BASE_URL=http://localhost:&lt;backend&gt;) → vite preview</text>
+  <text class="lbl acc" x="95" y="324">full stack ready after ~11 s · shared by every test class</text>
+
+  <path class="ln" d="M85 360H1011" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="95" y="354">⑤ journey 3: page.navigate("/signup")</text>
+  <path class="ln" d="M1015 384H834" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="850" y="378">GET bundle</text>
+  <path class="ln acc" d="M1015 420H464" marker-end="url(#e14s-b)"/>
+  <text class="lbl acc" x="560" y="414">POST /api/v1/customers</text>
+  <path class="ln acc" d="M460 450H279" marker-end="url(#e14s-b)"/>
+  <text class="sm" x="292" y="444">customer + outbox (one tx)</text>
+  <path class="ln" d="M460 470H1011" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="700" y="466">200 + Authorization: JWT</text>
+  <path class="ln dash" d="M460 506H279" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="292" y="500">relay (500 ms) → customer.events</text>
+  <path class="ln dash" d="M275 536H636" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="390" y="530">consume → notification DB</text>
+  <path class="ln" d="M1015 580H644" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="700" y="574">GET /api/v1/notifications (Bearer JWT) · every 5 s</text>
+  <path class="ln" d="M640 604H1011" marker-end="url(#e14s-a)"/>
+  <text class="sm" x="700" y="598">[{ type: "WELCOME", ... }]</text>
+  <path class="ln acc" d="M1015 640H89" marker-end="url(#e14s-b)"/>
+  <text class="lbl acc" x="300" y="634">assertThat(item).isVisible() retried until it holds (≤ 30 s)</text>
+  <text class="sm" x="95" y="670">no sleep anywhere: readiness polls, the assertion retries</text>
+</svg>
+<figcaption>Infra before apps (they need it), apps before the frontend build (Vite bakes their URLs in), the frontend port before everything (CORS needs it). Then a journey crosses all six lifelines.</figcaption>
+</figure>
+
+<p>Here's a real log of that startup from one run:</p>
+<figure class="code"><figcaption>target/failsafe output (one real run)</figcaption>
+<pre><code class="language-bash">00:11:31.926 INFO  c.a.e.s.FullStack - Infrastructure up after PT3.514053S
+00:11:37.671 INFO  c.a.e.s.FullStack - Apps up after PT9.259115S: backend (java -jar, http://localhost:58321), notification-service (java -jar, http://localhost:58322)
+00:11:39.267 INFO  c.a.e.s.FullStack - Full stack ready after PT10.855278S: frontend http://localhost:58316</code></pre></figure>
+
+<h2 id="build">Build the harness, one box at a time</h2>
+<p>The suite lives in its own Maven project at the repo root, <code>e2e-tests/</code>. It's deliberately <em>not</em> a module of the backend build: it tests deployable artifacts, so it sits next to them, not inside them.</p>
+<figure class="code"><figcaption>e2e-tests/ layout</figcaption>
+<pre><code class="language-bash">e2e-tests/
+├── pom.xml                  Boot BOM import, failsafe (*E2E.java, group "e2e"), Playwright CLI via exec
+├── run.sh                   builds jars + React deps + Playwright browser, then mvn verify
+└── src/test/java/com/amigoscode/e2e/
+    ├── support/             E2EConfig, E2ETest, FullStack, FullStackExtension, HttpWait, Ports, ProcessLogs
+    │   ├── infra/           Infrastructure (Postgres + Kafka + Network)
+    │   ├── app/             AppUnderTest, AppSpec, JarProcessApp, ContainerApp
+    │   ├── frontend/        ReactFrontend (vite build + vite preview)
+    │   └── api/             ApiClient, TestCustomer
+    ├── playwright/          PlaywrightExtension, CustomerJourneyPlaywrightE2E, pages/
+    ├── selenium/            SeleniumExtension, SignupJourneySeleniumE2E, pages/
+    └── api/                 CustomerEventChainApiE2E</code></pre></figure>
+
+<ol class="steps">
+<li><h4>The pom: borrow Boot's versions, not Boot itself</h4>
+<p>This project isn't a Spring Boot app, but we want the same curated, mutually compatible versions of JUnit 6, Testcontainers 2, AssertJ, Awaitility and Jackson 3 that the apps use. Importing the Boot BOM in <code>dependencyManagement</code> gives exactly that, with none of the parent's plugin configuration. Playwright and Selenium aren't in the BOM, so they get explicit versions.</p>
+<figure class="code"><figcaption>e2e-tests/pom.xml (trimmed: dependencies listed by artifact only, compiler and exec plugins omitted)</figcaption>
+<pre><code class="language-xml">&lt;properties&gt;
+    &lt;maven.compiler.release&gt;25&lt;/maven.compiler.release&gt;
+    &lt;spring-boot.version&gt;4.2.0&lt;/spring-boot.version&gt;
+    &lt;playwright.version&gt;1.65.2&lt;/playwright.version&gt;
+    &lt;selenium.version&gt;4.55.0&lt;/selenium.version&gt;
+
+    &lt;!-- defaults for the harness; override with -D... --&gt;
+    &lt;e2e.repo.root&gt;${project.basedir}/..&lt;/e2e.repo.root&gt;
+    &lt;e2e.apps&gt;process&lt;/e2e.apps&gt;
+    &lt;e2e.node.dir/&gt;
+    &lt;e2e.headless&gt;true&lt;/e2e.headless&gt;
+    &lt;e2e.selenium.container&gt;false&lt;/e2e.selenium.container&gt;
+    &lt;!-- JUnit tags to skip, e.g. -De2e.excludedGroups=known-bug to quarantine tests that document
+         a known app bug. Empty: nothing is quarantined right now. --&gt;
+    &lt;e2e.excludedGroups/&gt;
+&lt;/properties&gt;
+
+&lt;dependencyManagement&gt;
+    &lt;dependencies&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-dependencies&lt;/artifactId&gt;
+            &lt;version&gt;${spring-boot.version}&lt;/version&gt;
+            &lt;type&gt;pom&lt;/type&gt;
+            &lt;scope&gt;import&lt;/scope&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
+
+&lt;!-- all test scope: junit-jupiter, assertj-core, awaitility,
+     testcontainers-postgresql, testcontainers-kafka, testcontainers-selenium,
+     com.microsoft.playwright:playwright, selenium-java,
+     tools.jackson.core:jackson-databind, logback-classic --&gt;
+
+&lt;plugin&gt;
+    &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;&lt;skip&gt;true&lt;/skip&gt;&lt;/configuration&gt;   &lt;!-- no unit tests here --&gt;
+&lt;/plugin&gt;
+&lt;plugin&gt;
+    &lt;artifactId&gt;maven-failsafe-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;includes&gt;&lt;include&gt;**/*E2E.java&lt;/include&gt;&lt;/includes&gt;
+        &lt;groups&gt;e2e&lt;/groups&gt;
+        &lt;excludedGroups&gt;${e2e.excludedGroups}&lt;/excludedGroups&gt;
+        &lt;!-- TCP channel to the forked JVM: Playwright's first-run browser download
+             writes to stdout, which would otherwise "corrupt" the default stdout channel --&gt;
+        &lt;forkNode implementation="org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory"/&gt;
+        &lt;systemPropertyVariables&gt;
+            &lt;e2e.repo.root&gt;${e2e.repo.root}&lt;/e2e.repo.root&gt;
+            &lt;e2e.apps&gt;${e2e.apps}&lt;/e2e.apps&gt;
+            &lt;e2e.node.dir&gt;${e2e.node.dir}&lt;/e2e.node.dir&gt;
+            &lt;e2e.headless&gt;${e2e.headless}&lt;/e2e.headless&gt;
+            &lt;e2e.selenium.container&gt;${e2e.selenium.container}&lt;/e2e.selenium.container&gt;
+            &lt;e2e.output.dir&gt;${project.build.directory}&lt;/e2e.output.dir&gt;
+        &lt;/systemPropertyVariables&gt;
+    &lt;/configuration&gt;
+    &lt;executions&gt;&lt;execution&gt;&lt;goals&gt;
+        &lt;goal&gt;integration-test&lt;/goal&gt;&lt;goal&gt;verify&lt;/goal&gt;
+    &lt;/goals&gt;&lt;/execution&gt;&lt;/executions&gt;
+&lt;/plugin&gt;</code></pre></figure>
+<p>Why failsafe and not surefire? Failsafe runs tests in <code>integration-test</code> and only fails the build in <code>verify</code>, so any <code>post-integration-test</code> cleanup still runs after a failure. Every knob is a property, and failsafe forwards them as system properties, so <code>mvn verify -De2e.apps=container</code> just works. On the Java side, <code>E2EConfig.fromSystemProperties()</code> reads them into one record.</p>
+<p>A note on versions: Playwright for Java is at 1.65.2 here (the latest on Maven Central when this was written), one minor behind the JavaScript Playwright 1.66 you used in <a href="11-react-testing.html">Chapter 11</a>. The Java binding usually trails the Node release by a little.</p>
+</li>
+
+<li><h4>Infrastructure: one Postgres, two databases, one Kafka, all on tmpfs</h4>
+<p>Database-per-service, like docker-compose: one Postgres server, two databases. And we don't redefine them. We copy the very same <code>docker/postgres/init.sql</code> that compose mounts, so the E2E layout can't drift from your local stack.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/infra/Infrastructure.java (trimmed: the URL getters for in-network clients and close() omitted)</figcaption>
+<pre><code class="language-java">public final class Infrastructure implements AutoCloseable {
+
+    public static final String POSTGRES_ALIAS = "postgres";
+    public static final String KAFKA_ALIAS = "kafka";
+    private static final String KAFKA_INTERNAL_LISTENER = KAFKA_ALIAS + ":19092";
+    public static final String DB_USER = "amigoscode";
+    public static final String DB_PASSWORD = "password";
+
+    private final Network network = Network.newNetwork();
+
+    private final PostgreSQLContainer postgres;
+    private final KafkaContainer kafka;
+
+    public Infrastructure(Path repoRoot) {
+        postgres = new PostgreSQLContainer("postgres:19.0-alpine")
+                .withUsername(DB_USER)
+                .withPassword(DB_PASSWORD)
+                // the default database ("test") is only used by Testcontainers' readiness check;
+                // init.sql creates "customer" and "notification" on first start
+                .withCopyFileToContainer(
+                        MountableFile.forHostPath(repoRoot.resolve("docker/postgres/init.sql")),
+                        "/docker-entrypoint-initdb.d/init.sql")
+                .withTmpFs(Map.of("/var/lib/postgresql", "rw"))
+                .withNetwork(network)
+                .withNetworkAliases(POSTGRES_ALIAS);
+
+        kafka = new KafkaContainer("apache/kafka:4.4.0")
+                // an extra listener that containers on the network can use (kafka:19092);
+                // getBootstrapServers() still returns the host-mapped listener
+                .withListener(KAFKA_INTERNAL_LISTENER)
+                .withEnv("KAFKA_LOG_DIRS", "/var/lib/kafka/data")
+                // apache/kafka runs as a non-root user: tmpfs must be world-writable (1777)
+                .withTmpFs(Map.of(
+                        "/var/lib/kafka/data", "rw,mode=1777",
+                        "/opt/kafka/logs", "rw,mode=1777"))
+                .withNetwork(network)
+                .withNetworkAliases(KAFKA_ALIAS);
+    }
+
+    /** Starts both containers in parallel. */
+    public Infrastructure start() {
+        Startables.deepStart(postgres, kafka).join();
+        return this;
+    }
+
+    /** JDBC URL for a process on THIS machine (mapped port). */
+    public String jdbcUrlFromHost(String database) {
+        return "jdbc:postgresql://%s:%d/%s".formatted(
+                postgres.getHost(), postgres.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT), database);
+    }
+
+    public String kafkaBootstrapFromHost() {
+        return kafka.getBootstrapServers();
+    }
+}</code></pre></figure>
+<p>Each container gets <em>two</em> addresses. A process on your machine (the <code>java -jar</code> apps, the tests) uses <code>localhost:&lt;mapped port&gt;</code>. A container on the shared network (the apps in container mode) uses the alias: <code>postgres:5432</code>, <code>kafka:19092</code>. That's why Kafka gets an extra listener: the default one advertises the host-mapped address, which means nothing from inside another container.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>Infrastructure</code> to open the file</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the document symbols: jump straight to <code>jdbcUrlFromHost</code> or <code>start</code></li>
+  <li>Put the cursor on <code>withTmpFs</code> and press <kbd>K</kbd> for the Testcontainers javadoc in a hover window</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>kafkaBootstrapFromHost</code> shows who calls it (only <code>FullStack</code>)</li>
+</ul></div>
+</li>
+
+<li><h4>AppUnderTest: what runs vs how it runs</h4>
+<p>This is the seam that keeps the tests honest. A test needs to start an app, ask where it lives, and stop it. It should never know <em>how</em> the app runs.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/app/AppUnderTest.java</figcaption>
+<pre><code class="language-java">/**
+ * One deployable Spring Boot app as the tests see it: start it, ask where it lives, stop it.
+ * ... This is the Strategy pattern applied to test infrastructure.
+ */
+public interface AppUnderTest extends AutoCloseable {
+
+    /** Starts the app and blocks until {@code /actuator/health} reports UP. */
+    void start();
+
+    /** Where a client on THIS machine (tests, local browser) reaches the app, e.g. {@code http://localhost:53122}. */
+    String baseUrl();
+
+    /** The port behind {@link #baseUrl()}. */
+    int port();
+
+    /** True if the app runs inside Docker and must reach infrastructure by network alias. */
+    boolean runsInDockerNetwork();
+
+    @Override
+    void close();
+
+    static AppUnderTest create(AppsMode mode, AppSpec spec, Network network, Path logsDir) {
+        return switch (mode) {
+            case PROCESS -&gt; new JarProcessApp(spec, logsDir);
+            case CONTAINER -&gt; new ContainerApp(spec, network, logsDir);
+        };
+    }
+
+    static boolean runsInDockerNetwork(AppsMode mode) {
+        return mode == AppsMode.CONTAINER;
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/app/AppSpec.java</figcaption>
+<pre><code class="language-java">/**
+ * What to run, independent of how: the production fat jar plus its environment variables.
+ * Configuration goes in through env vars only, exactly like in a real deployment (12-factor).
+ */
+public record AppSpec(String name, Path jar, Map&lt;String, String&gt; env) {
+
+    public static final String HEALTH_PATH = "/actuator/health";
+}</code></pre></figure>
+<p>This is the <strong>Strategy pattern</strong>: one interface, interchangeable algorithms for "make this jar available on a port", picked at runtime by <code>create</code>. <code>AppSpec</code> is the "what" (jar + env), the strategy is the "how". Here's the strategy that ran on this machine:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/app/JarProcessApp.java (trimmed: imports, port(), runsInDockerNetwork(), toString() omitted)</figcaption>
+<pre><code class="language-java">public final class JarProcessApp implements AppUnderTest {
+
+    private final AppSpec spec;
+    private final Path logFile;
+    private final int port = Ports.free();
+    private Process process;
+
+    JarProcessApp(AppSpec spec, Path logsDir) {
+        this.spec = spec;
+        this.logFile = logsDir.resolve(spec.name() + ".log");
+    }
+
+    @Override
+    public void start() {
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        var builder = new ProcessBuilder(List.of(java, "-XX:TieredStopAtLevel=1", "-jar", spec.jar().toString()))
+                .redirectErrorStream(true)
+                .redirectOutput(logFile.toFile());
+        builder.environment().putAll(spec.env());
+        builder.environment().put("SERVER_PORT", String.valueOf(port));
+        try {
+            Files.createDirectories(logFile.getParent());
+            process = builder.start();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Could not start " + spec.name(), e);
+        }
+        HttpWait.untilReady(baseUrl() + AppSpec.HEALTH_PATH, "\"UP\"", Duration.ofMinutes(2),
+                process::isAlive, () -&gt; ProcessLogs.tail(logFile, 60));
+    }
+
+    @Override
+    public String baseUrl() {
+        return "http://localhost:" + port;
+    }
+
+    @Override
+    public void close() {
+        if (process == null) {
+            return;
+        }
+        process.destroy(); // SIGTERM: Spring shuts down gracefully
+        try {
+            if (!process.waitFor(20, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+        }
+    }
+}</code></pre></figure>
+<p>Two small touches. <code>-XX:TieredStopAtLevel=1</code> tells the JIT to stop at the quick C1 compiler, which shaves startup for short-lived JVMs. And all output goes to <code>target/e2e-logs/backend.log</code>, so a failure always leaves the app's own story behind.</p>
+<p>And the strategy that's closer to production: the same jar, in a real container, on the shared network.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/app/ContainerApp.java (trimmed: the constructor; the rest delegates to the container)</figcaption>
+<pre><code class="language-java">ContainerApp(AppSpec spec, Network network, Path logsDir) {
+    this.spec = spec;
+    Path logFile = logsDir.resolve(spec.name() + ".log");
+    var image = new ImageFromDockerfile("amigoscode-e2e/" + spec.name(), true) // true = delete image afterwards
+            .withFileFromPath("app.jar", spec.jar())
+            .withDockerfileFromBuilder(dockerfile -&gt; dockerfile
+                    .from("eclipse-temurin:25-jre")
+                    .workDir("/app")
+                    .copy("app.jar", "/app/app.jar")
+                    .expose(CONTAINER_PORT)
+                    .entryPoint("java", "-jar", "/app/app.jar")
+                    .build());
+    this.container = new GenericContainer&lt;&gt;(image)
+            .withNetwork(network)
+            .withNetworkAliases(spec.name())
+            .withEnv(spec.env())
+            .withEnv("SERVER_PORT", String.valueOf(CONTAINER_PORT))
+            .withExposedPorts(CONTAINER_PORT)
+            .withLogConsumer(frame -&gt; append(logFile, frame))
+            .waitingFor(Wait.forHttp(AppSpec.HEALTH_PATH)
+                    .forStatusCode(200)
+                    .forResponsePredicate(body -&gt; body.contains("\"UP\""))
+                    .withStartupTimeout(Duration.ofMinutes(3)));
+}</code></pre></figure>
+<p>I have to be honest about this one: it's implemented, it compiles, and it <strong>has not run on this machine</strong>. Docker Desktop's disk was full, and pulling <code>eclipse-temurin:25-jre</code> died with <code>no space left on device</code>. On a CI runner or any machine with a few GB free, it's one flag. An even higher-fidelity variant would use the Jib image CD builds (<code>mvn jib:dockerBuild</code>) instead of <code>ImageFromDockerfile</code>.</p>
+<p>Readiness is the last piece, and it's where the "no sleeps" rule starts:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/HttpWait.java (trimmed: imports and the HttpClient field omitted)</figcaption>
+<pre><code class="language-java">/** Readiness polling: "wait until it answers", never "sleep 30 seconds and hope". */
+public static void untilReady(String url, String bodyMarker, Duration timeout,
+                              BooleanSupplier stillAlive, Supplier&lt;String&gt; diagnostics) {
+    try {
+        await("readiness of " + url)
+                .atMost(timeout)
+                .pollInterval(Duration.ofMillis(500))
+                .ignoreExceptions()
+                .failFast("process exited before becoming ready", () -&gt; !stillAlive.getAsBoolean())
+                .until(() -&gt; {
+                    var response = HTTP.send(
+                            HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(2)).GET().build(),
+                            HttpResponse.BodyHandlers.ofString());
+                    return response.statusCode() == 200
+                            &amp;&amp; (bodyMarker == null || response.body().contains(bodyMarker));
+                });
+    } catch (ConditionTimeoutException | org.awaitility.core.TerminalFailureException e) {
+        throw new IllegalStateException(e.getMessage() + "\n--- diagnostics ---\n" + diagnostics.get(), e);
+    }
+}</code></pre></figure>
+<p>The <code>failFast</code> line is my favourite. Without it, a JVM that crashes on startup (bad env var, port clash) makes you wait the full two minutes before anything happens. With it, the moment the process dies you get an error that includes the last 60 lines of its log.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Open <code>AppUnderTest.java</code>, put the cursor on the interface name and press <kbd>g</kbd><kbd>I</kbd>: jdtls offers both implementations, <code>JarProcessApp</code> and <code>ContainerApp</code></li>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>start</code> inside the interface jumps to each strategy's version; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>create</code> shows the two call sites in <code>FullStack</code></li>
+  <li>No jdtls yet? <code>:LazyExtras</code> and enable <code>lang.java</code></li>
+</ul></div>
+</li>
+
+<li><h4>The React frontend: build with the real ports baked in</h4>
+<p>Vite replaces <code>import.meta.env.VITE_API_BASE_URL</code> with a string literal <em>at build time</em>. There's no runtime config to change later. So the frontend has to be built after both APIs are up and their random ports are known.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/frontend/ReactFrontend.java (trimmed: error handling, node() helper and close() omitted)</figcaption>
+<pre><code class="language-java">/**
+ * The React app as a user gets it: a production Vite build (not the dev server) served by
+ * {@code vite preview}. Vite inlines {@code import.meta.env.VITE_*} at BUILD time, so we build
+ * after the APIs are up and their ports are known, with those URLs baked in.
+ */
+public final class ReactFrontend implements AutoCloseable {
+
+    public void start(String apiBaseUrl, String notificationApiBaseUrl) {
+        if (!Files.isDirectory(config.reactDir().resolve("node_modules"))) {
+            throw new IllegalStateException("Run `npm ci` in " + config.reactDir() + " first (or use e2e-tests/run.sh)");
+        }
+        build(apiBaseUrl, notificationApiBaseUrl);
+        serve();
+    }
+
+    /** {@code vite build} into target/react-dist; the repo's own dist/ is left alone. */
+    private void build(String apiBaseUrl, String notificationApiBaseUrl) {
+        Path log = config.logsDir().resolve("react-build.log");
+        Process build = node(List.of("build", "--outDir", distDir.toString(), "--emptyOutDir"),
+                Map.of("VITE_API_BASE_URL", apiBaseUrl,
+                        "VITE_NOTIFICATION_API_BASE_URL", notificationApiBaseUrl),
+                log);
+        // ... wait up to 3 minutes, fail with the last 40 log lines on a non-zero exit
+    }
+
+    /** {@code vite preview}: a static server with SPA fallback, so deep links like /signup work. */
+    private void serve() {
+        Path log = config.logsDir().resolve("react-preview.log");
+        preview = node(List.of("preview", "--outDir", distDir.toString(),
+                        "--host", "127.0.0.1", "--port", String.valueOf(port), "--strictPort"),
+                // a browser inside a Selenium container sends Host: host.testcontainers.internal,
+                // which Vite's DNS-rebinding protection would reject otherwise
+                Map.of("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", config.browserHost()),
+                log);
+        HttpWait.untilReady("http://127.0.0.1:" + port + "/", "&lt;div id=\"root\"&gt;", Duration.ofSeconds(60),
+                preview::isAlive, () -&gt; ProcessLogs.tail(log, 40));
+    }
+
+    /** The URL the browser opens. */
+    public String url() {
+        return "http://" + config.browserHost() + ":" + port;
+    }
+}</code></pre></figure>
+<p>Why not the dev server? Because users never see the dev server. The production build does code splitting, minification and env inlining, and has no HMR client; any of those can break in ways the dev server hides. <code>vite preview</code> is a static file server with SPA fallback, which is the job nginx does in production (see <code>frontend/react/Dockerfile</code>). The harness calls <code>node_modules/vite/bin/vite.js</code> directly with the Node from <code>-De2e.node.dir</code>, so it doesn't depend on whatever <code>npx</code> is on your PATH.</p>
+</li>
+
+<li><h4>FullStack: the Facade, started once, closed by JUnit</h4>
+<p>Five components, one object. Tests only ever ask <code>stack.frontendUrl()</code>, <code>stack.backendUrl()</code> and <code>stack.notificationUrl()</code>. That's the <strong>Facade pattern</strong>: a simple front for a complicated subsystem.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/FullStack.java (trimmed: boot() and close(); getters and the Selenium-container port exposure omitted)</figcaption>
+<pre><code class="language-java">private void boot() {
+    Instant started = Instant.now();
+
+    // a fresh secret per run proves both services really share the configured key
+    String jwtSecret = "e2e-" + UUID.randomUUID() + "-" + UUID.randomUUID();
+    int frontendPort = Ports.free();
+    String frontendOrigin = "http://" + config.browserHost() + ":" + frontendPort;
+
+    infra = new Infrastructure(config.repoRoot()).start();
+    log.info("Infrastructure up after {}", Duration.between(started, Instant.now()));
+
+    boolean inDocker = AppUnderTest.runsInDockerNetwork(config.appsMode());
+    String kafka = inDocker ? infra.kafkaBootstrapFromNetwork() : infra.kafkaBootstrapFromHost();
+
+    backend = AppUnderTest.create(config.appsMode(), new AppSpec("backend", config.backendJar(), Map.of(
+            "SPRING_DATASOURCE_URL", jdbc(inDocker, "customer"),
+            "SPRING_DATASOURCE_USERNAME", Infrastructure.DB_USER,
+            "SPRING_DATASOURCE_PASSWORD", Infrastructure.DB_PASSWORD,
+            "KAFKA_BOOTSTRAP_SERVERS", kafka,
+            "JWT_SECRET", jwtSecret)), infra.network(), config.logsDir());
+
+    notificationService = AppUnderTest.create(config.appsMode(), new AppSpec("notification-service", config.notificationJar(), Map.of(
+            "SPRING_DATASOURCE_URL", jdbc(inDocker, "notification"),
+            "SPRING_DATASOURCE_USERNAME", Infrastructure.DB_USER,
+            "SPRING_DATASOURCE_PASSWORD", Infrastructure.DB_PASSWORD,
+            "KAFKA_BOOTSTRAP_SERVERS", kafka,
+            "JWT_SECRET", jwtSecret,
+            // the browser calls this API cross-origin from the frontend's random port
+            "APP_CORS_ALLOWEDORIGINS_0", frontendOrigin)), infra.network(), config.logsDir());
+
+    // independent of each other: boot both JVMs in parallel
+    CompletableFuture.allOf(
+            CompletableFuture.runAsync(backend::start),
+            CompletableFuture.runAsync(notificationService::start)).join();
+    log.info("Apps up after {}: {}, {}", Duration.between(started, Instant.now()), backend, notificationService);
+
+    frontend = new ReactFrontend(config, frontendPort);
+    frontend.start(browserUrl(backend), browserUrl(notificationService));
+    log.info("Full stack ready after {}: frontend {}", Duration.between(started, Instant.now()), frontend.url());
+}
+
+@Override
+public void close() {
+    // reverse start order; each step guarded so one failure doesn't leak the rest
+    safely(frontend);
+    safely(notificationService);
+    safely(backend);
+    safely(infra);
+}</code></pre></figure>
+<p>Look at <code>JWT_SECRET</code>. It's random per run and given to <em>both</em> apps. If the notification-service accepts a token the backend signed, we've proven the shared-secret configuration works, not just that a hard-coded test secret happens to match. And <code>APP_CORS_ALLOWEDORIGINS_0</code> is Spring Boot's relaxed binding for the first element of <code>app.cors.allowed-origins</code>; an indexed env var replaces the whole list from <code>application.yml</code>.</p>
+<p>The constructor wraps <code>boot()</code> in a try/catch that calls <code>close()</code> on failure. Containers are cleaned up by Testcontainers' Ryuk sidecar even if the JVM dies, but child JVMs aren't, so a half-started stack would leak Java processes without it.</p>
+<p>Now, who creates the <code>FullStack</code>, and when? A JUnit extension, lazily, in the <strong>root</strong> store:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/FullStackExtension.java</figcaption>
+<pre><code class="language-java">/**
+ * Starts the {@link FullStack} lazily on first use and stores it in the ROOT context store,
+ * so every test class in the run shares one instance. JUnit closes {@link AutoCloseable}
+ * values in the root store when the whole run ends: no static singletons, no shutdown hooks.
+ */
+public class FullStackExtension implements ParameterResolver {
+
+    private static final ExtensionContext.Namespace NAMESPACE =
+            ExtensionContext.Namespace.create(FullStackExtension.class);
+
+    public static FullStack stack(ExtensionContext context) {
+        return context.getRoot().getStore(NAMESPACE)
+                .computeIfAbsent(FullStack.class,
+                        key -&gt; FullStack.start(E2EConfig.fromSystemProperties()),
+                        FullStack.class);
+    }
+
+    @Override
+    public boolean supportsParameter(ParameterContext parameterContext, ExtensionContext extensionContext) {
+        return parameterContext.getParameter().getType() == FullStack.class;
+    }
+
+    @Override
+    public FullStack resolveParameter(ParameterContext parameterContext, ExtensionContext extensionContext) {
+        return stack(extensionContext);
+    }
+}</code></pre></figure>
+<p>It's a lazy singleton, but scoped to the test run instead of the JVM, and JUnit owns its lifecycle. Then one meta-annotation bundles everything a test class needs:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/E2ETest.java (imports omitted)</figcaption>
+<pre><code class="language-java">@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+@Tag("e2e")
+@ExtendWith(FullStackExtension.class)
+@Timeout(value = 3, unit = TimeUnit.MINUTES)
+public @interface E2ETest {
+}</code></pre></figure>
+<p>The <code>@Timeout</code> is cheap insurance: a hung browser can't block a CI runner for six hours.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> and type <code>FullStack</code> to find the class across the workspace</li>
+  <li>Inside <code>boot()</code>, <kbd>*</kbd> on <code>jwtSecret</code> highlights every use; <kbd>n</kbd> hops between them so you can see it reaches both <code>AppSpec</code>s</li>
+  <li><kbd>Space</kbd><kbd>|</kbd> to open <code>FullStackExtension</code> in a vertical split next to it, <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to move between them</li>
+</ul></div>
+</li>
+
+<li><h4>Test data and an API client for the "arrange" part</h4>
+<p>Two small helpers make every test independent and fast. <code>TestCustomer.random()</code> is a lightweight <strong>Test Data Builder</strong>:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/api/TestCustomer.java</figcaption>
+<pre><code class="language-java">/**
+ * Test data with a unique email per test: E2E tests share one database for the whole run,
+ * so they must never depend on (or collide with) each other's data.
+ */
+public record TestCustomer(String name, String email, String password, int age, String gender) {
+
+    public static TestCustomer random() {
+        String suffix = Long.toString(System.nanoTime(), 36) + ThreadLocalRandom.current().nextInt(1000);
+        // the UI validates name &lt;= 15 chars
+        String name = ("E2E " + suffix).substring(0, Math.min(15, 4 + suffix.length()));
+        return new TestCustomer(name, "e2e." + suffix + "@amigoscode.com", "password", 30, "MALE");
+    }
+}</code></pre></figure>
+<p>And <code>ApiClient</code> is a tiny black-box client built on <code>java.net.http</code> and Jackson 3, depending on the HTTP contract only. It's how a test says "a customer exists" without clicking through the signup form:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/support/api/ApiClient.java (trimmed: two of eight methods)</figcaption>
+<pre><code class="language-java">/** POST /api/v1/customers; returns the JWT the backend hands back in the Authorization header. */
+public String register(TestCustomer customer) {
+    var response = send(post(backendUrl + "/api/v1/customers", Map.of(
+            "name", customer.name(),
+            "email", customer.email(),
+            "password", customer.password(),
+            "age", customer.age(),
+            "gender", customer.gender()), null));
+    expectStatus(response, 200);
+    return response.headers().firstValue("Authorization").orElseThrow();
+}
+
+/** GET /api/v1/notifications/customers/{id} on the notification-service (same JWT!). */
+public JsonNode notificationsFor(String token, long customerId) {
+    return getJson(notificationUrl + "/api/v1/notifications/customers/" + customerId, token);
+}</code></pre></figure>
+<div class="callout tip">
+  <p class="t">Arrange via API, act and assert via UI</p>
+  <p>Only the behaviour under test goes through the browser. If the test is "update a customer's name", creating that customer through the signup form adds seconds and a pile of unrelated failure modes. Create it through the API, then do the update in the UI. Keep at least one test that uses the real signup and login forms (journey 1 does).</p>
+</div>
+</li>
+</ol>
+
+<h2 id="page-objects">Page Objects: the HOW lives in one place</h2>
+<p>A journey test should read like the user story: open signup, register, sign out, log in, go to customers, see yourself. All the "how" (which label, which role, which button) lives in <strong>Page Objects</strong>, one class per screen. When the markup changes, you fix one page object instead of twenty tests. Each action that navigates returns the next page, so tests chain fluently.</p>
+<p>We wrote page objects for both tools, with <strong>the same method names</strong>: <code>open()</code>, <code>register(customer)</code>, <code>loginAs(email, password)</code>, <code>signOut()</code>, <code>goToCustomers()</code>, <code>card(email)</code>, <code>cardName(email)</code>. That makes the two test bodies nearly identical, so the comparison later is honest: any difference is in the plumbing, not the intent.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/LoginPage.java (imports omitted)</figcaption>
+<pre><code class="language-java">/**
+ * Page Object for "/" (login). Page objects hold the HOW (locators, clicks); tests hold the
+ * WHAT (intent + assertions). Locators are user-facing: label text, role + accessible name,
+ * exactly what a screen-reader user would use, so they survive CSS/markup refactors.
+ */
+public class LoginPage {
+
+    private final Page page;
+
+    public LoginPage(Page page) {
+        this.page = page;
+    }
+
+    public LoginPage open() {
+        page.navigate("/");
+        return this;
+    }
+
+    public Locator heading() {
+        return page.getByRole(AriaRole.HEADING, new Page.GetByRoleOptions().setName("Sign in to your account"));
+    }
+
+    public DashboardPage loginAs(String email, String password) {
+        page.getByLabel("Email", new Page.GetByLabelOptions().setExact(true)).fill(email);
+        page.getByLabel("Password", new Page.GetByLabelOptions().setExact(true)).fill(password);
+        page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Login")).click();
+        return new DashboardPage(page);
+    }
+}</code></pre></figure>
+<p><code>page.navigate("/")</code> works because the browser context has a <code>baseURL</code> set to the random frontend URL. Two more page objects show the locator tricks that matter in a Chakra app:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/DashboardPage.java (trimmed: navigation part)</figcaption>
+<pre><code class="language-java">public CustomersPage goToCustomers() {
+    navLink("Customers").click();
+    return new CustomersPage(page);
+}
+
+private Locator navLink(String name) {
+    // role locators ignore hidden elements, so the (closed) mobile drawer's copy is skipped
+    return page.getByRole(AriaRole.NAVIGATION, new Page.GetByRoleOptions().setName("Main navigation"))
+            .getByRole(AriaRole.LINK, new Locator.GetByRoleOptions().setName(name));
+}</code></pre></figure>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/CustomersPage.java (trimmed: card lookup and update)</figcaption>
+<pre><code class="language-java">/** The card of one customer, found by its (unique) email. */
+public Locator card(String email) {
+    return page.getByTestId("customer-card").filter(new Locator.FilterOptions().setHasText(email));
+}
+
+public CustomersPage updateName(String email, String newName) {
+    card(email).getByRole(AriaRole.BUTTON, new Locator.GetByRoleOptions().setName("Update")).click();
+    Locator drawer = page.getByRole(AriaRole.DIALOG, new Page.GetByRoleOptions().setName("Update customer"));
+    drawer.getByLabel("Name", new Locator.GetByLabelOptions().setExact(true)).fill(newName);
+    drawer.getByRole(AriaRole.BUTTON, new Locator.GetByRoleOptions().setName("Submit")).click();
+    return this;
+}</code></pre></figure>
+<p>Note the scoping in <code>updateName</code>: first find the open dialog by role and name, then the "Name" field <em>inside</em> it. Chakra mounts drawers before they open, so a page-wide <code>getByLabel("Name")</code> could match a hidden input belonging to another card. And the Activity page object matches on the <code>data-type</code> attribute the React component renders:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/ActivityPage.java (trimmed)</figcaption>
+<pre><code class="language-java">/** Every notification addressed to this email. */
+public Locator notificationsFor(String email) {
+    return page.getByTestId("notification-item").filter(new Locator.FilterOptions().setHasText(email));
+}
+
+/** The notification of one event type for this email, matched on the data-type attribute. */
+public Locator notificationFor(String email, String type) {
+    return notificationsFor(email).and(page.locator("[data-type=\"" + type + "\"]"));
+}</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; expand <code>playwright/pages</code> and <code>selenium/pages</code> to see the twin classes</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>SignupPage</code>, then <kbd>Space</kbd><kbd>|</kbd> and <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>SeleniumSignupPage</code>: the two <code>register</code> methods side by side</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>getByTestId</code> to audit every test id the suite depends on (there should be few)</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on a page-object method renames it everywhere, tests included</li>
+</ul></div>
+
+<h2 id="playwright">The Playwright journeys</h2>
+<p>Playwright's lifecycle has two levels of cost. A <code>Browser</code> is a real browser process (expensive), so we start one per test class. A <code>BrowserContext</code> is an incognito-like profile inside it (milliseconds), so every test gets a fresh one: no cookies or <code>localStorage</code> leak between tests. The extension also records a trace for every test and keeps it only on failure.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/PlaywrightExtension.java (trimmed: beforeEach and afterEach; beforeAll launches Chromium headless, afterAll closes it, the resolver hands out the Page)</figcaption>
+<pre><code class="language-java">@Override
+public void beforeEach(ExtensionContext extensionContext) {
+    var stack = FullStackExtension.stack(extensionContext);
+    context = browser.newContext(new Browser.NewContextOptions()
+            .setBaseURL(stack.frontendUrl())
+            .setViewportSize(1400, 1000)); // &gt;= Chakra's "md" breakpoint: desktop sidebar visible
+    context.tracing().start(new Tracing.StartOptions()
+            .setScreenshots(true)
+            .setSnapshots(true)
+            .setTitle(extensionContext.getDisplayName()));
+    page = context.newPage();
+}
+
+@Override
+public void afterEach(ExtensionContext extensionContext) {
+    boolean failed = extensionContext.getExecutionException().isPresent();
+    Path outputDir = FullStackExtension.stack(extensionContext).config().outputDir();
+    String name = extensionContext.getRequiredTestClass().getSimpleName()
+            + "." + extensionContext.getRequiredTestMethod().getName();
+    if (failed) {
+        page.screenshot(new Page.ScreenshotOptions()
+                .setPath(outputDir.resolve("screenshots/" + name + ".png"))
+                .setFullPage(true));
+        context.tracing().stop(new Tracing.StopOptions()
+                .setPath(outputDir.resolve("playwright-traces/" + name + ".zip")));
+    } else {
+        context.tracing().stop(); // discard: passing tests leave nothing behind
+    }
+    context.close();
+}</code></pre></figure>
+<p>Now the tests. Notice there's no wait anywhere in them, and no sleep. Every <code>assertThat(locator)</code> retries; every <code>click</code> and <code>fill</code> first waits for the element to be actionable.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/CustomerJourneyPlaywrightE2E.java (trimmed: journeys 1 and 3 plus setup; 2 and 4 follow the same shape)</figcaption>
+<pre><code class="language-java">@E2ETest
+@ExtendWith(PlaywrightExtension.class)
+@DisabledIfSystemProperty(named = E2EConfig.SELENIUM_CONTAINER, matches = "true")
+@DisplayName("Customer journeys (Playwright)")
+class CustomerJourneyPlaywrightE2E {
+
+    private ApiClient api;
+
+    @BeforeAll
+    static void assertionTimeout() {
+        // default is 5 s; a cold full stack (first JIT, first Kafka fetch) deserves a bit more
+        PlaywrightAssertions.setDefaultAssertionTimeout(10_000);
+    }
+
+    @BeforeEach
+    void setUp(FullStack stack) {
+        api = new ApiClient(stack.backendUrl(), stack.notificationUrl());
+    }
+
+    @Test
+    @DisplayName("1. sign up → sign out → log in → the customers page shows the new customer")
+    void signUpThenFindYourselfOnTheCustomersPage(Page page) {
+        var customer = TestCustomer.random();
+
+        DashboardPage dashboard = new SignupPage(page).open().register(customer);
+        assertThat(dashboard.heading()).isVisible();
+        assertThat(dashboard.accountMenu()).containsText(customer.email());
+
+        // explicit sign out + log in: proves the stored credentials and the real JWT work
+        LoginPage login = dashboard.signOut();
+        assertThat(login.heading()).isVisible();
+        dashboard = login.loginAs(customer.email(), customer.password());
+        assertThat(dashboard.heading()).isVisible();
+
+        CustomersPage customers = dashboard.goToCustomers();
+        assertThat(customers.card(customer.email())).isVisible();
+        assertThat(customers.cardName(customer.email())).hasText(customer.name());
+    }
+
+    @Test
+    @DisplayName("3. the Activity page shows the registration event that travelled through Kafka")
+    void activityShowsRegistrationEvent(Page page) {
+        var customer = TestCustomer.random();
+        DashboardPage dashboard = new SignupPage(page).open().register(customer);
+        assertThat(dashboard.heading()).isVisible();
+
+        ActivityPage activity = dashboard.goToActivity();
+        assertThat(activity.heading()).isVisible();
+
+        // Eventually consistent: backend commit → outbox relay (500 ms) → Kafka → consumer → DB,
+        // and the page polls every 5 s. Don't sleep: give the assertion a generous timeout and let
+        // it retry. It passes the moment the item shows up, usually within a second or two.
+        var registration = activity.notificationsFor(customer.email());
+        assertThat(registration).isVisible(new LocatorAssertions.IsVisibleOptions().setTimeout(30_000));
+        assertThat(registration).containsText("Welcome to Amigoscode");
+    }
+}</code></pre></figure>
+<p>Journey 3 is the one I'd keep if you made me delete all the others. In twelve lines it proves the signup form, the backend, the transactional outbox, the relay, Kafka, the consumer, the notification database, the notification API, the shared JWT, CORS, and the React Activity page. Every chapter from 7 to 10 in one assertion.</p>
+
+<h3>The test that found the bug, and how we quarantined it</h3>
+<p>Here's the test that caught the contract bug. While the bug was open we didn't delete it and we didn't <code>@Disabled</code> it. We <strong>quarantined</strong> it: an <code>@Tag("known-bug")</code> on the method, and the pom's <code>e2e.excludedGroups</code> property defaulting to <code>known-bug</code>, so the default build skipped it while <code>-De2e.excludedGroups=</code> ran it on demand. Its first version asked for <code>notificationFor(customer.email(), "CUSTOMER_REGISTERED")</code>, describing what the frontends <em>used to</em> expect.</p>
+<p>Once the frontends switched to the API's type names, lifting the quarantine took two edits: the type argument became <code>"WELCOME"</code> and the <code>@Tag</code> line went away (and the pom default went back to empty). Here it is now, a plain regression test:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/CustomerJourneyPlaywrightE2E.java (the former known-bug test, as it is in the repo now; javadoc trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Regression test for the contract bug this suite found on its first run: ...
+ * Fixed by making the frontends use the API's values
+ * (and a shared fixture, contracts/notification-response.example.json, for their unit tests).
+ */
+@Test
+@DisplayName("3b. the registration notification (type WELCOME) is labelled \"Registered\"")
+void activityLabelsRegistrationEvent(Page page) {
+    var customer = TestCustomer.random();
+    api.register(customer);
+
+    ActivityPage activity = new LoginPage(page).open()
+            .loginAs(customer.email(), customer.password())
+            .goToActivity();
+
+    var registered = activity.notificationFor(customer.email(), "WELCOME");
+    assertThat(registered).isVisible(new LocatorAssertions.IsVisibleOptions().setTimeout(30_000));
+    assertThat(registered.getByText("Registered", new com.microsoft.playwright.Locator.GetByTextOptions().setExact(true)))
+            .isVisible();
+}</code></pre></figure>
+<p>Why quarantine instead of <code>@Disabled</code>? <code>@Disabled</code> is where tests go to be forgotten. A tag plus failsafe's <code>&lt;excludedGroups&gt;${e2e.excludedGroups}&lt;/excludedGroups&gt;</code> keeps the default build green (so the team doesn't learn to ignore red) while the evidence stays one command away. The mechanism is still in the pom, ready for the next bug: tag the test <code>known-bug</code> and run with <code>-De2e.excludedGroups=known-bug</code>, or put that value back as the property's default.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> with the cursor on <code>excludedGroups</code> greps the word across the project: the pom property, the failsafe config and the <code>run.sh</code> header</li>
+  <li>To quarantine a test yourself: on the line above <code>@DisplayName</code>, <kbd>O</kbd> and type <code>@Tag("known-bug")</code>, then <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> to add the import</li>
+  <li>To lift it again: <kbd>d</kbd><kbd>d</kbd> on the tag line, or <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> to comment it out while you try; on a type argument like <code>"CUSTOMER_REGISTERED"</code>, <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> replaces it</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews the hunk before you commit to it</li>
+</ul></div>
+
+<h2 id="selenium">The same journey in Selenium</h2>
+<p>Selenium has no auto-waiting and no label or role locators. So before writing a single page object, we build the two things every page needs: an explicit wait, and "find the input for this label".</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/selenium/pages/SeleniumPage.java (imports omitted)</figcaption>
+<pre><code class="language-java">/**
+ * Base class for Selenium page objects. Selenium has no auto-waiting and no label/role
+ * locators, so we build the two things every page needs: an explicit wait and
+ * "find the input for this label" (label[for] → input#id).
+ */
+public abstract class SeleniumPage {
+
+    protected final WebDriver driver;
+    protected final WebDriverWait wait;
+    protected final String baseUrl;
+
+    protected SeleniumPage(WebDriver driver, String baseUrl) {
+        this.driver = driver;
+        this.baseUrl = baseUrl;
+        this.wait = new WebDriverWait(driver, Duration.ofSeconds(10));
+    }
+
+    protected WebElement visible(By by) {
+        return wait.until(ExpectedConditions.visibilityOfElementLocated(by));
+    }
+
+    protected WebElement clickable(By by) {
+        return wait.until(ExpectedConditions.elementToBeClickable(by));
+    }
+
+    /** The input labelled {@code label}, like Testing Library's getByLabelText. */
+    protected WebElement inputByLabel(String label) {
+        WebElement labelElement = visible(By.xpath("//label[normalize-space()='" + label + "']"));
+        return visible(By.id(labelElement.getAttribute("for")));
+    }
+
+    protected static By buttonWithText(String text) {
+        return By.xpath("//button[normalize-space()='" + text + "']");
+    }
+
+    protected void type(WebElement input, String text) {
+        input.clear();
+        input.sendKeys(text);
+    }
+}</code></pre></figure>
+<p>This is a small <strong>Template Method</strong>-flavoured base class: the shared mechanics live here, each page object subclass fills in its own locators. With it, the Selenium twin of <code>SignupPage</code> looks familiar:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/selenium/pages/SeleniumSignupPage.java (imports omitted)</figcaption>
+<pre><code class="language-java">/** Selenium twin of {@code playwright.pages.SignupPage}: same intent, same method names. */
+public class SeleniumSignupPage extends SeleniumPage {
+
+    public SeleniumSignupPage(WebDriver driver, String baseUrl) {
+        super(driver, baseUrl);
+    }
+
+    public SeleniumSignupPage open() {
+        driver.get(baseUrl + "/signup");
+        return this;
+    }
+
+    public SeleniumDashboardPage register(TestCustomer customer) {
+        type(inputByLabel("Name"), customer.name());
+        type(inputByLabel("Email Address"), customer.email());
+        type(inputByLabel("Age"), String.valueOf(customer.age()));
+        type(inputByLabel("Password"), customer.password());
+        new Select(inputByLabel("Gender")).selectByValue(customer.gender());
+        // the button is disabled until Formik's validation passes: wait for "clickable"
+        clickable(buttonWithText("Submit")).click();
+        return new SeleniumDashboardPage(driver, baseUrl);
+    }
+}</code></pre></figure>
+<p>Compare with the Playwright version: <code>page.getByLabel("Name", exact).fill(name)</code>. Same intent, but here we had to remember to wait for the button to become clickable. Forget that once and you get a flaky test that clicks a disabled button on a fast machine.</p>
+<p>The sidebar is where the difference really shows. Chakra renders the navigation twice (desktop sidebar plus the closed mobile drawer). Playwright's role locators skip hidden elements automatically. Selenium's XPath happily matches both, so we filter by hand:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/selenium/pages/SeleniumDashboardPage.java (trimmed: goToCustomers)</figcaption>
+<pre><code class="language-java">public SeleniumCustomersPage goToCustomers() {
+    // two navs exist (desktop sidebar + closed mobile drawer): elementToBeClickable
+    // on a locator would pick the first match, visible or not, so pick the visible one
+    wait.until(d -&gt; d.findElements(By.xpath(
+                    "//nav[@aria-label='Main navigation']//a[contains(normalize-space(), 'Customers')]"))
+            .stream().filter(WebElement::isDisplayed).findFirst().orElse(null))
+            .click();
+    return new SeleniumCustomersPage(driver, baseUrl);
+}</code></pre></figure>
+<p>And the test body, which reads almost exactly like Playwright's journey 1:</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/selenium/SignupJourneySeleniumE2E.java (imports omitted)</figcaption>
+<pre><code class="language-java">@E2ETest
+@ExtendWith(SeleniumExtension.class)
+@DisplayName("Sign-up journey (Selenium)")
+class SignupJourneySeleniumE2E {
+
+    @Test
+    @DisplayName("1. sign up → sign out → log in → the customers page shows the new customer")
+    void signUpThenFindYourselfOnTheCustomersPage(FullStack stack, WebDriver driver) {
+        var customer = TestCustomer.random();
+
+        SeleniumDashboardPage dashboard = new SeleniumSignupPage(driver, stack.frontendUrl()).open().register(customer);
+        assertThat(dashboard.heading().isDisplayed()).isTrue();
+        assertThat(dashboard.accountMenu().getText()).contains(customer.email());
+
+        SeleniumLoginPage login = dashboard.signOut();
+        assertThat(login.heading().isDisplayed()).isTrue();
+        dashboard = login.loginAs(customer.email(), customer.password());
+        assertThat(dashboard.heading().isDisplayed()).isTrue();
+
+        SeleniumCustomersPage customers = dashboard.goToCustomers();
+        assertThat(customers.card(customer.email()).isDisplayed()).isTrue();
+        assertThat(customers.cardName(customer.email())).isEqualTo(customer.name());
+    }
+}</code></pre></figure>
+<p>Look closely at the assertions. These are plain AssertJ on values read <em>once</em>. <code>accountMenu().getText()</code> waits for the element to be visible (inside the page object), then reads the text a single time. If React re-renders the menu a few milliseconds later with the email, Playwright's <code>containsText</code> would have retried and passed; this one fails. That's the most important difference between the tools, and it's not about syntax.</p>
+
+<h3>Where the WebDriver comes from: local or in a container</h3>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/selenium/SeleniumExtension.java (trimmed: the image and beforeEach)</figcaption>
+<pre><code class="language-java">// selenium/standalone-chromium is multi-arch (arm64 + amd64); standalone-chrome is amd64 only.
+// Testcontainers validates image names, so declare it a compatible substitute.
+static final DockerImageName SELENIUM_IMAGE = DockerImageName.parse("selenium/standalone-chromium:156.0")
+        .asCompatibleSubstituteFor("selenium/standalone-chrome");
+
+@Override
+public void beforeEach(ExtensionContext context) {
+    var config = FullStackExtension.stack(context).config();
+    var options = new ChromeOptions().addArguments("--window-size=1400,1000");
+    if (config.seleniumContainer()) {
+        if (browserContainer == null) {
+            browserContainer = new BrowserWebDriverContainer(SELENIUM_IMAGE);
+            browserContainer.start();
+        }
+        driver = new RemoteWebDriver(browserContainer.getSeleniumAddress(), options);
+    } else {
+        if (config.headless()) {
+            options.addArguments("--headless=new");
+        }
+        driver = new ChromeDriver(options);
+    }
+    driver.manage().window().setSize(new Dimension(1400, 1000));
+}</code></pre></figure>
+<p>Another Strategy, this time for "where does the browser come from". By default it's your installed Chrome; Selenium Manager (built into Selenium since 4.6) downloads a matching chromedriver automatically, so there's no more <code>webdriver.chrome.driver</code> dance. With <code>-De2e.selenium.container=true</code>, the browser runs in a Testcontainers <code>BrowserWebDriverContainer</code> instead.</p>
+<p>Why would you want that? Because then the browser is <em>part of the hermetic environment</em>: the same browser version on every laptop and every CI runner, nothing to install, and the Testcontainers selenium module can record a VNC video of the session. It's the Selenium equivalent of pinning Postgres to <code>19.0-alpine</code>.</p>
+<p>There's a catch, and it's a good networking lesson: inside the container, <code>localhost</code> means the container itself, not your machine. So in this mode the harness switches the "browser host" to <code>host.testcontainers.internal</code> (an SSH tunnel Testcontainers sets up), calls <code>Testcontainers.exposeHostPorts(...)</code> for the frontend and both APIs, bakes that host into the React build and the CORS origin, and tells <code>vite preview</code> to accept the unfamiliar <code>Host</code> header. The Playwright tests skip themselves in this mode (<code>@DisabledIfSystemProperty</code>) because a browser on the host can't resolve that name.</p>
+<p>And again, honesty: <strong>this mode did not complete on this machine</strong>. Everything up to the browser image worked: the stack booted with the frontend at <code>http://host.testcontainers.internal:57828</code>, the tunnel started, the Playwright tests skipped as designed, and the API tests passed. Then the 1 GB image pull hit the full Docker disk:</p>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ mvn -B verify -De2e.node.dir=$NODE24 -De2e.selenium.container=true
+00:05:57.527 INFO  c.a.e.s.FullStack - Full stack ready after PT14.516278S: frontend http://host.testcontainers.internal:57828
+[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 309.0 s &lt;&lt;&lt; FAILURE! -- in Sign-up journey (Selenium)
+org.testcontainers.containers.ContainerFetchException: Can't get Docker image: RemoteDockerImage(imageName=selenium/standalone-chromium:156.0, ...)
+Caused by: com.github.dockerjava.api.exception.DockerClientException: Could not pull image: write /var/lib/docker/tmp/GetImageBlob125595258: no space left on device
+[WARNING] Tests run: 4, Failures: 0, Errors: 0, Skipped: 4, Time elapsed: 0.001 s -- in Customer journeys (Playwright)
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.628 s -- in Customer event chain (API)
+[ERROR] Tests run: 7, Failures: 0, Errors: 1, Skipped: 4</code></pre></figure>
+<p>On a runner with disk space, that's the mode I'd use for Selenium in CI.</p>
+
+<h2 id="compare">Playwright vs Selenium, honestly</h2>
+<p>Same journey, same page-object method names, step by step:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Step</th><th>Playwright (Java)</th><th>Selenium 4</th></tr></thead>
+<tbody>
+<tr><td>fill "Name"</td><td><code>page.getByLabel("Name", exact).fill(name)</code></td><td>find the <code>label</code>, read its <code>for</code>, <code>findElement(By.id(...))</code>, <code>clear()</code>, <code>sendKeys(name)</code> (our <code>inputByLabel</code> helper)</td></tr>
+<tr><td>choose gender</td><td><code>getByLabel("Gender").selectOption("MALE")</code></td><td><code>new Select(inputByLabel("Gender")).selectByValue("MALE")</code></td></tr>
+<tr><td>submit (disabled until Formik validates)</td><td><code>click()</code> auto-waits until enabled</td><td><code>wait.until(elementToBeClickable(...)).click()</code>: you must remember</td></tr>
+<tr><td>"dashboard is shown"</td><td><code>assertThat(heading()).isVisible()</code> retries up to the timeout</td><td>wait in the page object, then AssertJ on a value read once</td></tr>
+<tr><td>menu has the email</td><td><code>containsText(email)</code> retries</td><td><code>getText()</code> then <code>contains</code>: no retry, flaky if React re-renders</td></tr>
+<tr><td>sidebar link</td><td>role locator skips the hidden mobile drawer</td><td>XPath matches both navs; filter <code>isDisplayed()</code> by hand</td></tr>
+<tr><td>on failure</td><td>trace zip (DOM snapshots, network, console, per-action screenshots) + screenshot</td><td>screenshot</td></tr>
+</tbody></table></div>
+
+<p>And the bigger picture:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>Playwright</th><th>Selenium</th></tr></thead>
+<tbody>
+<tr><td><b>Auto-waiting</b></td><td>Every action waits for actionability (attached, visible, stable, enabled, receives events). Web-first assertions retry.</td><td>None by default. Explicit <code>WebDriverWait</code> + <code>ExpectedConditions</code>. Implicit waits exist, but mixing them with explicit waits is a known trap.</td></tr>
+<tr><td><b>Locators</b></td><td>User-facing: <code>getByRole</code>, <code>getByLabel</code>, <code>getByText</code>, <code>getByTestId</code>. Lazy (re-resolved on each use, so no stale elements) and strict (fails if two elements match).</td><td><code>By.id/css/xpath/linkText</code>, resolved eagerly; re-renders cause <code>StaleElementReferenceException</code>. Relative locators (<code>above</code>, <code>near</code>) but no role or label locators.</td></tr>
+<tr><td><b>Debugging</b></td><td>Traces: timeline, DOM before/after each action, network, console. Codegen and inspector.</td><td>Screenshots, browser logs via BiDi, VNC recording with the Testcontainers module.</td></tr>
+<tr><td><b>Speed</b></td><td>One WebSocket per browser; contexts are cheap, so per-test isolation is free. The four Playwright tests together: 6.9 s.</td><td>One HTTP call per command (W3C WebDriver); a new session per test costs about a second. Our Selenium class took 16 s, but it ran first and included the ~11 s stack boot, so that's not a fair per-test number.</td></tr>
+<tr><td><b>Browsers</b></td><td>Downloads its own pinned builds of Chromium, Firefox and WebKit (first run here: "Chrome for Testing 159.0.8154.6"). Install with <code>mvn exec:java -Dexec.args="install chromium"</code>.</td><td>Drives the real installed browsers (Chrome, Firefox, Edge, Safari). Selenium Manager fetches drivers. Grid and cloud providers for scale.</td></tr>
+<tr><td><b>Ecosystem</b></td><td>Younger (2020, Microsoft), very active; the Java, Python and .NET bindings share one driver.</td><td>A W3C standard with 20 years of ecosystem, every language, every cloud grid. WebDriver BiDi is bringing event-driven features (network, console) to the standard.</td></tr>
+</tbody></table></div>
+
+<div class="callout human">
+  <p class="t">Which one would I pick?</p>
+  <p>For a new project with a single-page app, Playwright, and it isn't close. Auto-waiting and retrying assertions remove the biggest source of E2E flakiness, and the trace viewer turns "it failed on CI" from an afternoon into five minutes. I'd still reach for Selenium when there's already a large Selenium suite and a Grid (rewriting working tests is rarely the best use of a sprint), when I need real Safari through <code>safaridriver</code> or a big real-browser matrix from a cloud grid, or when a standards-based protocol matters to the organisation. WebDriver BiDi is closing part of the gap. If you do use Selenium, build the <code>SeleniumPage</code> base class on day one and never assert on a value you read once if it might still change.</p>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">The Selenium test does <code>assertThat(dashboard.accountMenu().getText()).contains(email)</code>. React renders the menu first without the email, then fills it in 50 ms later. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It can fail: <code>visible()</code> waited for the element, but the text was read once, possibly before the re-render.</button>
+    <button data-k="b" type="button">It always passes, because <code>WebDriverWait</code> also waits for the text.</button>
+    <button data-k="c" type="button">It throws <code>StaleElementReferenceException</code> every time.</button>
+  </div>
+  <p class="explain">The wait was for visibility, not for the text. AssertJ then checks a string captured once. Playwright's <code>assertThat(locator).containsText(email)</code> re-reads the live DOM until it matches. In Selenium you'd write <code>wait.until(textToBePresentInElementLocated(...))</code> to get the same behaviour.</p>
+</div>
+
+<h2 id="api-chain">The event chain at API level, with Awaitility</h2>
+<p>Not every E2E test needs a browser. This one uses only the two public HTTP APIs, so it can assert the asynchronous chain precisely: REST, then customer and outbox rows in one transaction, the relay, Kafka, the consumer, the notification database, and the notification API, secured with the <em>same</em> JWT the backend issued.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/api/CustomerEventChainApiE2E.java (imports omitted)</figcaption>
+<pre><code class="language-java">@E2ETest
+@DisplayName("Customer event chain (API)")
+class CustomerEventChainApiE2E {
+
+    private ApiClient api;
+
+    @BeforeEach
+    void setUp(FullStack stack) {
+        api = new ApiClient(stack.backendUrl(), stack.notificationUrl());
+    }
+
+    @Test
+    @DisplayName("register → update → delete produce WELCOME, PROFILE_UPDATED, GOODBYE notifications")
+    void lifecycleEventsReachTheNotificationService() {
+        var customer = TestCustomer.random();
+        String token = api.register(customer);
+        long id = api.customerId(token, customer.email());
+
+        // Awaitility: poll every 250 ms, pass as soon as the assertion holds, fail after 30 s
+        await("WELCOME notification for customer " + id)
+                .atMost(Duration.ofSeconds(30))
+                .pollInterval(Duration.ofMillis(250))
+                .untilAsserted(() -&gt; {
+                    JsonNode notifications = api.notificationsFor(token, id);
+                    assertThat(types(notifications)).containsExactly("WELCOME");
+                    assertThat(notifications.get(0).get("recipientEmail").asString()).isEqualTo(customer.email());
+                    assertThat(notifications.get(0).get("subject").asString()).contains(customer.name());
+                });
+
+        api.updateName(token, id, customer, "Renamed");
+        await("PROFILE_UPDATED notification")
+                .atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -&gt; assertThat(types(api.notificationsFor(token, id)))
+                        .containsExactlyInAnyOrder("WELCOME", "PROFILE_UPDATED"));
+
+        // the JWT stays valid after the customer is gone: tokens are stateless
+        api.delete(token, id);
+        await("GOODBYE notification")
+                .atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -&gt; assertThat(types(api.notificationsFor(token, id)))
+                        .containsExactlyInAnyOrder("WELCOME", "PROFILE_UPDATED", "GOODBYE"));
+    }
+
+    @Test
+    @DisplayName("the notification API rejects requests without a JWT")
+    void notificationApiRequiresAToken() {
+        assertThat(api.notificationsStatusWithoutToken()).isEqualTo(401);
+    }
+
+    private static List&lt;String&gt; types(JsonNode notifications) {
+        return StreamSupport.stream(notifications.spliterator(), false)
+                .map(n -&gt; n.get("type").asString())
+                .toList();
+    }
+}</code></pre></figure>
+<p>Look at the first assertion: <code>containsExactly("WELCOME")</code>. This test was green on the very first run, the same run in which the UI test failed. It was asserting the API's <em>real</em> values. The two tests together drew the bug's outline precisely: the backend and the service agree with each other, the UI disagrees with both. That's a nice side effect of having one API-level test next to the browser tests: when a UI journey fails, the API test tells you which half to look at.</p>
+<p><code>untilAsserted</code> is the Awaitility twin of Playwright's retrying assertions: it runs the block every 250 ms, swallows assertion errors until the deadline, and if time runs out it reports the <em>last</em> assertion failure, so you see "expected [WELCOME] but was []" instead of a bare timeout. The whole register, update, delete chain finished in about 1.5 seconds.</p>
+
+<h2 id="evidence">When it fails: traces, screenshots, logs</h2>
+<p>An E2E failure without evidence is a riddle. This harness leaves three kinds behind, only for failed tests:</p>
+<ul>
+  <li><code>target/screenshots/&lt;Class&gt;.&lt;method&gt;.png</code>: a full-page screenshot at the moment of failure (both tools).</li>
+  <li><code>target/playwright-traces/&lt;Class&gt;.&lt;method&gt;.zip</code>: the Playwright trace.</li>
+  <li><code>target/e2e-logs/{backend,notification-service,react-build,react-preview}.log</code>: what each component said while it happened.</li>
+</ul>
+<p>The trace is the star. It's a timeline of every action with a DOM snapshot before and after, the network requests, the console, and a screenshot per step. Open it with Playwright's CLI through Maven (no Node needed), or drop the zip onto trace.playwright.dev:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd e2e-tests
+mvn exec:java -Dexec.args="show-trace target/playwright-traces/CustomerJourneyPlaywrightE2E.activityLabelsRegistrationEvent.zip"
+
+# or, if you have Node and the JS Playwright from Chapter 11 handy
+npx playwright show-trace target/playwright-traces/CustomerJourneyPlaywrightE2E.activityLabelsRegistrationEvent.zip</code></pre></figure>
+<p>For the contract bug, the trace told the whole story in one click: in the network tab, <code>GET /api/v1/notifications</code> returned items with <code>"type": "WELCOME"</code>; in the DOM snapshot, the matching items carried <code>data-type="WELCOME"</code> and a grey "Event" badge; the locator was waiting for <code>data-type="CUSTOMER_REGISTERED"</code>, which never came. No guessing, no "works on my machine".</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>-</kbd> for a horizontal split, then <code>:term mvn exec:java -Dexec.args="show-trace target/playwright-traces/...zip"</code> (the viewer opens in its own window; the split keeps its log)</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> and browse <code>target/e2e-logs</code>; open <code>notification-service.log</code>, then <kbd>G</kbd> to jump to the end where the failure is</li>
+  <li>In the log, <code>/ERROR</code> then <kbd>n</kbd> / <kbd>N</kbd> to step through errors, <kbd>z</kbd><kbd>z</kbd> to centre each one</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> reopens the logs you looked at last time</li>
+</ul></div>
+
+<h2 id="run">Run it</h2>
+<p>One script builds everything the suite needs and runs it:</p>
+<figure class="code"><figcaption>e2e-tests/run.sh (comment header trimmed)</figcaption>
+<pre><code class="language-bash">set -euo pipefail
+
+here="$(cd "$(dirname "$0")" &amp;&amp; pwd)"
+root="$(cd "$here/.." &amp;&amp; pwd)"
+
+if [[ -n "${NODE_DIR:-}" ]]; then
+  export PATH="$NODE_DIR:$PATH"
+fi
+node_major="$(node -p 'process.versions.node.split(".")[0]')"
+if (( node_major &lt; 24 )); then
+  echo "Node 24+ required (found $(node -v)). Set NODE_DIR=/path/to/node24/bin" &gt;&amp;2
+  exit 1
+fi
+node_dir="$(dirname "$(command -v node)")"
+
+if [[ -z "${SKIP_BUILD:-}" ]]; then
+  echo "==&gt; backend jar"
+  (cd "$root/backend" &amp;&amp; mvn -B -q -DskipTests package)
+  echo "==&gt; notification-service jar"
+  (cd "$root/notification-service" &amp;&amp; mvn -B -q -DskipTests package)
+fi
+
+if [[ ! -d "$root/frontend/react/node_modules" ]]; then
+  echo "==&gt; React dependencies"
+  (cd "$root/frontend/react" &amp;&amp; npm ci)
+fi
+
+echo "==&gt; Playwright browser (no-op when already installed)"
+(cd "$here" &amp;&amp; mvn -B -q test-compile exec:java -Dexec.args="install chromium")
+
+echo "==&gt; E2E tests"
+cd "$here"
+exec mvn -B verify -De2e.node.dir="$node_dir" "$@"</code></pre></figure>
+<p>Pre-installing the Playwright browser isn't just for speed; it also avoids a failsafe gotcha you'll meet below. Extra arguments pass straight through to Maven, so these all work:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd e2e-tests
+./run.sh                                    # build jars, npm ci if needed, install Chromium, mvn verify
+SKIP_BUILD=1 ./run.sh                       # reuse the jars already in */target
+NODE_DIR=/path/to/node24/bin ./run.sh       # Node 24 not on PATH
+
+mvn -B verify -Dit.test=CustomerEventChainApiE2E -De2e.node.dir=/path/to/node24/bin   # one class
+mvn -B verify -De2e.headless=false          # watch the browsers do their thing
+mvn -B verify -De2e.excludedGroups=known-bug  # skip tests tagged as quarantined
+mvn -B verify -De2e.apps=container          # apps as Docker containers (needs disk for images)
+mvn -B verify -De2e.selenium.container=true # Selenium in selenium/standalone-chromium</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal; run <code>cd e2e-tests &amp;&amp; mvn -B verify -Dit.test=CustomerEventChainApiE2E -De2e.node.dir=...</code> and keep editing while it boots</li>
+  <li><kbd>Esc</kbd><kbd>Esc</kbd> leaves terminal-insert mode so you can scroll the output with <kbd>Ctrl</kbd>+<kbd>u</kbd>, <kbd>Ctrl</kbd>+<kbd>/</kbd> hides it again</li>
+  <li>neotest's <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs the nearest test through its own JUnit launcher, which won't pass the failsafe system properties (<code>e2e.node.dir</code>, <code>e2e.output.dir</code>); for this suite the terminal plus <code>-Dit.test=</code> is the reliable route</li>
+  <li>When it's done, <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>failsafe-reports</code> to open the XML with per-test times</li>
+</ul></div>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: green tests across the whole system</p>
+  <p>This is the real output of the default run (process mode, local headless Chrome) from the final clean verification of the finished repo, with the contract test <code>activityLabelsRegistrationEvent</code> back in the suite. The whole <code>mvn verify</code> took 40.3 s, of which ~10 s was the stack boot. (Container start-up lines trimmed.)</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ NODE_DIR=/path/to/node24/bin ./run.sh
+==&gt; backend jar
+==&gt; notification-service jar
+==&gt; Playwright browser (no-op when already installed)
+==&gt; E2E tests
+[INFO] Running Sign-up journey (Selenium)
+01:20:58.516 INFO  c.a.e.s.FullStack - Infrastructure up after PT3.352278S
+01:21:03.751 INFO  c.a.e.s.FullStack - Apps up after PT8.587079S: backend (java -jar, http://localhost:52316), notification-service (java -jar, http://localhost:52317)
+01:21:05.223 INFO  c.a.e.s.FullStack - Full stack ready after PT10.059636S: frontend http://localhost:52309
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 16.42 s -- in Sign-up journey (Selenium)
+[INFO] Running Customer journeys (Playwright)
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 14.31 s -- in Customer journeys (Playwright)
+[INFO] Running Customer event chain (API)
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.315 s -- in Customer event chain (API)
+[INFO]
+[INFO] Results:
+[INFO]
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
+[INFO]
+[INFO] BUILD SUCCESS
+[INFO] Total time:  40.283 s</code></pre></figure>
+  <p>Eight: one Selenium journey, five Playwright journeys (including <code>activityLabelsRegistrationEvent</code>, the test that pins the <code>WELCOME</code> vs <code>CUSTOMER_REGISTERED</code> contract) and two API checks. The Selenium class pays for the stack boot because it runs first; the other classes reuse the same stack. Earlier in the course, while that contract test was still quarantined, the same command reported <code>Tests run: 7</code> with four Playwright journeys. If 3b ever fails for you, open its trace first: it's the test that knows the most about the contract.</p>
+</div>
+
+<div class="callout human">
+  <p class="t">What happened when I re-ran it while writing this chapter</p>
+  <p>I tried to get you fresh output, and the suite did something more instructive instead. Another piece of work (the tracing from <a href="16-observability.html">Chapter 16</a>) was half-way through changing the backend at that moment. <code>./run.sh</code> stopped at the jar build with a compile error, and with <code>SKIP_BUILD=1</code> it picked up a half-finished jar from <code>backend/target</code>. Each test class then failed after about 11 seconds with <code>IllegalStateException: process exited before becoming ready</code>, and <code>target/e2e-logs/backend.log</code> named the culprit right away: <code>Error creating bean with name 'outboxTracing' ... No default constructor found</code>. That's <code>failFast</code> and the per-app log doing their job: no two-minute hang, and the cause was one file away. Two takeaways. Run E2E against artifacts you know are complete (in CI that's guaranteed, because the jars are built in the same job). And notice the stack booted once <em>per class</em> there: <code>computeIfAbsent</code> doesn't cache an exception, so every class tries again. That's harmless when boot works, but if you want a broken stack to fail once, store the failure too.</p>
+</div>
+
+<div class="tiles">
+  <div class="tile"><b>8</b><span>E2E tests</span></div>
+  <div class="tile"><b>~10 s</b><span>full stack ready</span></div>
+  <div class="tile"><b>14.3 s</b><span>5 Playwright journeys</span></div>
+  <div class="tile"><b>1</b><span>real bug caught</span></div>
+</div>
+
+<h2 id="ci">In CI: expensive, so run it on purpose</h2>
+<p>E2E is the slowest suite, so it doesn't run on every push to every branch. It runs on pull requests that touch a deployable part, on <code>main</code>, and on demand.</p>
+<figure class="code"><figcaption>.github/workflows/e2e.yml</figcaption>
+<pre><code class="language-yaml">name: E2E - Full stack
+
+# The full-stack journeys are slower than unit/integration tests, so they run on PRs that touch
+# any deployable part, on main, and on demand, not on every push to every branch.
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - backend/**
+      - notification-service/**
+      - frontend/react/**
+      - e2e-tests/**
+      - docker/postgres/**
+      - .github/workflows/e2e.yml
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/react/package-lock.json
+
+      - name: Build backend jar
+        working-directory: backend
+        run: mvn -ntp -B -DskipTests package
+
+      - name: Build notification-service jar
+        working-directory: notification-service
+        run: mvn -ntp -B -DskipTests package
+
+      - name: Install React dependencies
+        working-directory: frontend/react
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-java-${{ runner.os }}-${{ hashFiles('e2e-tests/pom.xml') }}
+
+      - name: Install Playwright Chromium (+ OS dependencies)
+        working-directory: e2e-tests
+        run: mvn -ntp -B test-compile exec:java -Dexec.args="install --with-deps chromium"
+
+      # ubuntu-latest ships Google Chrome, so the local-Chrome Selenium test runs as is.
+      # Add -De2e.selenium.container=true to run Selenium against a Testcontainers browser instead,
+      # and -De2e.apps=container to run both Spring Boot apps as Docker containers.
+      - name: Run E2E tests
+        working-directory: e2e-tests
+        run: mvn -ntp -B verify
+
+      - name: Upload traces, screenshots and app logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-evidence
+          path: |
+            e2e-tests/target/playwright-traces/
+            e2e-tests/target/screenshots/
+            e2e-tests/target/e2e-logs/
+            e2e-tests/target/failsafe-reports/
+          retention-days: 7</code></pre></figure>
+<p>The things worth copying into any E2E workflow:</p>
+<ul>
+  <li><strong>Path filters plus <code>concurrency</code>.</strong> Run when it matters, and when you push again to the same PR, cancel the now-pointless older run.</li>
+  <li><strong>Cache the browser.</strong> The key is the pom's hash, so a Playwright version bump downloads the new browser once. <code>--with-deps</code> also installs the Linux libraries Chromium needs.</li>
+  <li><strong>Upload evidence only on failure.</strong> Traces, screenshots and app logs as a build artifact: download the zip, run <code>show-trace</code>, see exactly what CI saw.</li>
+  <li><strong>Docker is already there.</strong> GitHub's Ubuntu runners have Docker for Testcontainers and Google Chrome for the local Selenium path, and plenty of disk for the container modes this laptop couldn't run.</li>
+</ul>
+<p>This workflow is written but hasn't run yet, because nothing on this branch has been pushed. <a href="20-cicd-next.html#e2e-yml">Chapter 20</a> wires it in with the other pipelines.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>e2e.yml</code>; with the <code>lang.yaml</code> extra the GitHub Actions schema validates it as you type, <kbd>]</kbd><kbd>d</kbd> jumps to the next problem</li>
+  <li><kbd>V</kbd> on a step, then <kbd>&gt;</kbd> / <kbd>&lt;</kbd> to fix its indentation (YAML cares)</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit to review the workflow next to the <code>e2e-tests/</code> changes before you push</li>
+</ul></div>
+
+<h2 id="gotchas">Gotchas we hit, so you don't</h2>
+<div class="callout warn">
+  <p class="t">Vite bakes env vars at build time</p>
+  <p><code>import.meta.env.VITE_API_BASE_URL</code> becomes a string literal in the bundle. You can't start the frontend first and tell it the ports later: build after the APIs are up. Process env vars win over <code>frontend/react/.env</code> (Vite never overwrites existing ones), so the repo's <code>localhost:8080</code> doesn't leak in. And build into <code>target/react-dist</code> so the repo's own <code>dist/</code> stays untouched.</p>
+</div>
+<div class="callout warn">
+  <p class="t">CORS with random ports</p>
+  <p>The notification-service only allows <code>localhost:3000/5173/4200</code> by default. The browser's origin is <code>http://localhost:&lt;random&gt;</code>, so the harness passes <code>APP_CORS_ALLOWEDORIGINS_0</code>. Forget it and the Activity page shows its error state while the browser console says "blocked by CORS policy". (The backend allows <code>*</code>.)</p>
+</div>
+<div class="callout warn">
+  <p class="t">The JWT secret must match, and be long enough</p>
+  <p>Both apps get the same random secret per run. HS256 needs at least 32 bytes, which <code>"e2e-" + UUID + "-" + UUID</code> comfortably exceeds.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Docker Desktop's disk was full</p>
+  <p>Postgres failed with <code>initdb: No space left on device</code> and Kafka's broker died. The fix was tmpfs for the data directories. Kafka also needs <code>KAFKA_LOG_DIRS=/var/lib/kafka/data</code> and <code>mode=1777</code>, because the <code>apache/kafka</code> image runs as a non-root user. New images couldn't be pulled at all, which is why process mode is the default here. And never <code>docker system prune</code> a shared machine without asking whose images those are.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Testcontainers rejected selenium/standalone-chromium</p>
+  <p>"Failed to verify that image 'selenium/standalone-chromium:156.0' is a compatible substitute for 'selenium/standalone-chrome'". Fix: <code>DockerImageName.parse(...).asCompatibleSubstituteFor("selenium/standalone-chrome")</code>. Why chromium at all: <code>standalone-chrome</code> is amd64-only, <code>standalone-chromium</code> is multi-arch, which matters on Apple Silicon.</p>
+</div>
+<div class="callout warn">
+  <p class="t">A browser in a container can't use localhost</p>
+  <p>It means the container. Use <code>host.testcontainers.internal</code>, call <code>Testcontainers.exposeHostPorts(...)</code> <em>before</em> the browser container starts, bake that host into the React build and the CORS origin, and set <code>__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS</code> so <code>vite preview</code>'s DNS-rebinding protection accepts the <code>Host</code> header.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Two nav elements, and drawers mounted before they open</p>
+  <p>Chakra renders the sidebar twice (desktop plus mobile drawer). Playwright's role locators ignore hidden elements; Selenium's XPath doesn't, so filter <code>isDisplayed()</code>. Use a 1400×1000 viewport so the <code>md</code> breakpoint shows the desktop sidebar. And scope form fields to the open dialog, because closed drawers' inputs are already in the DOM.</p>
+</div>
+<div class="callout warn">
+  <p class="t">"Corrupted channel by directly writing to native stream in forked JVM"</p>
+  <p>Playwright prints its first-run browser download progress to stdout, which failsafe uses as its channel to the forked JVM. Fix: <code>&lt;forkNode implementation="...SurefireForkNodeFactory"/&gt;</code> (a TCP channel), and pre-install the browser, which <code>run.sh</code> and CI both do.</p>
+</div>
+<div class="callout warn">
+  <p class="t">IPv4 vs IPv6 localhost</p>
+  <p>Node may bind <code>localhost</code> to <code>::1</code> only, while Java's <code>HttpClient</code> tries 127.0.0.1. <code>vite preview --host 127.0.0.1</code> binds explicitly; the browser still opens <code>http://localhost:&lt;port&gt;</code> (Chrome tries both), which keeps the CORS origin <code>localhost</code>.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Fail fast, and don't leak half-started stacks</p>
+  <p>Awaitility's <code>failFast(..., () -&gt; !process.isAlive())</code> turns "waited two minutes for a crashed JVM" into an instant error with the log tail. And <code>FullStack</code> closes whatever already started when boot fails, because child JVMs aren't covered by Ryuk.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Shared database, unique data, short names</p>
+  <p>Tests never assume an empty table: each one makes its own customer with a unique email and finds things by it. And the UI rejects names over 15 characters, so <code>TestCustomer.random()</code> truncates; an "update name" test that appends to a random name will trip the validation if you're not careful.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Quarantine, don't delete, don't @Disabled</p>
+  <p>A test that documents a real bug is valuable. <code>@Tag("known-bug")</code> plus <code>&lt;excludedGroups&gt;known-bug&lt;/excludedGroups&gt;</code> keeps the build green and the evidence one flag away (<code>-De2e.excludedGroups=</code> runs everything). Put a date or a ticket on it, and lift it the moment the fix lands, like we did with 3b.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: a Playwright journey for the Angular app</p>
+  <p>The harness only serves the React build. Add the Angular frontend as a second one and write one journey: log in as a customer created through the API, open Activity, and see that customer's Welcome notification labelled "Registered".</p>
+  <details><summary>Hint</summary>
+  <p>Angular's URLs live in <code>src/environments/environment.ts</code> and are compiled in at build time, just like Vite's. Generate an <code>environment.e2e.ts</code> with the real ports before <code>ng build</code> and point a <code>fileReplacements</code> entry (or a copy over <code>environment.ts</code> into a temp copy of the project) at it. The build lands in <code>dist/angular/browser</code>; any static server with SPA fallback will do (even <code>vite preview --outDir</code> pointed at it). The notification-service needs the Angular origin too: add <code>APP_CORS_ALLOWEDORIGINS_1</code>. Angular's login page is at <code>/login</code>, fields are labelled "Email" and "Password", the button is "Login", and Activity items carry <code>data-testid="notification-item"</code> plus <code>data-type</code>.</p>
+  </details>
+  <details><summary>Solution</summary>
+  <p>A sketch of the shape (not run in this repo; adapt names to taste). First a second frontend next to <code>ReactFrontend</code>:</p>
+<pre><code class="language-java">public final class AngularFrontend implements AutoCloseable {
+
+    public void start(String apiBaseUrl, String notificationApiBaseUrl) {
+        Path env = config.angularDir().resolve("src/environments/environment.e2e.ts");
+        Files.writeString(env, """
+                export const environment = {
+                  api: { baseUrl: '%s', authUrl: 'api/v1/auth/login', customerUrl: 'api/v1/customers' },
+                  notificationApiUrl: '%s',
+                  primeNgLicenseKey: ''
+                };
+                """.formatted(apiBaseUrl, notificationApiBaseUrl));
+        // ng build --configuration e2e  (an "e2e" configuration in angular.json whose
+        // fileReplacements swap environment.ts for environment.e2e.ts)
+        run(List.of("node_modules/@angular/cli/bin/ng.js", "build", "--configuration", "e2e",
+                "--output-path", distDir.toString()));
+        serve(distDir.resolve("browser"));   // static server with SPA fallback on this.port
+    }
+}</code></pre>
+  <p>In <code>FullStack.boot()</code>, pick a second free port up front, add <code>"APP_CORS_ALLOWEDORIGINS_1", angularOrigin</code> to the notification-service env, start the Angular frontend after the React one and expose <code>angularUrl()</code>. Then the journey, with its own tiny page objects:</p>
+<pre><code class="language-java">@Test
+@DisplayName("Angular: the Activity page labels the registration as Registered")
+void angularActivityShowsRegistration(FullStack stack, Page page) {
+    var customer = TestCustomer.random();
+    api.register(customer);
+
+    page.navigate(stack.angularUrl() + "/login");
+    page.getByLabel("Email").fill(customer.email());
+    page.getByLabel("Password").fill(customer.password());
+    page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Login")).click();
+    page.getByRole(AriaRole.LINK, new Page.GetByRoleOptions().setName("Activity")).click();
+
+    Locator item = page.getByTestId("notification-item")
+            .filter(new Locator.FilterOptions().setHasText(customer.email()))
+            .and(page.locator("[data-type=\"WELCOME\"]"));
+    assertThat(item).isVisible(new LocatorAssertions.IsVisibleOptions().setTimeout(30_000));
+    assertThat(item).containsText("Registered");
+}</code></pre>
+  <p>Because the browser context's <code>baseURL</code> is the React app, navigate with the absolute Angular URL (or give this class its own extension with a different <code>baseURL</code>). Remember to add <code>frontend/angular/**</code> to the workflow's path filters.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: a Pact consumer test for the notification response</p>
+  <p>The shared JSON fixture keeps the two frontends consistent with each other, but nothing forces the notification-service to keep producing that shape. Write a consumer-driven contract: a Pact consumer test in the React app that describes what it needs from <code>GET /api/v1/notifications</code>, and sketch how the provider verifies it.</p>
+  <details><summary>Hint</summary>
+  <p>Add <code>@pact-foundation/pact</code> as a dev dependency. In a Vitest test, a <code>PactV4</code> mock provider records the interaction you declare and serves it on a local port; point the real <code>getNotifications</code> client function at that port and assert on what your code does with the response. Use matchers (<code>like</code>, <code>eachLike</code>, <code>regex</code>) so the contract pins the <em>shape</em> and the allowed <code>type</code> values, not Jamila's exact email. The test writes a pact JSON file. On the provider side, a JUnit test with <code>@Provider("notification-service")</code> and <code>PactVerificationInvocationContextProvider</code> replays it against the real running service.</p>
+  </details>
+  <details><summary>Solution</summary>
+  <p>A consumer test along these lines (a sketch: this repo doesn't have Pact wired in yet, so check the client function name against <code>src/services/client.js</code>):</p>
+<pre><code class="language-javascript">import { describe, it, expect } from 'vitest';
+import { PactV4, MatchersV3 } from '@pact-foundation/pact';
+import { getNotifications } from '../services/client.js';
+
+const { eachLike, like, regex, integer } = MatchersV3;
+
+const provider = new PactV4({ consumer: 'react-frontend', provider: 'notification-service' });
+
+describe('notification-service contract', () =&gt; {
+    it('returns notifications whose type the Activity page understands', async () =&gt; {
+        await provider
+            .addInteraction()
+            .given('customer 1 has a welcome notification')
+            .uponReceiving('a request for notifications')
+            .withRequest('GET', '/api/v1/notifications', (b) =&gt;
+                b.headers({ Authorization: regex(/^Bearer .+/, 'Bearer abc.def.ghi') }))
+            .willRespondWith(200, (b) =&gt; b.jsonBody(eachLike({
+                id: integer(1),
+                customerId: integer(1),
+                recipientEmail: like('jamila@amigoscode.com'),
+                // the line that would have caught our bug:
+                type: regex(/^(WELCOME|PROFILE_UPDATED|GOODBYE)$/, 'WELCOME'),
+                subject: like('Welcome to Amigoscode, Jamila!'),
+                sentAt: like('2026-12-13T10:00:00Z'),
+            })))
+            .executeTest(async (mockServer) =&gt; {
+                const res = await getNotifications({ baseUrl: mockServer.url, token: 'abc.def.ghi' });
+                expect(res.data[0].type).toBe('WELCOME');
+            });
+    });
+});</code></pre>
+  <p>Running it writes <code>pacts/react-frontend-notification-service.json</code>. On the provider side, a test in <code>notification-service</code> (with <code>au.com.dius.pact.provider:junit5</code>) starts the app on a random port, loads that file (or fetches it from a Pact Broker), sets up each <code>@State("customer 1 has a welcome notification")</code> by inserting a row, and replays the request. If someone renames <code>WELCOME</code> in the enum, the <em>provider's</em> build goes red, before any frontend deploys. That's the cheap, early version of what our E2E test found the expensive way. Spring Cloud Contract is the JVM-first alternative: the provider writes the contract and publishes stubs the consumers test against.</p>
+  </details>
+</div>
+
+<p>That's the whole system proven from the outside: one command, a hermetic stack, real browsers, no sleeps, and evidence when something breaks. The site itself has Vim keys too, by the way: press <kbd>?</kbd> to see them. Next, we take the same stack to (pretend) AWS with Terraform and LocalStack. <a href="15-terraform-localstack.html">On to Chapter 15</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

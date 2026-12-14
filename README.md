@@ -1,5 +1,9 @@
 # Full Stack Professional
 
+> **2026 edition on this branch:** Spring Boot 4.2 · Java 25 · Postgres 19 + pgvector · Kafka 4.4 (transactional outbox) · notification-service · AI assistant-service (RAG with Claude) · Rust event gateway + analytics (Actix, Tokio, tonic, Dioxus) · React 19 · Angular 22 · Grafana LGTM observability · Terraform on LocalStack (RDS) · Testcontainers, Vitest, Playwright and Selenium.
+>
+> **Start the step-by-step tutorial:** open [`tutorial/index.html`](tutorial/index.html) in a browser (20 chapters, press `?` for Vim keys).
+
 Enrol [here](https://amigoscode.com/courses/full-stack-professional) with over *50 Hours* of Content with Plenty of Exercises
 
 ![Curriculum](https://user-images.githubusercontent.com/40702606/228275106-73076517-ff4f-40e0-a993-4d05d5a2ea77.png)

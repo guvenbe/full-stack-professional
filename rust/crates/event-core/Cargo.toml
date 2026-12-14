@@ -1,0 +1,67 @@
+[package]
+name = "event-core"
+description = "Domain types, errors, JWT validation, config and telemetry shared by the pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# `server` = everything a backend service needs. The Dioxus dashboard compiles
+# event-core to WASM with `default-features = false` and only gets the plain
+# serde types (event + stats snapshot): one definition, two targets.
+default = ["server"]
+server = [
+    "dep:events-proto",
+    "dep:jsonwebtoken",
+    "dep:figment",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:opentelemetry",
+    "dep:opentelemetry_sdk",
+    "dep:opentelemetry-otlp",
+    "dep:tracing-opentelemetry",
+    "dep:metrics-exporter-prometheus",
+    "dep:tokio",
+    "uuid/v4",
+]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+
+events-proto = { workspace = true, optional = true }
+jsonwebtoken = { workspace = true, optional = true }
+figment = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+prost = { workspace = true }
+figment = { workspace = true, features = ["test"] }
+tokio = { workspace = true }
+
+# The libtest harness doesn't understand criterion flags such as
+# --warm-up-time, so keep the lib out of `cargo bench`.
+[lib]
+bench = false
+
+[[bench]]
+name = "json_to_proto"
+harness = false
+required-features = ["server"]
+
+[lints]
+workspace = true

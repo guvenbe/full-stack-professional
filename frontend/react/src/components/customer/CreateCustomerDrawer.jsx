@@ -1,53 +1,52 @@
-import {
-    Button,
-    Drawer,
-    DrawerBody,
-    DrawerCloseButton,
-    DrawerContent,
-    DrawerFooter,
-    DrawerHeader,
-    DrawerOverlay,
-    useDisclosure
-} from "@chakra-ui/react";
+// Chakra v3 Drawer is a compound component built on Ark UI / Zag state machines:
+//   v2: <Drawer isOpen onClose><DrawerOverlay/><DrawerContent>...</DrawerContent></Drawer>
+//   v3: <Drawer.Root open onOpenChange><Drawer.Trigger/><Portal><Drawer.Backdrop/>
+//         <Drawer.Positioner><Drawer.Content>...</Drawer.Content></Drawer.Positioner></Portal></Drawer.Root>
+import { useState } from "react";
+import { Button, CloseButton, Drawer, Portal } from "@chakra-ui/react";
+import { FiPlus, FiX } from "react-icons/fi";
 import CreateCustomerForm from "../shared/CreateCustomerForm.jsx";
 
-const AddIcon = () => "+";
-const CloseIcon = () => "x";
-
 const CreateCustomerDrawer = ({ fetchCustomers }) => {
-    const { isOpen, onOpen, onClose } = useDisclosure()
-    return <>
-        <Button
-            leftIcon={<AddIcon/>}
-            colorScheme={"teal"}
-            onClick={onOpen}
-        >
-            Create customer
-        </Button>
-        <Drawer isOpen={isOpen} onClose={onClose} size={"xl"}>
-            <DrawerOverlay />
-            <DrawerContent>
-                <DrawerCloseButton />
-                <DrawerHeader>Create new customer</DrawerHeader>
+    const [open, setOpen] = useState(false);
 
-                <DrawerBody>
-                    <CreateCustomerForm
-                        onSuccess={fetchCustomers}
-                    />
-                </DrawerBody>
-
-                <DrawerFooter>
-                    <Button
-                        leftIcon={<CloseIcon/>}
-                        colorScheme={"teal"}
-                        onClick={onClose}>
-                    Close
-                    </Button>
-                </DrawerFooter>
-            </DrawerContent>
-        </Drawer>
-        </>
-
-}
+    return (
+        <Drawer.Root open={open} onOpenChange={(e) => setOpen(e.open)} size="xl">
+            <Drawer.Trigger asChild>
+                <Button colorPalette="teal">
+                    <FiPlus /> Create customer
+                </Button>
+            </Drawer.Trigger>
+            <Portal>
+                <Drawer.Backdrop />
+                <Drawer.Positioner>
+                    <Drawer.Content>
+                        <Drawer.Header>
+                            <Drawer.Title>Create new customer</Drawer.Title>
+                        </Drawer.Header>
+                        <Drawer.Body>
+                            <CreateCustomerForm
+                                onSuccess={() => {
+                                    fetchCustomers();
+                                    setOpen(false);
+                                }}
+                            />
+                        </Drawer.Body>
+                        <Drawer.Footer>
+                            <Drawer.ActionTrigger asChild>
+                                <Button colorPalette="teal" variant="outline">
+                                    <FiX /> Close
+                                </Button>
+                            </Drawer.ActionTrigger>
+                        </Drawer.Footer>
+                        <Drawer.CloseTrigger asChild>
+                            <CloseButton size="sm" />
+                        </Drawer.CloseTrigger>
+                    </Drawer.Content>
+                </Drawer.Positioner>
+            </Portal>
+        </Drawer.Root>
+    );
+};
 
 export default CreateCustomerDrawer;

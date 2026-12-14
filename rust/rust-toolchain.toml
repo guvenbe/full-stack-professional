@@ -1,0 +1,8 @@
+# Pin the toolchain per project: rustup reads this file and installs/uses exactly
+# this compiler for every cargo command run inside rust/, without touching the
+# global default. CI uses the same file, so everyone builds with the same rustc.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

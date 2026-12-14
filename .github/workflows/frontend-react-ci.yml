@@ -1,0 +1,69 @@
+name: CI - React Frontend
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - frontend/react/**
+      - .github/workflows/frontend-react-ci.yml
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-react-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: ./frontend/react
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build + unit tests (Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Unit & component tests with coverage
+        run: npm run coverage
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: react-coverage
+          path: frontend/react/coverage
+          retention-days: 7
+
+  e2e:
+    name: E2E smoke (Playwright, mocked backend)
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright (mocked specs only; @fullstack is excluded)
+        run: npm run e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/react/playwright-report
+          retention-days: 7

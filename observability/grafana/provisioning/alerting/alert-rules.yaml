@@ -1,0 +1,143 @@
+# Alert rules as code (Chapter 16). Each rule = queries (A) -> reduce (B) -> threshold (C).
+# Grafana evaluates the group every `interval`; a rule must breach for `for` before it fires
+# (Normal -> Pending -> Firing). Check what got loaded:
+#   curl -s -u admin:admin http://localhost:3001/api/v1/provisioning/alert-rules | jq '.[].title'
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: full-stack-professional
+    folder: Full Stack Professional
+    interval: 30s
+    rules:
+      # ---------------------------------------------------------------- golden signal: errors
+      - uid: fsp-high-error-rate
+        title: HighErrorRate
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # share of 5xx responses per service over the last minute (actuator excluded)
+              expr: >-
+                sum by (service_name) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[1m]))
+                /
+                sum by (service_name) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m]))
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [0.05] }
+        for: 2m
+        noDataState: OK          # no traffic at all is not an error-rate problem
+        execErrState: Error
+        labels: { severity: critical, team: backend }
+        annotations:
+          summary: "{{ $labels.service_name }}: {{ humanizePercentage $values.B.Value }} of requests fail with 5xx"
+          description: "More than 5% of HTTP requests answered 5xx for 2 minutes. Check the 'Responses by status' panel and the logs: {service_name=\"{{ $labels.service_name }}\"} | detected_level=\"error\""
+          runbook_url: http://localhost:3001/d/full-stack-professional
+
+      # ------------------------------------------------------------- outbox: saturation/lag
+      - uid: fsp-outbox-backlog
+        title: OutboxBacklog
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { refId: A, instant: true, expr: "max by (service_name) (outbox_pending)" }
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { refId: B, instant: true, expr: "max by (service_name) (outbox_oldest_age_seconds)" }
+          - refId: C
+            datasourceUid: __expr__
+            # a Grafana "math" expression combines two queries: non-zero result = breached
+            model: { refId: C, type: math, expression: "$A > 50 || $B > 60" }
+        for: 1m
+        noDataState: NoData
+        execErrState: Error
+        labels: { severity: warning, team: backend }
+        annotations:
+          summary: "Outbox is not draining: events are not reaching Kafka"
+          description: "outbox_pending > 50 or outbox_oldest_age_seconds > 60 for 1 minute. Is Kafka up? Look for 'Failed to relay outbox event' in Loki. Failed rows are retried with capped backoff (at least once per app.outbox.relay.max-backoff, 60s) and never dropped, so this resolves by itself within about a minute of Kafka coming back. If it keeps firing while Kafka is healthy, one row is failing for its own reasons: outbox_retrying shows how many rows are in backoff, the error log names the event id."
+
+      # ------------------------------------------------------------ consumer: dead letters
+      - uid: fsp-dead-letter-messages
+        title: DeadLetterMessages
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # `or vector(0)`: before the first DLT the series may not exist -> treat as 0
+              expr: sum(increase(notifications_dlt_total[5m])) or vector(0)
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        for: 0s                  # every dead letter is worth a look: fire on first evaluation
+        noDataState: OK
+        execErrState: Error
+        labels: { severity: critical, team: backend, service_name: notification-service }
+        annotations:
+          summary: "{{ $values.B.Value }} record(s) went to customer.events.DLT in the last 5 minutes"
+          description: "The notification-service gave up on records. Inspect them: kafka-console-consumer --topic customer.events.DLT --property print.headers=true (the kafka_dlt-exception-* headers say why)."
+
+      # ------------------------------------------------------------ is anybody home?
+      - uid: fsp-service-down
+        title: ServiceDown
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # Our apps PUSH metrics (OTLP), so there is no scrape `up` series. Instead:
+              # "no process_uptime_seconds sample in the last minute" = the service is gone.
+              # absent_over_time() keeps the labels of equality matchers -> one series per service.
+              expr: >-
+                absent_over_time(process_uptime_seconds{service_name="amigoscode-api"}[1m])
+                or
+                absent_over_time(process_uptime_seconds{service_name="notification-service"}[1m])
+                or
+                vector(0)
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [0] }
+        for: 1m
+        noDataState: Alerting
+        execErrState: Error
+        labels: { severity: critical, team: backend }
+        annotations:
+          summary: "{{ $labels.service_name }} stopped sending metrics"
+          description: "No metrics for over a minute. docker compose ps / docker compose logs {{ $labels.service_name }}"

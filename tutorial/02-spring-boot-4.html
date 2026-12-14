@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 2: Upgrading to Spring Boot 4 and Java 25 · Full Stack Professional 2026</title>
+<meta name="claude:search" content="How the customer API moved from Spring Boot 3.0 on Java 17 to Spring Boot 4.2 on Java 25: why upgrade, the small-steps strategy, modular starters, and every gotcha with before and after code: Spring Security 7 lambda DSL, DaoAuthenticationProvider, jjwt 0.13 and pinning HS256, JSpecify, Boot 4 test packages, Testcontainers 2, Jackson 3, Hibernate 7, Mockito as a javaagent, and a 500 that should have been a 409.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 2</p>
+    <h1>Upgrading to Spring Boot 4 and Java 25, one safe step at a time</h1>
+    <p class="lede">We take a Spring Boot 3.0 app on Java 17 and walk it up to Boot 4.2 on Java 25. You'll see every change that broke, why it broke, and the fix, so the next upgrade you do at work feels boring. Boring is the goal.</p>
+    <div class="meta"><span>~60 min</span><span>Spring Boot 4.2</span><span>Security 7</span><span>jjwt 0.13</span><span>Jackson 3</span><span>Java 25</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Stepping stones from Spring Boot 3.0 on Java 17 to Spring Boot 4.2 on Java 25. Each step is a small change followed by a green build: JDK, parent and starters, security, JWT, tests. A broken step goes back to the last green state.">
+      <defs>
+        <marker id="c2h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="c2h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="230" width="110" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="400" y="24" width="110" height="70" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <circle cx="160" cy="215" r="20" fill="rgb(255 255 255 / .35)"/>
+        <circle cx="215" cy="178" r="20" fill="rgb(255 255 255 / .35)"/>
+        <circle cx="270" cy="141" r="20" fill="rgb(255 255 255 / .35)"/>
+        <circle cx="325" cy="104" r="20" fill="rgb(255 255 255 / .35)"/>
+        <circle cx="375" cy="70" r="14" fill="rgb(255 255 255 / .35)"/>
+        <path d="M120 250C135 245 140 232 144 226" marker-end="url(#c2h-a)"/>
+        <path d="M177 204L196 191" marker-end="url(#c2h-a)"/>
+        <path d="M232 167L251 154" marker-end="url(#c2h-a)"/>
+        <path d="M287 130L306 117" marker-end="url(#c2h-a)"/>
+        <path d="M342 93L360 80" marker-end="url(#c2h-a)"/>
+        <path d="M389 64L396 60" marker-end="url(#c2h-b)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <path d="M262 160C255 215 225 220 218 200" stroke-dasharray="5 4" stroke="#ff7a1a" marker-end="url(#c2h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="65" y="260">Boot 3.0</text>
+        <text x="455" y="54">Boot 4.2</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="65" y="280">Java 17</text>
+        <text x="455" y="74">Java 25</text>
+        <text x="160" y="219">JDK</text>
+        <text x="215" y="182">pom</text>
+        <text x="270" y="145">sec</text>
+        <text x="325" y="108">jwt</text>
+        <text x="375" y="74" font-size="10">test</text>
+        <text x="300" y="230">red? go back</text>
+        <text x="300" y="246">to last green</text>
+        <text x="260" y="316">every stone = one change + mvn verify</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why bother upgrading a working app?</h2>
+<p>It's a fair question. The customer API works on Spring Boot 3.0 and Java 17. Users can sign up and log in. Why touch it?</p>
+<p>Because software doesn't stay "working" just by sitting still. The code doesn't rot, but everything around it moves. Here's what "it works, leave it alone" really costs you:</p>
+<ul>
+  <li><strong>No more security fixes.</strong> Every Spring Boot minor version gets roughly a year of free open-source support, then it's commercial support or nothing. Boot 3.0 went out of free support at the end of 2023. A CVE in Spring Security or Tomcat after that date? You don't get a patch release.</li>
+  <li><strong>Libraries leave you behind.</strong> New versions of jjwt, Testcontainers or the AWS SDK target current Spring and Java. Stay still long enough and you can't take <em>any</em> dependency update without taking all of them.</li>
+  <li><strong>The upgrade gets harder every month.</strong> Going 3.0 → 3.1 is a coffee break. Going 3.0 → 4.2 is this chapter. Going 3.0 → 5.x in 2029 would be a project with its own Jira epic.</li>
+</ul>
+
+<div class="callout theory">
+  <p class="t">Theory: Java's release train, and what LTS really means</p>
+  <p>Since Java 10, there's a new Java release every six months, every March and September, like a train that leaves on schedule whether your feature is aboard or not. Every two years, one release is marked <strong>LTS</strong> (long-term support): 17 (2021), 21 (2023), <strong>25 (2025)</strong>, and next 29 (2027). Vendors like Adoptium, Oracle, Amazon and Azul ship security updates for LTS versions for years. The releases in between (26, 27, 28) get updates for six months only, until the next one ships.</p>
+  <p>So for production apps, the rule of thumb is: run the newest LTS, and plan to move to the next one within a year or so of its release. We're moving 17 → 25, skipping 21. That's two LTS jumps at once, which is why there are a few more surprises than usual.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 230" role="img" aria-label="Java release timeline from 2021 to 2027. LTS releases 17 in 2021, 21 in 2023, 25 in 2025 and 29 in 2027 are highlighted. Non-LTS releases come every six months in between. The app moves from 17 straight to 25.">
+  <defs>
+    <marker id="c2t-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c2t-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <path class="ln" d="M30 120H870" marker-end="url(#c2t-a)"/>
+  <rect class="box hl" x="40" y="96" width="56" height="48" rx="10"/><text class="ttl" x="68" y="126" text-anchor="middle">17</text>
+  <rect class="box" x="130" y="104" width="40" height="32" rx="8"/><text class="sm" x="150" y="125" text-anchor="middle">18</text>
+  <rect class="box" x="190" y="104" width="40" height="32" rx="8"/><text class="sm" x="210" y="125" text-anchor="middle">19</text>
+  <rect class="box" x="250" y="104" width="40" height="32" rx="8"/><text class="sm" x="270" y="125" text-anchor="middle">20</text>
+  <rect class="box sky" x="310" y="96" width="56" height="48" rx="10"/><text class="ttl" x="338" y="126" text-anchor="middle">21</text>
+  <rect class="box" x="400" y="104" width="40" height="32" rx="8"/><text class="sm" x="420" y="125" text-anchor="middle">22</text>
+  <rect class="box" x="460" y="104" width="40" height="32" rx="8"/><text class="sm" x="480" y="125" text-anchor="middle">23</text>
+  <rect class="box" x="520" y="104" width="40" height="32" rx="8"/><text class="sm" x="540" y="125" text-anchor="middle">24</text>
+  <rect class="box hl" x="580" y="96" width="56" height="48" rx="10"/><text class="ttl" x="608" y="126" text-anchor="middle">25</text>
+  <rect class="box" x="670" y="104" width="40" height="32" rx="8"/><text class="sm" x="690" y="125" text-anchor="middle">26</text>
+  <rect class="box" x="730" y="104" width="40" height="32" rx="8"/><text class="sm" x="750" y="125" text-anchor="middle">27</text>
+  <rect class="box sky" x="790" y="96" width="56" height="48" rx="10"/><text class="ttl" x="818" y="126" text-anchor="middle">29</text>
+  <text class="sm" x="68" y="166" text-anchor="middle">2021 LTS</text>
+  <text class="sm" x="338" y="166" text-anchor="middle">2023 LTS</text>
+  <text class="sm" x="608" y="166" text-anchor="middle">2025 LTS</text>
+  <text class="sm" x="818" y="166" text-anchor="middle">2027 LTS</text>
+  <text class="sm" x="210" y="190" text-anchor="middle">6-month releases, short support</text>
+  <path class="ln acc" d="M68 92C200 30 480 30 604 92" marker-end="url(#c2t-b)"/>
+  <text class="lbl acc" x="338" y="22" text-anchor="middle">our jump: 17 → 25 (two LTS steps)</text>
+</svg>
+<figcaption>Orange boxes are where the app was and where it's going. Blue boxes are the other LTS releases. 28 is left out to save space.</figcaption>
+</figure>
+
+<p>Spring Boot 4 also requires a modern baseline (Java 17 at minimum, and it's tested up to 25), Jakarta EE 11 and Spring Framework 7. And it brings real improvements: modular auto-configuration, JSpecify null-safety, a new blocking HTTP test client, Jackson 3. We'll meet all of them.</p>
+
+<h2 id="strategy">The strategy: small steps, always green</h2>
+<p>The worst way to upgrade is the one everybody tries first: bump every version in the pom, hit build, and stare at 140 compiler errors from five libraries at once. You can't tell which error belongs to which change, and you can't commit anything until all of it works.</p>
+<p>The better way is boring on purpose. Change one thing, prove it still works, commit, repeat.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 260" role="img" aria-label="The upgrade loop. Pick one change, then compile, then run the tests. Green means commit and pick the next change. Red means read the error, fix or revert, and run again. Rinse until done.">
+  <defs>
+    <marker id="c2l-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c2l-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="30" y="90" width="170" height="70" rx="12"/>
+  <text class="ttl" x="115" y="120" text-anchor="middle">Pick ONE change</text>
+  <text class="sm" x="115" y="142" text-anchor="middle">e.g. jjwt 0.11 → 0.13</text>
+  <rect class="box" x="260" y="90" width="150" height="70" rx="12"/>
+  <text class="ttl" x="335" y="120" text-anchor="middle">Compile</text>
+  <text class="sm" x="335" y="142" text-anchor="middle">mvn -q compile</text>
+  <rect class="box" x="470" y="90" width="150" height="70" rx="12"/>
+  <text class="ttl" x="545" y="120" text-anchor="middle">Test</text>
+  <text class="sm" x="545" y="142" text-anchor="middle">mvn verify</text>
+  <rect class="box hl" x="690" y="30" width="180" height="70" rx="12"/>
+  <text class="ttl" x="780" y="60" text-anchor="middle">Green: commit</text>
+  <text class="sm" x="780" y="82" text-anchor="middle">a safe place to come back to</text>
+  <rect class="box" x="690" y="160" width="180" height="70" rx="12"/>
+  <text class="ttl" x="780" y="190" text-anchor="middle">Red: fix or revert</text>
+  <text class="sm" x="780" y="212" text-anchor="middle">one cause, easy to find</text>
+  <path class="ln" d="M200 125H256" marker-end="url(#c2l-a)"/>
+  <path class="ln" d="M410 125H466" marker-end="url(#c2l-a)"/>
+  <path class="ln acc" d="M620 115L686 75" marker-end="url(#c2l-b)"/>
+  <text class="lbl acc" x="630" y="80">pass</text>
+  <path class="ln" d="M620 135L686 185" marker-end="url(#c2l-a)"/>
+  <text class="sm" x="634" y="182">fail</text>
+  <path class="ln dash" d="M780 230V250H335V164" marker-end="url(#c2l-a)"/>
+  <text class="sm" x="520" y="245" text-anchor="middle">try again</text>
+  <path class="ln acc" d="M780 30V12H115V86" marker-end="url(#c2l-b)"/>
+  <text class="lbl acc" x="450" y="26" text-anchor="middle">next change</text>
+</svg>
+<figcaption>Each loop is small enough that when it goes red, you know exactly which change did it.</figcaption>
+</figure>
+
+<p>For this app, the order that worked was:</p>
+<ol>
+  <li>JDK 25 on the old Boot version (does the app still compile and pass on the new JVM?).</li>
+  <li>Spring Boot parent 4.2.0 and the renamed starters, until it compiles.</li>
+  <li>Spring Security 7 (the DSL and the auth provider).</li>
+  <li>jjwt 0.13, and moving the secret into config.</li>
+  <li>The tests: Boot 4 test modules, Testcontainers 2, the new HTTP test client.</li>
+  <li>Clean-ups that the new versions made possible or necessary.</li>
+</ol>
+<p>Before step 1, make sure the tests pass on the old version. If they don't, you can't use them as your safety net.</p>
+
+<div class="callout tip">
+  <p class="t">The robot option: OpenRewrite</p>
+  <p><a href="https://docs.openrewrite.org">OpenRewrite</a> is a refactoring engine with ready-made "recipes" for exactly this kind of work: Spring Boot upgrades, Security DSL migration, JUnit 4 → 5, <code>javax</code> → <code>jakarta</code>. You run it as a Maven plugin and it edits your source. It's great on big codebases. For this course we did it by hand, because the point is to understand each change. If you try it, look up the current Boot 4 recipe name in the docs (they change between releases) and run it on a clean branch so you can read the diff before you keep it.</p>
+  <pre><code class="language-bash">mvn -U org.openrewrite.maven:rewrite-maven-plugin:run \
+  -Drewrite.recipeArtifactCoordinates=org.openrewrite.recipe:rewrite-spring:RELEASE \
+  -Drewrite.activeRecipes=&lt;the Spring Boot 4 upgrade recipe&gt;</code></pre>
+</div>
+
+<h2 id="pom">The pom, before and after</h2>
+<p>You can see the whole thing with <code>git diff main -- backend/pom.xml</code>. Here it is as a table, with the reason for each line. Nothing managed by the Boot BOM is overridden: if Spring Boot picks a version, we take it.</p>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Before (Boot 3.0.0)</th><th>After (Boot 4.2.0)</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>parent <code>3.0.0</code></td><td>parent <code>4.2.0</code></td><td>The whole point</td></tr>
+    <tr><td><code>maven.compiler.source/target 17</code></td><td><code>&lt;java.version&gt;25&lt;/java.version&gt;</code></td><td>The parent derives <code>maven.compiler.release</code> from it</td></tr>
+    <tr><td><code>spring-boot-starter-web</code></td><td><code>spring-boot-starter-webmvc</code></td><td>Modular starters (next section). The old name is deprecated</td></tr>
+    <tr><td><code>flyway-core</code></td><td><code>spring-boot-starter-flyway</code> + <code>flyway-database-postgresql</code></td><td>Flyway auto-config is its own module now; Flyway 10+ ships database support separately</td></tr>
+    <tr><td>none</td><td><code>spring-boot-starter-kafka</code></td><td>New: <code>KafkaTemplate</code> for the outbox relay (<a href="07-kafka-outbox.html">Chapter 7</a>)</td></tr>
+    <tr><td><code>jjwt-* 0.11.5</code></td><td><code>jjwt-* 0.13.0</code></td><td>New builder and parser API</td></tr>
+    <tr><td><code>s3:2.20.26</code></td><td>AWS <code>bom:2.60.4</code> import + versionless <code>s3</code></td><td>One place for the AWS SDK version</td></tr>
+    <tr><td><code>aws-secretsmanager-jdbc:1.0.8</code></td><td><code>3.0.1</code></td><td>Same driver class, newer SDK underneath</td></tr>
+    <tr><td><code>com.github.javafaker:javafaker:1.0.2</code></td><td><code>net.datafaker:datafaker:3.0.0</code></td><td>javafaker is abandoned and dragged in old snakeyaml</td></tr>
+    <tr><td><code>commons-io:2.11.0</code></td><td><code>2.22.0</code></td><td>Routine</td></tr>
+    <tr><td><code>spring-boot-starter-test</code></td><td>+ <code>-webmvc-test</code>, <code>-data-jpa-test</code>, <code>-security-test</code>, <code>-jackson-test</code>, <code>-kafka-test</code></td><td>Test auto-config is split per technology too</td></tr>
+    <tr><td><code>spring-security-test</code> <em>(no scope!)</em></td><td><code>spring-boot-starter-security-test</code> (test)</td><td>Also fixes a bug: test code was on the runtime classpath</td></tr>
+    <tr><td><code>spring-boot-starter-webflux</code> (test)</td><td>removed</td><td>RestTestClient replaces WebTestClient, so no Reactor in a servlet app</td></tr>
+    <tr><td><code>org.testcontainers:junit-jupiter / postgresql 1.17.6</code></td><td><code>testcontainers-junit-jupiter</code>, <code>-postgresql</code>, <code>-kafka</code> (BOM 2.0.5)</td><td>Testcontainers 2 renamed every module</td></tr>
+    <tr><td>none</td><td><code>spring-boot-testcontainers</code>, <code>awaitility</code>, <code>archunit-junit5:1.5.1</code></td><td><code>@ServiceConnection</code>, async assertions, architecture rules</td></tr>
+    <tr><td><code>mockito-inline</code></td><td>removed</td><td>Inline mocking is the default since Mockito 5; the artifact is gone</td></tr>
+    <tr><td><code>jib-maven-plugin:3.3.1</code>, <code>eclipse-temurin:17</code></td><td><code>3.5.4</code>, <code>eclipse-temurin:25</code></td><td>Image runs the same JVM we compile with</td></tr>
+    <tr><td>spring-boot-maven-plugin <code>start</code>/<code>stop</code> + build-helper reserve-port</td><td>removed</td><td>ITs now boot their own server on a random port, against Testcontainers</td></tr>
+    <tr><td>none</td><td><code>jacoco-maven-plugin:0.8.16</code>, <code>maven-dependency-plugin:properties</code></td><td>Coverage report; Mockito as a <code>-javaagent</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>That removed <code>start</code>/<code>stop</code> setup deserves a sentence. The old build started the real app before integration tests, against a <em>real</em> Postgres on port 5332. That's why the old CI workflow needed a Postgres service container. Now each integration test boots the app itself on a random port with Testcontainers, and CI needs nothing but Docker.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>backend/pom</code> to open <code>backend/pom.xml</code> (there are two poms in the repo, so include the folder)</li>
+  <li><kbd>/</kbd> then <code>starter-webmvc</code> and <kbd>Enter</kbd> to land on the renamed starter; <kbd>n</kbd> / <kbd>N</kbd> hop between the test starters below it</li>
+  <li><kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd> jump through the changed hunks against your last commit, and <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews the old lines inline</li>
+  <li>For the full <code>git diff main</code> picture, <kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit; <kbd>q</kbd> closes it</li>
+</ul></div>
+
+<h3>Modular starters: what and why</h3>
+<p>In Boot 3, one jar called <code>spring-boot-autoconfigure</code> contained the auto-configuration for <em>everything</em>: web, JPA, Kafka, Flyway, Mongo, dozens more. Each piece switched itself on with <code>@ConditionalOnClass</code> when it found the right library on your classpath.</p>
+<p>That worked, but it meant every app shipped config classes for technologies it didn't use, and the startup had to evaluate all their conditions. Boot 4 split that big jar into one module per technology: <code>spring-boot-webmvc</code>, <code>spring-boot-flyway</code>, <code>spring-boot-kafka</code>, and so on. Each starter pulls in its own module. The test side got the same treatment, which is why <code>@WebMvcTest</code> now comes from <code>spring-boot-starter-webmvc-test</code>.</p>
+<p>For you, it means three things:</p>
+<ul>
+  <li>Starter names say what they are: <code>-webmvc</code>, not <code>-web</code> (which could mean MVC or WebFlux).</li>
+  <li>If you use a library <em>directly</em> without its starter (like the old pom did with <code>flyway-core</code>), its auto-configuration module isn't on the classpath anymore. Keep only <code>flyway-core</code> on Boot 4 and nothing runs your migrations at startup. On a fresh database, Hibernate's <code>ddl-auto: validate</code> then fails because the tables aren't there, which is a confusing error if you don't know the cause. That's why the pom switched to <code>spring-boot-starter-flyway</code>.</li>
+  <li>Test annotations moved packages (we'll get to that).</li>
+</ul>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "my migrations stopped running"</p>
+  <p>If Flyway doesn't log <code>Successfully applied N migrations</code> after the upgrade, check you have <code>spring-boot-starter-flyway</code>, not just <code>flyway-core</code>. And for Postgres you also need <code>org.flywaydb:flyway-database-postgresql</code>, or Flyway says <code>Unsupported Database: PostgreSQL</code>.</p>
+</div>
+
+<h2 id="security">Spring Security 7: lambdas or nothing</h2>
+<p>This is the change you'll see in every Spring app you upgrade. Security 6 deprecated the chained style with <code>and()</code>. Security 7 deleted it. Here's our filter chain before:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/SecurityFilterChainConfig.java (before, Security 6)</figcaption>
+<pre><code class="language-java">http
+        .csrf().disable()
+        .cors(Customizer.withDefaults())
+        .authorizeHttpRequests()
+        .requestMatchers(HttpMethod.POST, "/api/v1/customers", "/api/v1/auth/login")
+        .permitAll()
+        .requestMatchers(HttpMethod.GET, "/ping", "/api/v1/customers/*/profile-image")
+        .permitAll()
+        .requestMatchers(HttpMethod.GET, "/actuator/**")
+        .permitAll()
+        .anyRequest()
+        .authenticated()
+        .and()
+        .sessionManagement()
+        .sessionCreationPolicy(SessionCreationPolicy.STATELESS)
+        .and()
+        .authenticationProvider(authenticationProvider)
+        .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+        .exceptionHandling()
+        .authenticationEntryPoint(authenticationEntryPoint);</code></pre></figure>
+<p>And after:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/SecurityFilterChainConfig.java (after, Security 7)</figcaption>
+<pre><code class="language-java">// Spring Security 7 removed and(), csrf().disable() etc. Only the lambda DSL remains.
+@Bean
+public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    http
+            .csrf(AbstractHttpConfigurer::disable)
+            .cors(Customizer.withDefaults())
+            .authorizeHttpRequests(auth -&gt; auth
+                    .requestMatchers(HttpMethod.POST, "/api/v1/customers", "/api/v1/auth/login")
+                    .permitAll()
+                    .requestMatchers(HttpMethod.GET, "/ping", "/api/v1/customers/*/profile-image")
+                    .permitAll()
+                    .requestMatchers(HttpMethod.GET, "/actuator/**")
+                    .permitAll()
+                    .anyRequest()
+                    .authenticated())
+            .sessionManagement(session -&gt; session
+                    .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authenticationProvider(authenticationProvider)
+            .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+            .exceptionHandling(ex -&gt; ex.authenticationEntryPoint(authenticationEntryPoint));
+    return http.build();
+}</code></pre></figure>
+<p>Why did they kill the old style? Look at the "before" again and ask: where does the <code>authorizeHttpRequests</code> section end? You have to find the <code>.and()</code>. Indentation lied about the structure, and an extra or missing <code>and()</code> compiled happily while configuring the wrong thing. With lambdas, each section is a block. The structure is in the code, not in your head.</p>
+<p>The conversion is mechanical: <code>.xxx().a().b().and()</code> becomes <code>.xxx(x -&gt; x.a().b())</code>, and <code>.xxx().disable()</code> becomes <code>.xxx(AbstractHttpConfigurer::disable)</code>.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>SecurityFilterChainConfig</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and pick <code>securityFilterChain</code> to jump straight to the bean</li>
+  <li>Put the cursor on the <code>(</code> after <code>authorizeHttpRequests</code> and press <kbd>%</kbd>: it jumps to the closing paren. That is the "where does this section end?" question, answered by the editor</li>
+  <li>On an old-style chain, <kbd>]</kbd><kbd>d</kbd> walks the deprecation and compile diagnostics one by one; <kbd>Space</kbd><kbd>c</kbd><kbd>d</kbd> shows the full message for the current line</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>JWTAuthenticationFilter</code> opens the filter we insert into the chain; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+</ul></div>
+<div class="callout human">
+  <p class="t">Pattern spotting</p>
+  <p>Two patterns live in this file. The <code>SecurityFilterChain</code> is a <strong>Chain of Responsibility</strong>: each filter handles the request or passes it on, and our <code>JWTAuthenticationFilter</code> is one link we insert before the username/password filter. And <code>HttpSecurity</code> is a <strong>Builder</strong> with nested <em>customizer</em> lambdas. <a href="19-design-patterns.html#chain">Chapter 19</a> has both in the field guide.</p>
+</div>
+
+<h3>DaoAuthenticationProvider needs its UserDetailsService up front</h3>
+<p>Small one, but it's a compile error, so you'll hit it right away:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/SecurityConfig.java (diff)</figcaption>
+<pre><code class="language-java">// before (Security 6): no-arg constructor + setter
+DaoAuthenticationProvider daoAuthenticationProvider = new DaoAuthenticationProvider();
+daoAuthenticationProvider.setPasswordEncoder(passwordEncoder);
+daoAuthenticationProvider.setUserDetailsService(userDetailsService);
+
+// after (Security 7): the UserDetailsService is a constructor argument now
+DaoAuthenticationProvider daoAuthenticationProvider =
+        new DaoAuthenticationProvider(userDetailsService);
+daoAuthenticationProvider.setPasswordEncoder(passwordEncoder);</code></pre></figure>
+<p>The reasoning: a <code>DaoAuthenticationProvider</code> without a <code>UserDetailsService</code> is useless, and the setter style let you build one in a broken state. Required dependencies belong in the constructor. That's the same rule ArchUnit enforces in our code (no field injection, constructor injection only), applied by the Spring team to their own classes.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>SecurityConfig</code> and <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> to find <code>authenticationProvider</code></li>
+  <li><kbd>K</kbd> on <code>DaoAuthenticationProvider</code> shows its constructors in a hover, so you see the new <code>UserDetailsService</code> argument without leaving the file</li>
+  <li>The old setter line is now dead: put the cursor on it and <kbd>d</kbd><kbd>d</kbd>, then <kbd>u</kbd> if you change your mind</li>
+</ul></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Why did Spring Security 7 remove <code>and()</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Lambdas are faster at runtime than method chains</button>
+    <button data-k="b" type="button">With <code>and()</code>, the nesting was invisible, so it was easy to configure the wrong section; lambdas make each section a visible block</button>
+    <button data-k="c" type="button">Java 25 no longer allows methods named <code>and</code></button>
+  </div>
+  <p class="explain">Right. It's about readability and correctness, not speed. In the chained style, a misplaced <code>and()</code> compiled fine and silently changed which configurer you were talking to.</p>
+</div>
+
+<h2 id="jwt">jjwt 0.11 → 0.13, and why we pin HS256</h2>
+<p>jjwt 0.12 rewrote the API. The <code>setXxx()</code> names became plain fluent names, the parser builder was renamed, and "body" became "payload". Here's the cheat sheet:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>0.11</th><th>0.12+ / 0.13</th></tr></thead>
+  <tbody>
+    <tr><td><code>setClaims / setSubject / setIssuer / setIssuedAt / setExpiration</code></td><td><code>claims / subject / issuer / issuedAt / expiration</code></td></tr>
+    <tr><td><code>signWith(key, SignatureAlgorithm.HS256)</code></td><td><code>signWith(key, Jwts.SIG.HS256)</code></td></tr>
+    <tr><td><code>Jwts.parserBuilder().setSigningKey(k).build().parseClaimsJws(t).getBody()</code></td><td><code>Jwts.parser().verifyWith(k).build().parseSignedClaims(t).getPayload()</code></td></tr>
+    <tr><td><code>java.security.Key</code></td><td><code>javax.crypto.SecretKey</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<p>And here's the diff on our <code>JWTUtil</code>. Two things changed besides the API: the secret moved out of the code, and the algorithm is pinned on purpose.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java (before, trimmed)</figcaption>
+<pre><code class="language-java">private static final String SECRET_KEY =
+        "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
+
+public String issueToken(String subject, Map&lt;String, Object&gt; claims) {
+    String token = Jwts
+            .builder()
+            .setClaims(claims)
+            .setSubject(subject)
+            .setIssuer("https://amigoscode.com")
+            .setIssuedAt(Date.from(Instant.now()))
+            .setExpiration(Date.from(Instant.now().plus(15, DAYS)))
+            .signWith(getSigningKey(), SignatureAlgorithm.HS256)
+            .compact();
+    return token;
+}
+
+private Claims getClaims(String token) {
+    Claims claims = Jwts
+            .parserBuilder()
+            .setSigningKey(getSigningKey())
+            .build()
+            .parseClaimsJws(token)
+            .getBody();
+    return claims;
+}
+
+private Key getSigningKey() {
+    return Keys.hmacShaKeyFor(SECRET_KEY.getBytes());
+}</code></pre></figure>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java (after, trimmed: the other overloads are unchanged)</figcaption>
+<pre><code class="language-java">@Service
+public class JWTUtil {
+
+    static final String ISSUER = "https://amigoscode.com";
+
+    private final SecretKey signingKey;
+
+    // The secret now comes from configuration (jwt.secret) so the notification-service
+    // can validate the very same HMAC-SHA tokens.
+    public JWTUtil(@Value("${jwt.secret}") String secret) {
+        this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public String issueToken(String subject, Map&lt;String, Object&gt; claims) {
+        Instant now = Instant.now();
+        // Builder pattern: jjwt 0.12+ dropped the setXxx() style for fluent names
+        return Jwts.builder()
+                .claims(claims)
+                .subject(subject)
+                .issuer(ISSUER)
+                .issuedAt(Date.from(now))
+                .expiration(Date.from(now.plus(15, DAYS)))
+                // pin HS256: signWith(key) alone would pick HS512 for a 68-byte key,
+                // and consumers such as NimbusJwtDecoder default to HS256.
+                .signWith(signingKey, Jwts.SIG.HS256)
+                .compact();
+    }
+
+    private Claims getClaims(String token) {
+        return Jwts.parser()
+                .verifyWith(signingKey)
+                .build()
+                .parseSignedClaims(token)
+                .getPayload();
+    }
+    // getSubject, isTokenValid, isTokenExpired: same logic as before
+}</code></pre></figure>
+
+<h3>Why the secret moved to config</h3>
+<p>A secret in source code is in every clone, every fork, and every CI log that prints a stack trace with it. But in our case there's an even more practical reason: <strong>a second service needs the same secret now</strong>. The notification service checks the tokens the API issues. So the secret lives in <code>application.yml</code> as a property with an environment-variable override:</p>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml"># HMAC-SHA secret used to sign JWTs. The notification-service validates tokens
+# with the SAME secret, so override both via the JWT_SECRET env var in real deployments.
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}</code></pre></figure>
+<p>The default is fine for your laptop. In any real environment, you set <code>JWT_SECRET</code>, the same value for both services, and the default never gets used. In <a href="15-terraform-localstack.html">Chapter 15</a> it comes from AWS Secrets Manager.</p>
+
+<h3>The HS512 surprise</h3>
+<p>This one is subtle, and it's exactly the kind of thing that eats an afternoon. When the code was first ported, it used jjwt's convenient one-argument <code>signWith(key)</code>, which picks the algorithm for you. jjwt 0.12+ picks it based on the key length:</p>
+<ul>
+  <li>key ≥ 32 bytes → at least HS256</li>
+  <li>key ≥ 48 bytes → HS384</li>
+  <li>key ≥ 64 bytes → <strong>HS512</strong></li>
+</ul>
+<p>Our default secret is 67 bytes (<code>foobar_123456789_</code> is 17 characters, times three, plus 16). So tokens came out as HS512. The API was happy, because it verifies with the same key and jjwt accepts whatever the header says as long as the key is strong enough for it.</p>
+<p>Then the notification service came along. It validates tokens with Spring Security's resource server, which uses Nimbus under the hood, and <code>NimbusJwtDecoder.withSecretKey(...)</code> accepts <em>only</em> the algorithm it's configured for: HS256 by default. HS512 tokens → 401 on every request.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 300" role="img" aria-label="Sequence: the browser logs in to amigoscode-api, which signs a JWT with HS256 using the shared secret. The browser sends the same token to notification-service, whose NimbusJwtDecoder is configured with mac-algorithm HS256 and the same secret, so it returns 200. If the API had signed with HS512, the decoder would reject it with 401.">
+  <defs>
+    <marker id="c2j-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c2j-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="40" y="20" width="160" height="40" rx="10"/><text class="ttl" x="120" y="46" text-anchor="middle">Browser</text>
+  <rect class="box" x="370" y="20" width="160" height="40" rx="10"/><text class="ttl" x="450" y="46" text-anchor="middle">amigoscode-api</text>
+  <rect class="box" x="700" y="20" width="170" height="40" rx="10"/><text class="ttl" x="785" y="46" text-anchor="middle">notification-service</text>
+  <path class="ln dash" d="M120 60V285"/>
+  <path class="ln dash" d="M450 60V285"/>
+  <path class="ln dash" d="M785 60V285"/>
+  <path class="ln" d="M120 95H446" marker-end="url(#c2j-a)"/>
+  <text class="sm" x="285" y="88" text-anchor="middle">POST /api/v1/auth/login</text>
+  <rect class="box hl" x="460" y="105" width="210" height="34" rx="8"/>
+  <text class="lbl acc" x="470" y="127">signWith(key, Jwts.SIG.HS256)</text>
+  <path class="ln" d="M446 160H124" marker-end="url(#c2j-a)"/>
+  <text class="sm" x="285" y="153" text-anchor="middle">200 · token {"alg":"HS256"}</text>
+  <path class="ln acc" d="M120 200H781" marker-end="url(#c2j-b)"/>
+  <text class="lbl acc" x="450" y="193" text-anchor="middle">GET /api/v1/notifications · Bearer token</text>
+  <rect class="box" x="570" y="212" width="205" height="34" rx="8"/>
+  <text class="lbl" x="580" y="234">Nimbus: macAlgorithm HS256</text>
+  <path class="ln" d="M781 265H124" marker-end="url(#c2j-a)"/>
+  <text class="sm" x="450" y="258" text-anchor="middle">200 · same secret, same alg (HS512 here would be 401)</text>
+</svg>
+<figcaption>Two services, one secret, one algorithm. The algorithm is part of the contract between them, just like the secret.</figcaption>
+</figure>
+
+<p>The fix is one argument: <code>signWith(signingKey, Jwts.SIG.HS256)</code>. The notification service makes its side explicit too, and both values come from config:</p>
+<figure class="code"><figcaption>notification-service/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+  # the backend signs explicitly with Jwts.SIG.HS256 -&gt; must match the token's "alg" header
+  mac-algorithm: ${JWT_MAC_ALGORITHM:HS256}
+  issuer: ${JWT_ISSUER:https://amigoscode.com}</code></pre></figure>
+<p>And a unit test guards the backend side, so nobody "simplifies" the argument away:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/jwt/JWTUtilTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void tokenIsSignedWithHs256() {
+    String token = underTest.issueToken("alex@amigoscode.com");
+
+    String algorithm = Jwts.parser().verifyWith(KEY).build()
+            .parseSignedClaims(token).getHeader().getAlgorithm();
+    assertThat(algorithm).isEqualTo("HS256");
+}
+
+@Test
+void secretShorterThan256BitsIsRefused() {
+    // HMAC-SHA keys must be at least 256 bits; jjwt enforces it (RFC 7518)
+    assertThatThrownBy(() -&gt; new JWTUtil("too-short"))
+            .isInstanceOf(io.jsonwebtoken.security.WeakKeyException.class);
+}</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>/</kbd> and type <code>JWT_MAC_ALGORITHM</code> to grep the whole repo: you get both <code>application.yml</code> files, the backend and the notification service, side by side in the picker</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>JWTUtilTest</code>, cursor inside <code>tokenIsSignedWithHs256</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs just that test</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file, and <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> opens the output if <code>secretShorterThan256BitsIsRefused</code> goes red</li>
+  <li>Curious what <code>Jwts.SIG.HS256</code> actually is? <kbd>g</kbd><kbd>d</kbd> on <code>HS256</code> jumps into the jjwt source (jdtls decompiles or downloads sources for you)</li>
+</ul></div>
+<div class="callout warn">
+  <p class="t">Small print: 67, not 68</p>
+  <p>The comment in <code>JWTUtil</code> says "68-byte key". Count it and it's 67. It doesn't change anything (both are over 64, so both would pick HS512), but it's a nice reminder to check numbers in comments. A good first mini-PR if you're keeping score.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You rotate <code>JWT_SECRET</code> to a new 40-byte value and remove <code>Jwts.SIG.HS256</code> from <code>signWith</code>. What happens to calls to the notification service?</p>
+  <div class="opts">
+    <button data-k="a" type="button">They fail with 401, because jjwt would now sign with HS512</button>
+    <button data-k="b" type="button">They fail on startup, because 40 bytes is too short for HMAC</button>
+    <button data-k="c" type="button">They keep working by luck: a 40-byte key makes jjwt choose HS256, which matches the decoder, until someone picks a 64-byte secret</button>
+  </div>
+  <p class="explain">Right, and "works by luck" is the worst kind of working. 40 bytes is between 32 and 48, so jjwt would choose HS256 and the decoder would agree. Make the secret 64 bytes or longer and it breaks without any code change. Pinning the algorithm removes the luck.</p>
+</div>
+
+<h2 id="gotchas">The rest of the gotchas, one by one</h2>
+<p>None of these are hard on their own. Together they're the difference between a two-hour upgrade and a two-day one. I'll keep each one short.</p>
+
+<h3>1 · JSpecify replaces Spring's @NonNull</h3>
+<p>Spring Framework 7 adopted <a href="https://jspecify.dev">JSpecify</a>, the cross-industry standard for nullness annotations, and deprecated its own <code>org.springframework.lang</code> ones. Our JWT filter overrides a method whose parameters are declared non-null, so it carries the annotations too:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTAuthenticationFilter.java (diff)</figcaption>
+<pre><code class="language-java">// before
+import org.springframework.lang.NonNull;
+// after
+import org.jspecify.annotations.NonNull;
+
+@Override
+protected void doFilterInternal(@NonNull HttpServletRequest request,
+                                @NonNull HttpServletResponse response,
+                                @NonNull FilterChain filterChain)</code></pre></figure>
+<p>Why care? Tools like NullAway and IntelliJ understand JSpecify, and Kotlin reads it to decide whether a Spring API returns <code>String</code> or <code>String?</code>. One standard instead of five half-compatible ones.</p>
+
+<h3>2 · A @Bean in Main broke every slice test</h3>
+<p>The old <code>Main</code> class had a <code>CommandLineRunner</code> bean that inserted a random customer at startup:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/Main.java (before, trimmed)</figcaption>
+<pre><code class="language-java">@SpringBootApplication
+public class Main {
+
+    public static void main(String[] args) {
+        SpringApplication.run(Main.class, args);
+    }
+
+    @Bean
+    CommandLineRunner runner(
+            CustomerRepository customerRepository,
+            PasswordEncoder passwordEncoder) {
+        return args -&gt; {
+            createRandomCustomer(customerRepository, passwordEncoder);
+        };
+    }
+    // ...
+}</code></pre></figure>
+<p>That was fine until we added slice tests like <code>@WebMvcTest</code> (<a href="04-backend-testing.html">Chapter 4</a>). A slice loads only part of the app: controllers and security, say, but no repositories. But the <code>@Bean</code> methods on your <code>@SpringBootApplication</code> class are <em>always</em> processed, because that class is the configuration root. So every slice crashed with <code>No qualifying bean of type CustomerRepository</code>.</p>
+<p>The fix: move it into its own <code>@Component</code>. Slices filter out regular components, so it only runs in the full app. And you can turn it off:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/RandomCustomerSeeder.java (trimmed)</figcaption>
+<pre><code class="language-java">@Component
+@ConditionalOnBooleanProperty(name = "app.seed-random-customer", matchIfMissing = true)
+public class RandomCustomerSeeder implements CommandLineRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(RandomCustomerSeeder.class);
+
+    private final CustomerRepository customerRepository;
+    private final PasswordEncoder passwordEncoder;
+
+    public RandomCustomerSeeder(CustomerRepository customerRepository, PasswordEncoder passwordEncoder) {
+        this.customerRepository = customerRepository;
+        this.passwordEncoder = passwordEncoder;
+    }
+
+    @Override
+    public void run(String... args) {
+        Name name = new Faker().name();
+        String firstName = name.firstName();
+        String lastName = name.lastName();
+        int age = ThreadLocalRandom.current().nextInt(16, 99);
+        // ... builds the email, saves the customer
+        log.info("Seeded random customer {}", email);
+    }
+}</code></pre></figure>
+<p>Bonus clean-ups that came along: datafaker instead of the abandoned javafaker, <code>ThreadLocalRandom</code> instead of <code>new Random()</code>, and a log line instead of <code>System.out.println</code>. <code>Main</code> is now four lines of code, which is what it should be.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> then type <code>RandomCustomerSeeder</code>: workspace symbols find the class without you remembering its package</li>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>CommandLineRunner</code> lists its implementations in our code, a quick way to check nothing else still seeds data at startup</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>customerRepository</code> in the constructor shows every use of the field in the class</li>
+</ul></div>
+
+<h3>3 · Boot 4 test annotations moved house</h3>
+<p>Because test auto-configuration is modular now, the annotations live in technology-specific packages. Your IDE's "optimize imports" will find most of them once the right test starters are in the pom. Here's the map:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Annotation</th><th>Boot 4 package</th><th>Comes from</th></tr></thead>
+  <tbody>
+    <tr><td><code>@WebMvcTest</code></td><td><code>org.springframework.boot.webmvc.test.autoconfigure</code></td><td>spring-boot-starter-webmvc-test</td></tr>
+    <tr><td><code>@DataJpaTest</code></td><td><code>org.springframework.boot.data.jpa.test.autoconfigure</code></td><td>spring-boot-starter-data-jpa-test</td></tr>
+    <tr><td><code>TestEntityManager</code></td><td><code>org.springframework.boot.jpa.test.autoconfigure</code></td><td>(same)</td></tr>
+    <tr><td><code>@AutoConfigureTestDatabase</code></td><td><code>org.springframework.boot.jdbc.test.autoconfigure</code></td><td>(same)</td></tr>
+    <tr><td><code>@AutoConfigureRestTestClient</code></td><td><code>org.springframework.boot.resttestclient.autoconfigure</code></td><td>spring-boot-starter-webmvc-test</td></tr>
+    <tr><td><code>@JsonTest</code></td><td>unchanged</td><td>needs spring-boot-starter-jackson-test for Jackson 3</td></tr>
+    <tr><td><code>@MockBean</code> / <code>@SpyBean</code></td><td><strong>removed</strong>: use <code>@MockitoBean</code> / <code>@MockitoSpyBean</code></td><td>spring-test (<code>org.springframework.test.context.bean.override.mockito</code>)</td></tr>
+  </tbody>
+</table>
+</div>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerRepositoryTest.java (import diff)</figcaption>
+<pre><code class="language-java">// before
+import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
+import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
+// after
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;</code></pre></figure>
+<p>One more thing in the same family: <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code> no longer auto-configures an HTTP client for you. You opt in with <code>@AutoConfigureRestTestClient</code>. We swapped WebTestClient (which needs WebFlux and Reactor) for <strong>RestTestClient</strong>, new in Spring Framework 7: blocking, servlet-friendly, same fluent <code>expectStatus()</code> style. <a href="04-backend-testing.html">Chapter 4</a> uses it a lot.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>After swapping the test starters, open <code>CustomerRepositoryTest</code> and press <kbd>]</kbd><kbd>d</kbd>: each red import is a diagnostic</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on an unresolved <code>DataJpaTest</code> offers the import from the new package; pick it and move on</li>
+  <li>For many files at once, <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> opens the Trouble list of every diagnostic in the workspace, so you can work through them top to bottom</li>
+  <li>For Jackson 3 in <code>CustomerEventOutbox</code>, a substitution does the package move: <code>:%s/com.fasterxml.jackson.databind/tools.jackson.databind/gc</code> (the <code>c</code> asks before each change, so annotations stay put)</li>
+</ul></div>
+
+<h3>4 · Testcontainers 2 renamed things</h3>
+<ul>
+  <li>Artifacts: <code>junit-jupiter</code> → <code>testcontainers-junit-jupiter</code>, <code>postgresql</code> → <code>testcontainers-postgresql</code>, new <code>testcontainers-kafka</code>. Versions come from the Boot BOM.</li>
+  <li>Package: <code>org.testcontainers.containers.PostgreSQLContainer&lt;?&gt;</code> → <code>org.testcontainers.postgresql.PostgreSQLContainer</code>, without the weird generic self-type.</li>
+  <li><code>@ServiceConnection</code> replaces the <code>@DynamicPropertySource</code> boilerplate.</li>
+</ul>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractTestcontainers.java (before → after, trimmed)</figcaption>
+<pre><code class="language-java">// before (Testcontainers 1.17, a new container per test class)
+@Testcontainers
+public abstract class AbstractTestcontainers {
+    @Container
+    protected static final PostgreSQLContainer&lt;?&gt; postgreSQLContainer =
+            new PostgreSQLContainer&lt;&gt;("postgres:latest")
+                    .withDatabaseName("amigoscode-dao-unit-test")
+                    .withUsername("amigoscode")
+                    .withPassword("password");
+
+    @DynamicPropertySource
+    private static void registerDataSourceProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", postgreSQLContainer::getJdbcUrl);
+        registry.add("spring.datasource.username", postgreSQLContainer::getUsername);
+        // ... password
+    }
+}
+
+// after (Testcontainers 2, one shared container for the whole test JVM)
+public abstract class AbstractTestcontainers {
+
+    @ServiceConnection
+    protected static final PostgreSQLContainer postgreSQLContainer = SharedContainers.POSTGRES;
+
+    protected static final Faker FAKER = new Faker();
+    // ...
+}</code></pre></figure>
+<p>Also note <code>postgres:latest</code> became a pinned <code>postgres:19.0-alpine</code>. "latest" in a test means your tests can change behaviour on a random Tuesday when someone publishes a new image. Pin it. The shared containers and the tmpfs trick from <a href="01-setup.html">Chapter 1</a> get their full treatment in <a href="04-backend-testing.html">Chapter 4</a>.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: shaded classes are gone</p>
+  <p>The old integration test imported <code>org.testcontainers.shaded...Files</code> and a shaded docker-java class to read an image file. Testcontainers 2 doesn't expose those. Never import from a library's <code>shaded</code> package: it's their internal copy, not an API. We switched to Spring's <code>Resource.getContentAsByteArray()</code>.</p>
+</div>
+
+<h3>5 · Jackson 3: new package, saner defaults</h3>
+<p>Boot 4 uses Jackson 3. The core classes moved from <code>com.fasterxml.jackson</code> to <code>tools.jackson</code>. The annotations (<code>@JsonProperty</code> and friends) stayed in <code>com.fasterxml.jackson.annotation</code>, so your DTOs don't change. Here's where it shows up in our code:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/event/CustomerEventOutbox.java (excerpt)</figcaption>
+<pre><code class="language-java">import tools.jackson.databind.json.JsonMapper;
+
+@Component
+public class CustomerEventOutbox {
+    // ...
+    public void append(CustomerEvent event) {
+        outboxRepository.insert(new OutboxMessage(
+                event.eventId(),
+                AGGREGATE_TYPE,
+                String.valueOf(event.customerId()),   // becomes the Kafka record key
+                event.type().name(),
+                jsonMapper.writeValueAsString(event)  // Jackson 3: unchecked JacksonException
+        ));
+    }
+}</code></pre></figure>
+<p>Things you'll notice:</p>
+<ul>
+  <li><code>writeValueAsString</code> throws the <em>unchecked</em> <code>JacksonException</code>. No more <code>throws JsonProcessingException</code> clutter.</li>
+  <li><code>WRITE_DATES_AS_TIMESTAMPS</code> is off by default, so an <code>Instant</code> serialises as <code>"2026-01-15T10:15:30Z"</code>, not a number. That's what our Kafka contract needs, with zero config.</li>
+  <li>On <code>JsonNode</code>: <code>asText()</code> → <code>asString()</code>, <code>isTextual()</code> → <code>isString()</code>, <code>fieldNames()</code> → <code>propertyNames()</code>.</li>
+  <li>jjwt-jackson still uses Jackson 2. Both live on the classpath without a fight, because the packages differ. That's exactly why Jackson changed the package name.</li>
+</ul>
+
+<h3>6 · Hibernate 7: less config is more</h3>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (diff, spring.jpa)</figcaption>
+<pre><code class="language-yaml">  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+-       dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: true
+-   show-sql: true
++   show-sql: false
++   open-in-view: false</code></pre></figure>
+<ul>
+  <li>The dialect is detected from the JDBC connection, and setting it explicitly is deprecated. Delete it.</li>
+  <li><code>open-in-view: false</code> turns off "Open Session in View", which keeps a database connection open for the whole HTTP request so lazy loading works in the view layer. It's a known performance trap, and Boot warns about it at startup. We map to DTOs inside the service, so we don't need it.</li>
+  <li><code>show-sql: false</code> keeps the test logs readable. Turn it on when you're debugging a query.</li>
+</ul>
+
+<h3>7 · Mockito becomes a -javaagent</h3>
+<p>Mockito's inline mock maker (the one that can mock final classes) works by attaching a Java agent at runtime. Since JDK 21, attaching agents dynamically prints a big warning, and a future JDK will block it by default (that's JEP 451, "prepare to disallow dynamic loading of agents"). The fix is to load Mockito as an agent at JVM startup, which is the officially supported way:</p>
+<figure class="code"><figcaption>backend/pom.xml (excerpt)</figcaption>
+<pre><code class="language-xml">&lt;plugin&gt;
+    &lt;!-- exposes ${org.mockito:mockito-core:jar} so we can attach Mockito as a
+         -javaagent (JDK 21+ warns about / will block dynamically loaded agents) --&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-dependency-plugin&lt;/artifactId&gt;
+    &lt;executions&gt;
+        &lt;execution&gt;
+            &lt;goals&gt;
+                &lt;goal&gt;properties&lt;/goal&gt;
+            &lt;/goals&gt;
+        &lt;/execution&gt;
+    &lt;/executions&gt;
+&lt;/plugin&gt;
+&lt;plugin&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+        &lt;!-- excludes for *IT.java omitted --&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre></figure>
+<p>The <code>properties</code> goal turns every dependency into a property holding its jar path, so <code>${org.mockito:mockito-core:jar}</code> points at the exact Mockito version the Boot BOM chose. <code>@{argLine}</code> (with an <code>@</code>, evaluated late) keeps JaCoCo's own agent in the line. And the empty <code>&lt;argLine/&gt;</code> in <code>&lt;properties&gt;</code> makes sure that expression still resolves if JaCoCo is skipped.</p>
+
+<h3>8 · A 500 that should have been a 409</h3>
+<p>Not a version problem, a plain bug, and the new tests caught it. <code>DuplicateResourceException</code> is annotated <code>@ResponseStatus(CONFLICT)</code>, so registering the same email twice should give a 409. It gave a 500. Why?</p>
+<p>Because <code>DefaultExceptionHandler</code> has a catch-all <code>@ExceptionHandler(Exception.class)</code>. A matching <code>@ExceptionHandler</code> always wins over <code>@ResponseStatus</code> on the exception class, and <code>Exception</code> matches everything. The annotation never got a say. The fix is an explicit handler, which also covers optimistic-locking failures (<a href="05-transactions.html">Chapter 5</a>):</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (added)</figcaption>
+<pre><code class="language-java">/**
+ * Optimistic locking: someone else updated the row since we read it
+ * (version mismatch). ...
+ * DuplicateResourceException is also a conflict; without this handler the
+ * catch-all below would turn it into a 500.
+ */
+@ExceptionHandler({OptimisticLockingFailureException.class, DuplicateResourceException.class})
+public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
+                                               HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e instanceof OptimisticLockingFailureException
+                    ? "customer was modified concurrently, please reload and retry"
+                    : e.getMessage(),
+            HttpStatus.CONFLICT.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
+}</code></pre></figure>
+<p>And a journey test pins it down for good:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void registeringTheSameEmailTwiceIsAConflict() {
+    CustomerRegistrationRequest request = randomRegistrationRequest();
+    register(request);
+
+    restTestClient.post()
+            .uri(CUSTOMER_PATH)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(request)
+            .exchange()
+            .expectStatus()
+            .isEqualTo(409);
+}</code></pre></figure>
+<div class="callout human">
+  <p class="t">Upgrades find old bugs</p>
+  <p>This is a nice side effect of upgrading properly: you end up writing tests to prove the upgrade didn't break anything, and those tests find things that were broken all along. Budget a little time for that. It's some of the most valuable work in the whole upgrade.</p>
+</div>
+
+<h3>9 · Small stuff that came along</h3>
+<ul>
+  <li><strong>No field injection.</strong> ArchUnit (<a href="04-backend-testing.html">Chapter 4</a>) flagged <code>@Value</code> on fields in <code>S3Config</code> and <code>CorsConfig</code>. They're now <code>@Bean</code> method parameters. Bonus: <code>@Value("${cors.allowed-origins}") List&lt;String&gt;</code> splits comma-separated values by itself, so the old SpEL <code>#{'${...}'.split(',')}</code> is gone.</li>
+  <li><strong><code>StringUtils.isBlank</code> → <code>String.isBlank()</code>.</strong> commons-lang3 only came in transitively through javafaker. When javafaker left, so did it. The JDK has had <code>isBlank()</code> since 11.</li>
+  <li><strong><code>.collect(Collectors.toList())</code> → <code>.toList()</code></strong> (Java 16+), and <code>Customer.toString()</code> no longer prints the password hash.</li>
+  <li><strong>CI</strong> moved to <code>actions/setup-java@v4</code> with Temurin 25, and the <code>services: postgres</code> block is gone because Testcontainers starts what the tests need. <a href="20-cicd-next.html">Chapter 20</a> covers the workflows.</li>
+</ul>
+
+<h2 id="fake-s3">A quick look at FakeS3</h2>
+<p>Profile pictures go to S3 in production. On your laptop, you don't want an AWS account just to run the app. So <code>S3Config</code> picks an implementation at startup:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/s3/S3Config.java</figcaption>
+<pre><code class="language-java">@Configuration
+public class S3Config {
+
+    // @Value on @Bean method parameters instead of fields: no field injection
+    @Bean
+    public S3Client s3Client(@Value("${aws.region}") String awsRegion,
+                             @Value("${aws.s3.mock}") boolean mock) {
+        if (mock) {
+            return new FakeS3();
+        }
+        // Builder pattern (AWS SDK v2)
+        return S3Client.builder()
+                .region(Region.of(awsRegion))
+                .build();
+    }
+
+}</code></pre></figure>
+<p><code>aws.s3.mock</code> is <code>true</code> in the default <code>application.yml</code>. <code>FakeS3</code> implements the AWS SDK's own <code>S3Client</code> interface, but <code>putObject</code> writes a file under <code>~/.amigoscode/s3/&lt;bucket&gt;/&lt;key&gt;</code> and <code>getObject</code> reads it back. The rest of the app (<code>S3Service</code>, the controller) has no idea it isn't talking to AWS.</p>
+<p>That's a <strong>Fake</strong> in testing vocabulary (a working, simplified implementation, as opposed to a mock that just records calls), and it doubles as an <strong>Adapter</strong>: it adapts the <code>S3Client</code> interface to your local filesystem. It came through the upgrade untouched, because the AWS SDK v2 interface didn't change. In <a href="15-terraform-localstack.html">Chapter 15</a> we replace it with LocalStack, which speaks the real S3 protocol.</p>
+
+<h2 id="java25">Java 25 features worth using here</h2>
+<p>Upgrading the JVM is only half the fun. The other half is the language. Here's what's already in the code, and what's worth trying.</p>
+
+<h3>Already here: records, text blocks, formatted strings</h3>
+<p>Records are all over the codebase: request and response DTOs, <code>ApiError</code>, <code>OutboxMessage</code>, and the Kafka event contract:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/event/CustomerEvent.java (trimmed)</figcaption>
+<pre><code class="language-java">public record CustomerEvent(
+        UUID eventId,
+        CustomerEventType type,
+        Integer customerId,
+        String name,
+        String email,
+        Instant occurredAt
+) {
+    /** Static factory: fills in a fresh eventId and the current instant. */
+    public static CustomerEvent of(CustomerEventType type, Integer customerId, String name, String email) {
+        return new CustomerEvent(UUID.randomUUID(), type, customerId, name, email, Instant.now());
+    }
+}</code></pre></figure>
+<p><code>OutboxProperties</code> is a record too, bound to <code>app.outbox.*</code> through its constructor: immutable configuration with no setters. And the JDBC DAO uses text blocks, which make SQL readable again:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (excerpt)</figcaption>
+<pre><code class="language-java">@Override
+public Integer insertCustomer(Customer customer) {
+    // PostgreSQL's RETURNING hands us the generated id in the same round trip
+    var sql = """
+            INSERT INTO customer(name, email, password, age, gender)
+            VALUES (?, ?, ?, ?, ?)
+            RETURNING id
+            """;
+    return jdbcTemplate.queryForObject(
+            sql,
+            Integer.class,
+            customer.getName(),
+            customer.getEmail(),
+            customer.getPassword(),
+            customer.getAge(),
+            customer.getGender().name()
+    );
+}</code></pre></figure>
+<p>(That method used to return <code>void</code>. The outbox needs the new customer's id for the <code>CUSTOMER_REGISTERED</code> event, so it returns the id now: <code>RETURNING id</code> for JDBC, <code>save(c).getId()</code> for JPA.)</p>
+
+<h3>Worth trying: pattern matching in switch</h3>
+<p>The code doesn't use switch patterns yet. But <code>handleConflict</code> above has a spot where they'd fit: it checks the exception type with <code>instanceof</code> in a ternary. As soon as you add a third conflict type, that turns into a chain. Here's how it would look with a pattern switch (Java 21+). This is a suggestion, not what's in the repo:</p>
+<figure class="code"><figcaption>DefaultExceptionHandler.java (idea, not in the repo)</figcaption>
+<pre><code class="language-java">String message = switch (e) {
+    case OptimisticLockingFailureException _ -&gt;
+            "customer was modified concurrently, please reload and retry";
+    case DuplicateResourceException d -&gt; d.getMessage();
+    default -&gt; e.getMessage();
+};</code></pre></figure>
+<p>The <code>_</code> is an unnamed pattern (final in Java 22): "I care about the type, not the variable". If you ever make the exceptions a <code>sealed</code> hierarchy, the compiler can even check that you've handled every case and drop the <code>default</code>.</p>
+
+<h3>New in 25, good to know</h3>
+<ul>
+  <li><strong>Flexible constructor bodies</strong> (JEP 513): you can run statements before <code>super(...)</code>, for example to validate an argument before passing it up. Handy for exception classes like <code>DuplicateResourceException</code>.</li>
+  <li><strong>Compact source files and instance main methods</strong> (JEP 512): <code>void main() { IO.println("hi"); }</code> is a complete program. Lovely for quick experiments, not something for our services.</li>
+  <li><strong>Scoped values</strong> (JEP 506): a safer, cheaper alternative to <code>ThreadLocal</code> for passing context, designed with virtual threads in mind.</li>
+  <li><strong>Compact object headers</strong> (JEP 519): <code>-XX:+UseCompactObjectHeaders</code> shrinks every object header, often cutting heap use noticeably. A free experiment for the container's JVM flags.</li>
+</ul>
+
+<h3>Virtual threads: not on yet, and here's the honest discussion</h3>
+<p>Check <code>application.yml</code> and you won't find <code>spring.threads.virtual.enabled</code>. The app runs on classic platform threads. Let's talk about whether it should change.</p>
+<div class="callout theory">
+  <p class="t">Theory: what virtual threads change</p>
+  <p>Tomcat serves each request on a thread. A platform thread is an OS thread: about a megabyte of stack, expensive to create, so Tomcat keeps a pool (200 by default). When a request waits on Postgres or S3, its thread just sits there, blocked. Under heavy load, all 200 can be waiting, and request 201 queues up even though the CPU is idle.</p>
+  <p>A virtual thread (final since Java 21) is a lightweight thread managed by the JVM. When it blocks on I/O, the JVM unmounts it from its carrier OS thread, and that carrier runs another virtual thread in the meantime. You can have hundreds of thousands. Your code stays plain blocking code: no reactive types, no callbacks. Java 24 also removed the biggest early gotcha (JEP 491): <code>synchronized</code> blocks no longer pin a virtual thread to its carrier, so on Java 25 old libraries behave much better.</p>
+</div>
+<p>In Spring Boot, it's one line:</p>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (change, if you choose to)</figcaption>
+<pre><code class="language-yaml">spring:
+  threads:
+    virtual:
+      enabled: true</code></pre></figure>
+<p>That switches Tomcat's request handling to virtual threads, and also Spring's auto-configured task executor and scheduler, so our <code>@Scheduled</code> outbox relay would run on one too. So should we? My honest take for <em>this</em> app:</p>
+<ul>
+  <li><strong>It won't make it faster</strong> under normal load. Most requests are short database calls, and the real limit is the connection pool: HikariCP gives you 10 connections by default. A million virtual threads still queue for ten connections.</li>
+  <li><strong>It does make it more robust</strong> under spikes or slow dependencies. If S3 takes five seconds to answer, platform threads pile up and the whole API stalls. Virtual threads just wait.</li>
+  <li><strong>The risk is low</strong> on Java 25. Things to watch: anything that caches expensive objects in <code>ThreadLocal</code> (with one virtual thread per request, nothing is reused), and code that relied on the pool size as an accidental rate limiter.</li>
+</ul>
+<p>I'd turn it on, load-test, and watch the Hikari metrics. Which, conveniently, is the first mission.</p>
+
+<h2 id="checkpoint">Prove it: run the tests</h2>
+<p>The full proof is <code>mvn -B verify</code> in <code>backend/</code>. It needs Docker for Testcontainers. When it was run for this course it reported 80 surefire tests and 14 failsafe integration tests, 94 in total, with no failures and nothing skipped. (That was at this point in the course; the finished repo, with every later chapter's tests, reports 87 + 14 = 101.) Your first check, though, can be faster and doesn't need Docker at all: the JWT tests, the service unit tests and the architecture rules.</p>
+<div class="checkpoint">
+  <p class="t">Checkpoint: the Docker-free tests are green</p>
+  <p>These three classes cover the jjwt migration (including the HS256 pin), the service logic with Mockito running as a javaagent, and the ArchUnit rules that drove the field-injection clean-up. This is real output from this branch.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B -ntp test -Dtest='JWTUtilTest,CustomerServiceTest,ArchitectureTest'</code></pre></figure>
+  <figure class="code"><figcaption>Output (trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.621 s -- in com.amigoscode.jwt.JWTUtilTest
+[INFO] Tests run: 20, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.839 s -- in com.amigoscode.customer.CustomerServiceTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.699 s -- in com.amigoscode.architecture.ArchitectureTest
+[INFO] Tests run: 32, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS</code></pre></figure>
+  <p>You'll also see two <code>[WARNING] Could not transfer metadata ... HTTP Status: 401</code> lines about <code>flyway-community-db-support</code> and <code>MavenFeed</code>. They come from repositories declared in Flyway's own pom, and they're harmless. Then, with Docker running, go for the full thing: <code>mvn -B verify</code>. The coverage report lands in <code>target/site/jacoco/index.html</code>.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal; run the <code>mvn -B -ntp test -Dtest=...</code> line there, and <kbd>Ctrl</kbd>+<kbd>/</kbd> again hides it while Maven keeps going</li>
+  <li>Want to watch the build next to the code? <kbd>Space</kbd><kbd>|</kbd> splits vertically, then <code>:term</code> in the new window; <kbd>Esc</kbd><kbd>Esc</kbd> leaves terminal-insert so you can scroll with <kbd>Ctrl</kbd>+<kbd>u</kbd></li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> move between the code and the terminal window</li>
+  <li>From any test file, <kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs all test files through neotest and <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> shows the pass/fail tree</li>
+</ul></div>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">Mission 1: turn on virtual threads and prove it</p>
+  <p>Enable virtual threads and write an integration test that <em>proves</em> a request is handled on a virtual thread. "I set the property" isn't proof. A test that fails without it is.</p>
+  <details><summary>Hint</summary>
+  <p>MockMvc and <code>@WebMvcTest</code> don't use Tomcat (the request runs on the test thread), so you need a real server: extend <code>AbstractIntegrationTest</code>. Register a tiny test-only controller that returns <code>Thread.currentThread().isVirtual()</code>. Every path except a few needs a JWT, and the JWT filter loads the user from the database, so register a real customer first and use the token from the response header. Use <code>@TestPropertySource</code> to set the property only for this class while you experiment.</p>
+  </details>
+  <details><summary>Solution</summary>
+  <pre><code class="language-java">package com.amigoscode.journey;
+
+import com.amigoscode.AbstractIntegrationTest;
+import com.amigoscode.customer.CustomerRegistrationRequest;
+import com.amigoscode.customer.Gender;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Map;
+import java.util.UUID;
+
+import static org.springframework.http.HttpHeaders.AUTHORIZATION;
+
+@TestPropertySource(properties = "spring.threads.virtual.enabled=true")
+class VirtualThreadsIT extends AbstractIntegrationTest {
+
+    @RestController
+    static class ThreadProbe {
+        @GetMapping("/api/v1/thread-probe")
+        Map&lt;String, Object&gt; probe() {
+            Thread t = Thread.currentThread();
+            return Map.of("virtual", t.isVirtual(), "thread", t.toString());
+        }
+    }
+
+    @TestConfiguration
+    static class ProbeConfig {
+        @Bean
+        ThreadProbe threadProbe() {
+            return new ThreadProbe();
+        }
+    }
+
+    @Test
+    void requestsAreServedOnVirtualThreads() {
+        var request = new CustomerRegistrationRequest(
+                "Vera Virtual", "vera-" + UUID.randomUUID() + "@amigoscode.com",
+                "password", 30, Gender.FEMALE);
+
+        String token = restTestClient.post().uri("/api/v1/customers")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(request)
+                .exchange()
+                .expectStatus().isOk()
+                .returnResult()
+                .getResponseHeaders()
+                .getFirst(AUTHORIZATION);
+
+        restTestClient.get().uri("/api/v1/thread-probe")
+                .header(AUTHORIZATION, "Bearer " + token)
+                .exchange()
+                .expectStatus().isOk()
+                .expectBody()
+                .jsonPath("$.virtual").isEqualTo(true);
+    }
+}</code></pre>
+  <p>Run it with <code>mvn -B verify -Dit.test=VirtualThreadsIT</code>. Then delete the <code>@TestPropertySource</code> line and watch it fail with <code>false</code>: that's your proof the test means something. Nested classes inside a test class are picked up only for that test, so the probe never ships. Once you're convinced, move the property into <code>application.yml</code> and drop the annotation. A different property set means a separate Spring context, so keeping it per-class slows the suite a little.</p>
+  <p>For the quick-and-dirty version, add a log line to <code>PingPongController</code>, <code>curl localhost:8080/ping</code>, and look for a thread name starting with <code>VirtualThread[#…]</code> in the log.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: add a Security 7 rule, test first</p>
+  <p>Product says only admins may delete customers. Add a rule so <code>DELETE /api/v1/customers/{id}</code> requires the <code>ADMIN</code> role, while every other authenticated call keeps working for normal users (who have <code>ROLE_USER</code>). Write the tests first in <code>CustomerControllerTest</code>, which is a <code>@WebMvcTest</code> that imports the real security config.</p>
+  <details><summary>Hint</summary>
+  <p>Order matters in <code>authorizeHttpRequests</code>: rules are checked top to bottom and the first match wins, so your rule must come before <code>anyRequest()</code>. <code>hasRole("ADMIN")</code> checks for the authority <code>ROLE_ADMIN</code>. <code>@WithMockUser</code> gives you a user with role <code>USER</code> by default, and <code>@WithMockUser(roles = "ADMIN")</code> an admin.</p>
+  </details>
+  <details><summary>Solution</summary>
+  <pre><code class="language-java">// SecurityFilterChainConfig: inside authorizeHttpRequests(auth -&gt; auth ...), before anyRequest()
+.requestMatchers(HttpMethod.DELETE, "/api/v1/customers/**")
+.hasRole("ADMIN")
+
+// CustomerControllerTest
+@Test
+@WithMockUser // ROLE_USER
+void normalUsersCannotDeleteCustomers() {
+    assertThat(mvc.delete().uri("/api/v1/customers/1")).hasStatus(403);
+    verify(customerService, never()).deleteCustomerById(1);
+}
+
+@Test
+@WithMockUser(roles = "ADMIN")
+void adminsCanDeleteCustomers() {
+    assertThat(mvc.delete().uri("/api/v1/customers/1")).hasStatusOk();
+    verify(customerService).deleteCustomerById(1);
+}</code></pre>
+  <p>(Add <code>import static org.mockito.Mockito.never;</code>.) The 403 comes from Spring Security's <code>ExceptionTranslationFilter</code>, before the request ever reaches the controller, so the mocked service is never called. Now run <code>mvn -B verify</code>: <code>CustomerIT.canDeleteCustomer</code> and <code>CustomerOutboxKafkaIT</code> go red, because their normal users delete customers. That's the suite doing its job. A rule change is a behaviour change, and you have to decide what those tests should now say. Also, the React and Angular apps both have a delete button for every user, and they'll now get a 403. In a real team you'd ship the UI change in the same PR. And to give someone the role, <code>Customer.getAuthorities()</code> currently hard-codes <code>ROLE_USER</code>, so roles would need a column. That's a nice Flyway migration exercise for after <a href="06-sql-workout.html">Chapter 6</a>.</p>
+  </details>
+</div>
+
+<div class="callout human">
+  <p class="t">What you just did</p>
+  <p>You moved two LTS versions of Java and a major version of Spring in steps small enough that every failure had one obvious cause. You also learned something that matters more than any of the specific fixes: when two services share a token, the algorithm is part of the contract. Next chapter, we step back and talk about how to think about tests before we write a lot more of them.</p>
+</div>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Dashboard provider (Chapter 16): Grafana loads every JSON file in `path` at startup and
+# re-reads it every 30s. Mounted next to otel-lgtm's own providers (RED + JVM dashboards).
+apiVersion: 1
+
+providers:
+  - name: "Full Stack Professional"
+    folder: "Full Stack Professional"
+    type: file
+    disableDeletion: true        # it's code: change the JSON in git, not in the UI
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /otel-lgtm/fsp-dashboards
+      foldersFromFilesStructure: false

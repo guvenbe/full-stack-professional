@@ -1,0 +1,15 @@
+# Contact point (Chapter 16): where notifications go. A local echo server stands in for
+# Slack/PagerDuty/e-mail so you can SEE the payload Grafana sends:
+#   docker compose -p fsp-obs logs -f alert-webhook
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: local-webhook
+    receivers:
+      - uid: fsp-local-webhook
+        type: webhook
+        settings:
+          url: http://alert-webhook:8080/grafana-alerts
+          httpMethod: POST
+        disableResolveMessage: false   # also tell us when the alert recovers

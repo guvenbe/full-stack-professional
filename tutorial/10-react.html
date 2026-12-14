@@ -1,0 +1,1544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 10: React 19 and Chakra UI 3 · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Upgrading the Amigoscode React frontend from React 18, Chakra UI 2, react-router 6 and Vite 4 to React 19, Chakra UI 3, react-router 8 and Vite 8 on Node 24, including the bugs fixed along the way. Then building the Activity page step by step: a notification client, a polling custom hook, a type lookup table and a Chakra timeline, with the design patterns behind each piece.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 10</p>
+    <h1>React 19, Chakra UI 3, and a page that watches Kafka for you</h1>
+    <p class="lede">We drag a 2023 React app into 2026 without breaking it, learn why Chakra 3 is a rewrite and not a version bump, squash four sneaky bugs, and then build a live Activity feed that polls the notification service every five seconds.</p>
+    <div class="meta"><span>~60 min</span><span>React 19.3</span><span>Chakra UI 3.38</span><span>react-router 8.5</span><span>Vite 8.4</span><span>Node 24</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The Activity page calls useNotifications, which asks the notification service for events every five seconds using the JWT, and renders them as a coloured timeline.">
+      <defs>
+        <marker id="c10h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="c10h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="20" width="200" height="290" rx="14" fill="rgb(255 255 255 / .35)"/>
+        <rect x="320" y="40" width="186" height="96" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="320" y="200" width="186" height="96" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M60 92V280"/>
+        <circle cx="60" cy="110" r="11" fill="rgb(255 255 255 / .6)"/>
+        <circle cx="60" cy="170" r="11" fill="rgb(255 255 255 / .6)"/>
+        <circle cx="60" cy="230" r="11" fill="rgb(255 255 255 / .6)"/>
+        <path d="M84 104H190M84 116H160M84 164H190M84 176H150M84 224H190M84 236H170" stroke-width="3" stroke-linecap="round" opacity=".55"/>
+        <path d="M214 120C260 120 270 88 316 88" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#c10h-b)"/>
+        <path d="M413 136V196" marker-end="url(#c10h-a)"/>
+        <path d="M320 260C270 260 262 210 218 210" stroke="#ff7a1a" stroke-width="2.6" stroke-dasharray="6 4" marker-end="url(#c10h-b)"/>
+      </g>
+      <g font-family="Inter,sans-serif" font-size="12" font-weight="700" text-anchor="middle">
+        <text x="60" y="114" fill="#2f8a4a">+</text><text x="60" y="174" fill="#2a6fd6">✎</text><text x="60" y="234" fill="#c43c3c">×</text>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="114" y="50">Activity page</text>
+        <text x="413" y="80">useNotifications</text>
+        <text x="413" y="240">notification-service</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="114" y="70">Chakra Timeline</text>
+        <text x="413" y="100">setInterval · 5 s</text>
+        <text x="413" y="118">pause · resume</text>
+        <text x="413" y="260">:8081 · JWT checked</text>
+        <text x="413" y="278">GET /api/v1/notifications</text>
+        <text x="266" y="80">poll</text>
+        <text x="270" y="282">events, newest first</text>
+        <text x="452" y="170">Bearer JWT</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Three upgrades wearing one trench coat</h2>
+<p>On paper this chapter is "bump React from 18 to 19". In practice it's three different upgrades that happen to live in the same <code>package.json</code>:</p>
+<ul>
+  <li><strong>React 19</strong> itself, which barely hurts. Our code mostly just keeps working.</li>
+  <li><strong>The toolchain</strong>: Node 24, Vite 8 (now bundling with Rolldown), react-router 8, jwt-decode 4. A few import lines change; one of them crashes at runtime if you miss it.</li>
+  <li><strong>Chakra UI 3</strong>, which is a rewrite. Nearly every component file in <code>frontend/react/src</code> changed because of it.</li>
+</ul>
+<p>Here's what moved. The "after" column is exactly what's in <code>frontend/react/package.json</code> on our branch, and <code>npm outdated</code> comes back empty: everything is on its npm <code>latest</code>.</p>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Package</th><th>Before</th><th>After</th><th>What it means for us</th></tr></thead>
+  <tbody>
+    <tr><td>Node (local, CI, Docker)</td><td>19 (Docker only)</td><td><b>24</b></td><td><code>.nvmrc</code>, <code>engines</code>, <code>node:24-alpine</code></td></tr>
+    <tr><td>react / react-dom</td><td>^18.2.0</td><td><b>^19.3.1</b></td><td><code>createRoot</code> import, <code>&lt;Context&gt;</code> as provider</td></tr>
+    <tr><td>@chakra-ui/react</td><td>^2.4.6</td><td><b>^3.38.0</b></td><td>The big one: compound components, recipes, toaster</td></tr>
+    <tr><td>@emotion/react</td><td>^11.10.5</td><td>^11.14.0</td><td>Still a peer dependency of Chakra 3</td></tr>
+    <tr><td>@emotion/styled, framer-motion</td><td>^11 · ^8.2.4</td><td><i>removed</i></td><td>Chakra 3 animates with CSS</td></tr>
+    <tr><td>@chakra-ui/toast</td><td>imported, never declared</td><td><i>gone</i></td><td>Replaced by <code>createToaster</code></td></tr>
+    <tr><td>react-router-dom</td><td>^6.8.0</td><td><b>react-router ^8.5.4</b></td><td><code>react-router-dom</code> no longer exists in v8</td></tr>
+    <tr><td>jwt-decode</td><td>^3.1.2</td><td><b>^4.0.0</b></td><td>Named export; throws on garbage</td></tr>
+    <tr><td>vite · @vitejs/plugin-react</td><td>^4.0.0 · ^3.0.0</td><td><b>^8.4.2</b> · ^6.3.1</td><td>Rolldown bundler, new chunking config</td></tr>
+    <tr><td>axios · formik · yup</td><td>^1.2.2 · ^2.2.9 · ^0.32.11</td><td>^1.22.0 · ^2.4.9 · ^1.7.1</td><td>No code changes needed for our schemas</td></tr>
+    <tr><td>react-dropzone · react-icons</td><td>^14.2.3 · ^4.7.1</td><td>^20.2.2 · ^5.7.0</td><td><code>useDropzone</code> API unchanged</td></tr>
+    <tr><td>@types/react, @types/react-dom</td><td>^18</td><td><i>removed</i></td><td>It's a plain JS project</td></tr>
+    <tr><td>Test tooling</td><td>none</td><td>Vitest 5.1, Testing Library, MSW 3, jsdom 31, Playwright 1.66</td><td>That's all of <a href="11-react-testing.html">Chapter 11</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>An upgrade strategy that doesn't end in tears</h3>
+<p>The tempting move is <code>npx npm-check-updates -u &amp;&amp; npm i</code> and then staring at 300 errors. Don't. When one bump is a rewrite, you want to isolate it so that when something breaks, you know <em>which</em> bump broke it. The order that worked here:</p>
+<ol class="steps">
+  <li><h4>Runtime first</h4><p>Node 24 and Vite 8. If <code>npm run dev</code> and <code>npm run build</code> work with the old app code, your foundation is solid.</p></li>
+  <li><h4>The cheap library bumps</h4><p>React 19, react-router, jwt-decode, axios, formik, yup. Each is a handful of lines. Click through the app after each one.</p></li>
+  <li><h4>Chakra last, one screen at a time</h4><p>Start with the provider and toasts (everything depends on them), then shared form fields, then each page. Don't move on until the screen renders and works.</p></li>
+  <li><h4>Write tests as you go</h4><p>Once a screen works, pin it down with a Testing Library test, so the next screen's changes can't quietly break it. <a href="11-react-testing.html">Chapter 11</a> shows those tests.</p></li>
+</ol>
+
+<div class="callout human">
+  <p class="t">How I think about "big bang" upgrades</p>
+  <p>Every upgrade has two costs: the work, and the confusion. Doing everything at once doesn't save work. It just stacks all the confusion into one afternoon where every error could have five causes. Small steps feel slower and are almost always faster.</p>
+</div>
+
+<h2 id="node-vite">Node 24, .nvmrc and Vite 8</h2>
+<p>The React app used to run on whatever Node you had, plus <code>node:19-alpine</code> in Docker (19 was never an LTS release, by the way). Now one tiny file decides the Node version for everyone:</p>
+<figure class="code"><figcaption>frontend/react/.nvmrc</figcaption>
+<pre><code class="language-bash">24</code></pre></figure>
+<p>That's the whole file. <code>nvm use</code> (or fnm, or Volta) reads it locally, and CI reads it too, so local, CI and Docker can't drift apart:</p>
+<figure class="code"><figcaption>.github/workflows/frontend-react-ci.yml (trimmed)</figcaption>
+<pre><code class="language-yaml">      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci</code></pre></figure>
+<p>And <code>package.json</code> declares it, so npm warns anyone on an older Node:</p>
+<figure class="code"><figcaption>frontend/react/package.json (trimmed)</figcaption>
+<pre><code class="language-json">  "engines": {
+    "node": "&gt;=24",
+    "npm": "&gt;=11"
+  }</code></pre></figure>
+<p>Why 24 and not "whatever works"? react-router 8 needs at least Node 22.22, jsdom 31 needs 22.22.2 or newer, and the Angular side (<a href="12-angular.html">Chapter 12</a>) needs Node 24 anyway. One Node for the whole repo is one less thing to think about.</p>
+
+<div class="callout warn">
+  <p class="t">Gotcha: <code>npm i</code> in Docker</p>
+  <p>The old Dockerfile ran <code>npm i</code>, which can quietly resolve different versions than your lockfile. It's now <code>npm ci</code>: it installs exactly what <code>package-lock.json</code> says, or fails. Builds you can reproduce are builds you can debug.</p>
+</div>
+
+<h3>Vite 8 and Rolldown</h3>
+<p>Vite 8 bundles production builds with <strong>Rolldown</strong>, a Rust bundler that replaces the old esbuild-plus-Rollup combination. For a small app you mostly notice it's fast. The one thing we did notice was a warning: the whole app came out as a single 930 kB chunk. The fix is to tell Rolldown how to split vendor code:</p>
+<figure class="code"><figcaption>frontend/react/vite.config.js (build section)</figcaption>
+<pre><code class="language-javascript">    build: {
+        // Vite 8 bundles with Rolldown: split vendor code so no chunk exceeds 500 kB
+        rolldownOptions: {
+            output: {
+                codeSplitting: {
+                    groups: [
+                        { name: 'chakra', test: /node_modules[\\/](@chakra-ui|@ark-ui|@zag-js|@emotion|@pandacss)/ },
+                        { name: 'vendor', test: /node_modules/ },
+                    ],
+                },
+            },
+        },
+    },</code></pre></figure>
+<p>Groups are checked in order, so Chakra and friends land in <code>chakra</code>, every other dependency in <code>vendor</code>, and our own code stays small. That pays off for users too: when we change a page, browsers re-download 24 kB of app code instead of the whole thing.</p>
+<div class="checkpoint">
+  <p class="t">Checkpoint: build it</p>
+  <p>From <code>frontend/react</code> with Node 24 on your path. This is the output I got:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ npm run build
+vite v8.4.2 building client environment for production...
+transforming...
+✓ 2273 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                             0.62 kB │ gzip:   0.34 kB
+dist/assets/rolldown-runtime-BLXQ4ufn.js    0.77 kB │ gzip:   0.44 kB
+dist/assets/index-Bmv7jpVV.js              24.24 kB │ gzip:   7.90 kB
+dist/assets/chakra-CE68j5Wp.js            447.59 kB │ gzip: 122.29 kB
+dist/assets/vendor-BLAa303K.js            463.40 kB │ gzip: 148.11 kB
+
+✓ built in 711ms</code></pre></figure>
+  <p>No chunk-size warning, and three neat chunks. Your hashes will differ.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim: build without leaving the editor</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal at the repo root. Type <code>cd frontend/react &amp;&amp; npm run build</code>, then <kbd>Ctrl</kbd>+<kbd>/</kbd> again to hide it while Rolldown works</li>
+  <li>Bring it back with <kbd>Ctrl</kbd>+<kbd>/</kbd>, press <kbd>Esc</kbd><kbd>Esc</kbd> for normal mode, then <code>/chakra-</code> and <kbd>Enter</kbd> to land on the chunk line</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>vite.config.js</code>, then <code>/codeSplitting</code> to jump to the groups; <kbd>%</kbd> on the <code>[</code> after <code>groups:</code> hops to its closing bracket</li>
+</ul></div>
+
+<h2 id="react-19">React 19: what changed for us, and what's new</h2>
+<p>Good news first: React 19 is a gentle upgrade for an app like ours. Here's everything we had to touch, followed by the new toys worth knowing about.</p>
+
+<h3>The entry point</h3>
+<figure class="code"><figcaption>frontend/react/src/main.jsx (before)</figcaption>
+<pre><code class="language-jsx">import React from 'react'
+import ReactDOM from 'react-dom/client'
+import {ChakraProvider, Text} from '@chakra-ui/react'
+import { createStandaloneToast } from '@chakra-ui/toast'
+import { createBrowserRouter, RouterProvider } from "react-router-dom";
+// ... page imports ...
+const { ToastContainer } = createStandaloneToast();
+
+const router = createBrowserRouter([
+    { path: "/", element: &lt;Login /&gt; },
+    // ... the whole route table inline ...
+])
+
+ReactDOM
+    .createRoot(document.getElementById('root'))
+    .render(
+        &lt;React.StrictMode&gt;
+            &lt;ChakraProvider&gt;
+                &lt;AuthProvider&gt;
+                    &lt;RouterProvider router={router} /&gt;
+                &lt;/AuthProvider&gt;
+                &lt;ToastContainer /&gt;
+            &lt;/ChakraProvider&gt;
+        &lt;/React.StrictMode&gt;,
+    )</code></pre></figure>
+<p>And after:</p>
+<figure class="code"><figcaption>frontend/react/src/main.jsx (after)</figcaption>
+<pre><code class="language-jsx">import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+// react-router v8: RouterProvider comes from "react-router/dom" (it wires up react-dom's flushSync),
+// everything else from "react-router". The react-router-dom package no longer exists.
+import { createBrowserRouter } from "react-router";
+import { RouterProvider } from "react-router/dom";
+import { Provider } from "./components/ui/provider.jsx";
+import AuthProvider from "./components/context/AuthContext.jsx";
+import { routes } from "./routes.jsx";
+import './index.css'
+
+const router = createBrowserRouter(routes);
+
+createRoot(document.getElementById('root')).render(
+    &lt;StrictMode&gt;
+        &lt;Provider&gt;
+            &lt;AuthProvider&gt;
+                &lt;RouterProvider router={router} /&gt;
+            &lt;/AuthProvider&gt;
+        &lt;/Provider&gt;
+    &lt;/StrictMode&gt;,
+)</code></pre></figure>
+<p>Three things changed. <code>createRoot</code> is imported by name from <code>react-dom/client</code> (same API, cleaner import). The route table moved to its own file, <code>routes.jsx</code>, so tests can reuse it. And the Chakra provider plus the toaster are wrapped in our own <code>Provider</code> component, which we'll look at in the Chakra section.</p>
+
+<h3>Context as a provider, and lazy state</h3>
+<p>React 19 lets you render a context directly instead of <code>&lt;AuthContext.Provider&gt;</code>. The old spelling still works; the new one is just shorter. We also replaced a pattern that caused a needless first render:</p>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx (before, trimmed)</figcaption>
+<pre><code class="language-jsx">const [customer, setCustomer] = useState(null);
+
+const setCustomerFromToken = () =&gt; {
+    let token = localStorage.getItem("access_token");
+    if (token) {
+        token = jwtDecode(token);
+        setCustomer({ username: token.sub, roles: token.scopes })
+    }
+}
+useEffect(() =&gt; {
+    setCustomerFromToken()
+}, [])
+
+const login = async (usernameAndPassword) =&gt; {
+    return new Promise((resolve, reject) =&gt; {
+        performLogin(usernameAndPassword).then(res =&gt; {
+            // ... store token, decode, setCustomer ...
+            resolve(res);
+        }).catch(err =&gt; {
+            reject(err);
+        })
+    })
+}</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx (after)</figcaption>
+<pre><code class="language-jsx">import { createContext, useContext, useState } from "react";
+import { login as performLogin } from "../../services/client.js";
+// jwt-decode v4: the default export is gone - use the named export.
+import { jwtDecode } from "jwt-decode";
+
+const AuthContext = createContext({});
+
+const TOKEN_KEY = "access_token";
+
+const customerFromToken = (token) =&gt; {
+    if (!token) return null;
+    try {
+        const decoded = jwtDecode(token);
+        return { username: decoded.sub, roles: decoded.scopes ?? [] };
+    } catch {
+        // a garbage token in localStorage should not crash the app
+        return null;
+    }
+};
+
+const AuthProvider = ({ children }) =&gt; {
+
+    // Lazy initial state: read the token once on first render (no effect + extra render).
+    const [customer, setCustomer] = useState(
+        () =&gt; customerFromToken(localStorage.getItem(TOKEN_KEY))
+    );
+
+    const setCustomerFromToken = () =&gt; {
+        setCustomer(customerFromToken(localStorage.getItem(TOKEN_KEY)));
+    };
+
+    const login = async (usernameAndPassword) =&gt; {
+        const res = await performLogin(usernameAndPassword);
+        const jwtToken = res.headers["authorization"];
+        localStorage.setItem(TOKEN_KEY, jwtToken);
+        setCustomer(customerFromToken(jwtToken));
+        return res;
+    };
+
+    const logOut = () =&gt; {
+        localStorage.removeItem(TOKEN_KEY);
+        setCustomer(null);
+    };
+
+    const isCustomerAuthenticated = () =&gt; {
+        const token = localStorage.getItem(TOKEN_KEY);
+        if (!token) {
+            return false;
+        }
+        try {
+            const { exp: expiration } = jwtDecode(token);
+            if (expiration &amp;&amp; Date.now() &gt; expiration * 1000) {
+                logOut();
+                return false;
+            }
+            return true;
+        } catch {
+            logOut();
+            return false;
+        }
+    };
+
+    // React 19: &lt;Context&gt; can be rendered directly as a provider.
+    return (
+        &lt;AuthContext value={{
+            customer,
+            login,
+            logOut,
+            isCustomerAuthenticated,
+            setCustomerFromToken
+        }}&gt;
+            {children}
+        &lt;/AuthContext&gt;
+    );
+};
+
+export const useAuth = () =&gt; useContext(AuthContext);
+
+export default AuthProvider;</code></pre></figure>
+<p>Look at the <code>useState(() =&gt; …)</code> line. Passing a <em>function</em> to <code>useState</code> is called <strong>lazy initial state</strong>: React calls it once, on the first render, and never again. Before, the first render always had <code>customer === null</code> (even for a logged-in user), then an effect ran, then a second render fixed it. Any component that read <code>customer</code> during that first render saw a lie. Now the very first render already knows who you are.</p>
+<p>The old <code>login</code> also wrapped a promise in <code>new Promise(...)</code>. That's the "explicit promise construction" anti-pattern: <code>performLogin</code> already returns a promise, so the wrapper adds nothing except a place to forget to call <code>reject</code>. A plain <code>async</code> function says the same thing in half the lines, and errors propagate on their own.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>AuthContext</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and pick <code>customerFromToken</code> to land on the <code>try/catch</code></li>
+  <li><kbd>K</kbd> on <code>useState</code>: the hover shows it accepts a value <em>or</em> a function that returns one. That second form is the lazy initial state</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>useAuth</code> lists every component that reads the context, a quick map of who cares who is logged in</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>performLogin</code> jumps into <code>services/client.js</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Pattern: Provider (Context)</p>
+  <p><code>AuthProvider</code> is the <strong>Provider pattern</strong>: one component owns a piece of state (who's logged in) and offers it to the whole subtree, so no component has to pass <code>customer</code> through five layers of props. <code>useAuth()</code> is the matching consumer hook. It's React's built-in answer to dependency injection.</p>
+</div>
+
+<h3>What React 19 brings that we didn't need (yet)</h3>
+<p>Our forms use Formik and our data loading uses effects, so we didn't adopt the headline React 19 features. You'll meet them in other codebases, so here are the real APIs in thirty seconds each.</p>
+<p><strong>Actions and <code>useActionState</code>.</strong> A form can take a function as its <code>action</code>. React runs it in a transition and tracks pending state and the result for you:</p>
+<figure class="code"><figcaption>Example (not in our repo)</figcaption>
+<pre><code class="language-jsx">import { useActionState } from "react";
+
+function LoginForm({ login }) {
+    const [error, submit, isPending] = useActionState(async (prevError, formData) =&gt; {
+        try {
+            await login({ username: formData.get("username"), password: formData.get("password") });
+            return null;
+        } catch (e) {
+            return "Bad credentials";
+        }
+    }, null);
+
+    return (
+        &lt;form action={submit}&gt;
+            &lt;input name="username" /&gt; &lt;input name="password" type="password" /&gt;
+            &lt;button disabled={isPending}&gt;Login&lt;/button&gt;
+            {error &amp;&amp; &lt;p role="alert"&gt;{error}&lt;/p&gt;}
+        &lt;/form&gt;
+    );
+}</code></pre></figure>
+<p>Its siblings are <code>useFormStatus</code> (from <code>react-dom</code>, lets a button inside a form know the form is submitting) and <code>useOptimistic</code> (show the expected result before the server confirms).</p>
+<p><strong><code>use()</code>.</strong> Reads a promise or a context during render. With a promise, the component suspends until it resolves, so the nearest <code>&lt;Suspense&gt;</code> shows a fallback. Unlike other hooks, it can be called inside an <code>if</code>:</p>
+<figure class="code"><figcaption>Example (not in our repo)</figcaption>
+<pre><code class="language-jsx">import { use, Suspense } from "react";
+
+function Customers({ customersPromise }) {
+    const customers = use(customersPromise);   // suspends until resolved
+    return customers.map(c =&gt; &lt;p key={c.id}&gt;{c.name}&lt;/p&gt;);
+}
+// &lt;Suspense fallback={&lt;Spinner /&gt;}&gt;&lt;Customers customersPromise={promise} /&gt;&lt;/Suspense&gt;</code></pre></figure>
+<p>One catch: create the promise <em>outside</em> the component (in a loader, a cache, or a parent), not inside render, or you'll create a new promise on every render.</p>
+<p><strong><code>ref</code> as a prop.</strong> Function components can now take <code>ref</code> like any other prop, so <code>forwardRef</code> is no longer needed for new code:</p>
+<figure class="code"><figcaption>Example (not in our repo)</figcaption>
+<pre><code class="language-jsx">// React 18: const MyInput = forwardRef((props, ref) =&gt; &lt;input ref={ref} {...props} /&gt;);
+// React 19:
+function MyInput({ ref, ...props }) {
+    return &lt;input ref={ref} {...props} /&gt;;
+}</code></pre></figure>
+
+<h2 id="router">react-router 6 → 7 → 8</h2>
+<p>react-router has been reshuffling its packages for two majors, so it helps to see the path:</p>
+<ul>
+  <li><strong>v6</strong>: you import everything from <code>react-router-dom</code>.</li>
+  <li><strong>v7</strong>: everything moves into <code>react-router</code>; <code>react-router-dom</code> still exists but only re-exports.</li>
+  <li><strong>v8</strong>: <code>react-router-dom</code> is gone. <code>RouterProvider</code> for the browser comes from <code>react-router/dom</code>; everything else from <code>react-router</code>. v8 also needs Node 22.22+ and React 19.2.7+, and the packages are ESM-only.</li>
+</ul>
+<p>Why does <code>RouterProvider</code> get its own entry point? The DOM version wires itself to <code>react-dom</code>'s <code>flushSync</code>, which the non-DOM <code>RouterProvider</code> exported from <code>react-router</code> can't do. That plain one still works, but the v8 changelog says to use <code>react-router/dom</code> in browser apps, so we do, in <code>main.jsx</code> and in our test helper.</p>
+
+<h3>The data router and routes.jsx</h3>
+<p>We were already on the "data router": <code>createBrowserRouter</code> plus <code>&lt;RouterProvider&gt;</code>, as opposed to the older <code>&lt;BrowserRouter&gt;&lt;Routes&gt;</code> style. It's called a data router because route objects can also carry <code>loader</code> and <code>action</code> functions that fetch and mutate data before the route renders. We don't use loaders yet, but the route table now lives in its own module:</p>
+<figure class="code"><figcaption>frontend/react/src/routes.jsx</figcaption>
+<pre><code class="language-jsx">// Route table lives in its own module so tests can build a MemoryRouter from it.
+import Login from "./components/login/Login.jsx";
+import Signup from "./components/signup/Signup.jsx";
+import ProtectedRoute from "./components/shared/ProtectedRoute.jsx";
+import Home from "./Home.jsx";
+import Customer from "./Customer.jsx";
+import Notifications from "./Notifications.jsx";
+
+export const routes = [
+    { path: "/", element: &lt;Login /&gt; },
+    { path: "/signup", element: &lt;Signup /&gt; },
+    { path: "/dashboard", element: &lt;ProtectedRoute&gt;&lt;Home /&gt;&lt;/ProtectedRoute&gt; },
+    { path: "/dashboard/customers", element: &lt;ProtectedRoute&gt;&lt;Customer /&gt;&lt;/ProtectedRoute&gt; },
+    { path: "/notifications", element: &lt;ProtectedRoute&gt;&lt;Notifications /&gt;&lt;/ProtectedRoute&gt; },
+];</code></pre></figure>
+<p>Production feeds it to <code>createBrowserRouter</code>. Tests feed the <em>same</em> array to <code>createMemoryRouter</code>, so a test can start at <code>/signup</code>, submit the form, and check that the real app lands on <code>/dashboard</code>. No duplicate route table that drifts out of date.</p>
+
+<h3>ProtectedRoute: from effect to &lt;Navigate&gt;</h3>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx (before)</figcaption>
+<pre><code class="language-jsx">const ProtectedRoute = ({ children }) =&gt; {
+    const { isCustomerAuthenticated } = useAuth()
+    const navigate = useNavigate();
+
+    useEffect(() =&gt; {
+        if (!isCustomerAuthenticated()) {
+            navigate("/")
+        }
+    })
+
+    return isCustomerAuthenticated() ? children : "";
+}</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx (after)</figcaption>
+<pre><code class="language-jsx">import { Navigate } from "react-router";
+import { useAuth } from "../context/AuthContext.jsx";
+
+// Before: useEffect + navigate("/") and render "" meanwhile.
+// After: declarative &lt;Navigate&gt;, which redirects during render (no flash, no effect).
+const ProtectedRoute = ({ children }) =&gt; {
+    const { isCustomerAuthenticated } = useAuth();
+
+    if (!isCustomerAuthenticated()) {
+        return &lt;Navigate to="/" replace /&gt;;
+    }
+    return children;
+};
+
+export default ProtectedRoute;</code></pre></figure>
+<p>The old version rendered an empty string, painted the screen, <em>then</em> ran an effect that navigated. It's imperative ("after you've drawn, go somewhere else"). The new version is declarative: "if you're not logged in, this route <em>is</em> a redirect". <code>&lt;Navigate replace&gt;</code> also replaces the history entry, so the Back button doesn't bounce you into the protected page and straight back out again.</p>
+<div class="callout vim"><p class="t">In nvim: migrate a router file</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>react-router-dom</code>: every hit is an import still to migrate. When you are done, the list is empty</li>
+  <li>In <code>ProtectedRoute.jsx</code>, cursor inside the <code>useEffect</code> block, <kbd>d</kbd><kbd>a</kbd><kbd>p</kbd> deletes it in one go</li>
+  <li>Type <code>&lt;Navigate</code>; it goes red, and <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> offers the import from <code>react-router</code></li>
+  <li><kbd>]</kbd><kbd>d</kbd> hops to the next diagnostic (the now unused <code>useNavigate</code> import), <kbd>Space</kbd><kbd>c</kbd><kbd>d</kbd> shows the full message</li>
+</ul></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">In react-router 8, where should a browser app import <code>RouterProvider</code> from?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>react-router-dom</code>, same as always</button>
+    <button data-k="b" type="button"><code>react-router/dom</code></button>
+    <button data-k="c" type="button"><code>react-dom/client</code></button>
+  </div>
+  <p class="explain"><code>react-router-dom</code> doesn't exist in v8. <code>react-router/dom</code> exports the DOM-aware <code>RouterProvider</code> that hooks into <code>flushSync</code>. Everything else (<code>createBrowserRouter</code>, <code>Navigate</code>, <code>NavLink</code>, <code>useNavigate</code>) comes from <code>react-router</code>.</p>
+</div>
+
+<h2 id="jwt-decode">jwt-decode 4: the one-line change that crashes at runtime</h2>
+<figure class="code"><figcaption>The change</figcaption>
+<pre><code class="language-javascript">import jwtDecode from "jwt-decode";        // v3: default export
+import { jwtDecode } from "jwt-decode";    // v4: named export</code></pre></figure>
+<p>Why make a fuss over one line? Because the old import still <em>compiles</em> in plain JavaScript. The default import just gives you <code>undefined</code>, and the app blows up with "jwtDecode is not a function" the moment someone logs in. No build error, no warning. TypeScript would have caught it; we're in JS, so the lesson is: read the changelog of every major you bump, even the boring ones.</p>
+<p>v4 also throws an <code>InvalidTokenError</code> when you hand it garbage. That matters for the second bug in our list below.</p>
+
+<h2 id="chakra">Chakra UI 2 → 3: why it's a rewrite</h2>
+<p>Here's the theory, because once you get it, every individual change makes sense instead of feeling like random renames.</p>
+<p>Chakra 2 components were self-contained React components: each one held its own state, styles and accessibility logic, and you configured them with lots of props (<code>isOpen</code>, <code>colorScheme</code>, <code>leftIcon</code>…). Chakra 3 splits those jobs into layers:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 340" role="img" aria-label="Chakra UI 3 layers: your JSX on top uses Chakra components; Chakra adds recipes and tokens from a system; Ark UI provides headless components with parts and accessibility attributes; Zag.js state machines at the bottom handle open, close, focus and dismiss logic.">
+  <defs><marker id="c10l-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <rect class="box hl" x="20" y="20" width="560" height="60" rx="10"/>
+  <text class="ttl" x="40" y="46">Your JSX</text>
+  <text class="lbl" x="40" y="66">&lt;Drawer.Root open onOpenChange&gt; &lt;Drawer.Content&gt; … colorPalette="teal"</text>
+  <rect class="box sky" x="20" y="100" width="560" height="60" rx="10"/>
+  <text class="ttl" x="40" y="126">Chakra UI 3 (styling layer)</text>
+  <text class="lbl" x="40" y="146">recipes + slot recipes, design tokens, defaultSystem, Emotion at runtime</text>
+  <rect class="box" x="20" y="180" width="560" height="60" rx="10"/>
+  <text class="ttl" x="40" y="206">Ark UI (headless components)</text>
+  <text class="lbl" x="40" y="226">parts (Root, Trigger, Content…), asChild, ARIA roles and attributes</text>
+  <rect class="box" x="20" y="260" width="560" height="60" rx="10"/>
+  <text class="ttl" x="40" y="286">Zag.js (state machines)</text>
+  <text class="lbl" x="40" y="306">closed ⇄ open, focus trap, Escape to dismiss, click outside</text>
+  <path class="ln" d="M600 50H640"/><text class="sm" x="648" y="54">what you write and own</text>
+  <path class="ln" d="M600 130H640"/><text class="sm" x="648" y="126">how it looks: one recipe per component,</text><text class="sm" x="648" y="142">themable through the system</text>
+  <path class="ln" d="M600 210H640"/><text class="sm" x="648" y="206">how it's structured and announced</text><text class="sm" x="648" y="222">to screen readers</text>
+  <path class="ln" d="M600 290H640"/><text class="sm" x="648" y="286">how it behaves, framework-agnostic,</text><text class="sm" x="648" y="302">tested once for every framework</text>
+  <path class="ln dash" d="M300 258V244" marker-end="url(#c10l-a)"/>
+  <path class="ln dash" d="M300 178V164" marker-end="url(#c10l-a)"/>
+  <path class="ln dash" d="M300 98V84" marker-end="url(#c10l-a)"/>
+</svg>
+<figcaption>Each layer does one job. Behaviour lives in Zag.js state machines, structure and accessibility in Ark UI, looks in Chakra's recipes. That separation is why the API changed shape.</figcaption>
+</figure>
+
+<p>Three consequences fall out of that design:</p>
+<ol>
+  <li><strong>Compound components.</strong> Instead of one <code>&lt;Drawer&gt;</code> with twenty props, you assemble named parts: <code>Drawer.Root</code>, <code>Drawer.Trigger</code>, <code>Drawer.Content</code>, <code>Drawer.CloseTrigger</code>. Each part maps to an element in the Ark UI anatomy, and each gets its own slot in the styling recipe. You can rearrange, omit or wrap parts freely. The Compound Component pattern trades a bit of verbosity for flexibility.</li>
+  <li><strong>Recipes and a system instead of a theme.</strong> Chakra 3's styling engine borrows ideas from Panda CSS: tokens (colours, spacing) plus <em>recipes</em> (variants of a component) and <em>slot recipes</em> (variants of a multi-part component). They're bundled into a <strong>system</strong>. There is no implicit theme anymore: you pass one to the provider, usually <code>defaultSystem</code>, or your own built with <code>createSystem(defaultConfig, {...})</code>.</li>
+  <li><strong>Props that read like HTML.</strong> <code>isOpen</code> becomes <code>open</code>, <code>isDisabled</code> becomes <code>disabled</code>, and icons go into children instead of <code>leftIcon</code> props.</li>
+</ol>
+
+<h3>The provider and the toaster</h3>
+<figure class="code"><figcaption>frontend/react/src/components/ui/provider.jsx</figcaption>
+<pre><code class="language-jsx">// Chakra UI v3: no more &lt;ChakraProvider theme={...}&gt; with an implicit theme.
+// You pass a "system" (tokens + recipes). `defaultSystem` is the stock one;
+// use createSystem(defaultConfig, {...}) to customise it.
+import { ChakraProvider, defaultSystem } from '@chakra-ui/react'
+import { Toaster } from './toaster.jsx'
+
+export const Provider = ({ children }) =&gt; (
+    &lt;ChakraProvider value={defaultSystem}&gt;
+        {children}
+        &lt;Toaster /&gt;
+    &lt;/ChakraProvider&gt;
+)</code></pre></figure>
+<p>Toasts changed the most. <code>useToast</code> and <code>createStandaloneToast</code> are gone. You create a <em>toaster store</em> once, render one <code>&lt;Toaster&gt;</code>, and call <code>toaster.create(...)</code> from anywhere, even from a plain JS module outside React:</p>
+<figure class="code"><figcaption>frontend/react/src/components/ui/toaster.jsx</figcaption>
+<pre><code class="language-jsx">// Chakra UI v3 replaced `useToast` / `createStandaloneToast` with a
+// "toaster" store you create once and render once (see main.jsx).
+// You can call `toaster.create(...)` from anywhere - even outside React.
+import {
+    Toaster as ChakraToaster,
+    Portal,
+    Spinner,
+    Stack,
+    Toast,
+    createToaster,
+} from '@chakra-ui/react'
+
+export const toaster = createToaster({
+    placement: 'bottom-end',
+    pauseOnPageIdle: true,
+})
+
+export const Toaster = () =&gt; (
+    &lt;Portal&gt;
+        &lt;ChakraToaster toaster={toaster} insetInline={{ mdDown: '4' }}&gt;
+            {(toast) =&gt; (
+                &lt;Toast.Root width={{ md: 'sm' }} data-testid="toast"&gt;
+                    {toast.type === 'loading' ? (
+                        &lt;Spinner size="sm" color="blue.solid" /&gt;
+                    ) : (
+                        &lt;Toast.Indicator /&gt;
+                    )}
+                    &lt;Stack gap="1" flex="1" maxWidth="100%"&gt;
+                        {toast.title &amp;&amp; &lt;Toast.Title&gt;{toast.title}&lt;/Toast.Title&gt;}
+                        {toast.description &amp;&amp; (
+                            &lt;Toast.Description&gt;{toast.description}&lt;/Toast.Description&gt;
+                        )}
+                    &lt;/Stack&gt;
+                    {toast.closable &amp;&amp; &lt;Toast.CloseTrigger /&gt;}
+                &lt;/Toast.Root&gt;
+            )}
+        &lt;/ChakraToaster&gt;
+    &lt;/Portal&gt;
+)</code></pre></figure>
+<p>Notice <code>&lt;ChakraToaster&gt;</code> takes a <em>render function</em>: you decide what a toast looks like from the <code>Toast.*</code> parts. This is the official "snippet" approach (<code>npx @chakra-ui/cli snippet add toaster</code> generates a TypeScript version); we hand-wrote it in JSX. The <code>data-testid="toast"</code> is there for Playwright. Our helper module kept its public API, so no caller had to change:</p>
+<figure class="code"><figcaption>frontend/react/src/services/notification.js</figcaption>
+<pre><code class="language-javascript">// Toast helpers used across the app (unchanged public API: successNotification / errorNotification).
+// Chakra v3: `status` -&gt; `type`, `isClosable` -&gt; `closable`.
+import { toaster } from '../components/ui/toaster.jsx'
+
+const notification = (title, description, type) =&gt; {
+    toaster.create({
+        title,
+        description,
+        type,
+        closable: true,
+        duration: 4000,
+    })
+}
+
+export const successNotification = (title, description) =&gt;
+    notification(title, description, 'success')
+
+export const errorNotification = (title, description) =&gt;
+    notification(title, description, 'error')
+
+/** Pull a human readable message out of an axios error (network errors have no response!). */
+export const errorMessage = (err) =&gt;
+    err?.response?.data?.message ?? err?.message ?? 'Something went wrong'</code></pre></figure>
+<p>That's the <strong>Facade pattern</strong> paying for itself: components call <code>successNotification(title, description)</code> and never knew Chakra was underneath. When Chakra's toast API changed completely, one file changed. (<code>errorMessage</code> is a bug fix; we'll get to it.)</p>
+
+<h3>Drawer: before and after</h3>
+<figure class="code"><figcaption>frontend/react/src/components/customer/CreateCustomerDrawer.jsx (before, trimmed)</figcaption>
+<pre><code class="language-jsx">const { isOpen, onOpen, onClose } = useDisclosure()
+return &lt;&gt;
+    &lt;Button leftIcon={&lt;AddIcon/&gt;} colorScheme={"teal"} onClick={onOpen}&gt;
+        Create customer
+    &lt;/Button&gt;
+    &lt;Drawer isOpen={isOpen} onClose={onClose} size={"xl"}&gt;
+        &lt;DrawerOverlay /&gt;
+        &lt;DrawerContent&gt;
+            &lt;DrawerCloseButton /&gt;
+            &lt;DrawerHeader&gt;Create new customer&lt;/DrawerHeader&gt;
+            &lt;DrawerBody&gt;
+                &lt;CreateCustomerForm onSuccess={fetchCustomers} /&gt;
+            &lt;/DrawerBody&gt;
+            &lt;DrawerFooter&gt;
+                &lt;Button leftIcon={&lt;CloseIcon/&gt;} colorScheme={"teal"} onClick={onClose}&gt;Close&lt;/Button&gt;
+            &lt;/DrawerFooter&gt;
+        &lt;/DrawerContent&gt;
+    &lt;/Drawer&gt;
+&lt;/&gt;</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/components/customer/CreateCustomerDrawer.jsx (after)</figcaption>
+<pre><code class="language-jsx">// Chakra v3 Drawer is a compound component built on Ark UI / Zag state machines:
+//   v2: &lt;Drawer isOpen onClose&gt;&lt;DrawerOverlay/&gt;&lt;DrawerContent&gt;...&lt;/DrawerContent&gt;&lt;/Drawer&gt;
+//   v3: &lt;Drawer.Root open onOpenChange&gt;&lt;Drawer.Trigger/&gt;&lt;Portal&gt;&lt;Drawer.Backdrop/&gt;
+//         &lt;Drawer.Positioner&gt;&lt;Drawer.Content&gt;...&lt;/Drawer.Content&gt;&lt;/Drawer.Positioner&gt;&lt;/Portal&gt;&lt;/Drawer.Root&gt;
+import { useState } from "react";
+import { Button, CloseButton, Drawer, Portal } from "@chakra-ui/react";
+import { FiPlus, FiX } from "react-icons/fi";
+import CreateCustomerForm from "../shared/CreateCustomerForm.jsx";
+
+const CreateCustomerDrawer = ({ fetchCustomers }) =&gt; {
+    const [open, setOpen] = useState(false);
+
+    return (
+        &lt;Drawer.Root open={open} onOpenChange={(e) =&gt; setOpen(e.open)} size="xl"&gt;
+            &lt;Drawer.Trigger asChild&gt;
+                &lt;Button colorPalette="teal"&gt;
+                    &lt;FiPlus /&gt; Create customer
+                &lt;/Button&gt;
+            &lt;/Drawer.Trigger&gt;
+            &lt;Portal&gt;
+                &lt;Drawer.Backdrop /&gt;
+                &lt;Drawer.Positioner&gt;
+                    &lt;Drawer.Content&gt;
+                        &lt;Drawer.Header&gt;
+                            &lt;Drawer.Title&gt;Create new customer&lt;/Drawer.Title&gt;
+                        &lt;/Drawer.Header&gt;
+                        &lt;Drawer.Body&gt;
+                            &lt;CreateCustomerForm
+                                onSuccess={() =&gt; {
+                                    fetchCustomers();
+                                    setOpen(false);
+                                }}
+                            /&gt;
+                        &lt;/Drawer.Body&gt;
+                        &lt;Drawer.Footer&gt;
+                            &lt;Drawer.ActionTrigger asChild&gt;
+                                &lt;Button colorPalette="teal" variant="outline"&gt;
+                                    &lt;FiX /&gt; Close
+                                &lt;/Button&gt;
+                            &lt;/Drawer.ActionTrigger&gt;
+                        &lt;/Drawer.Footer&gt;
+                        &lt;Drawer.CloseTrigger asChild&gt;
+                            &lt;CloseButton size="sm" /&gt;
+                        &lt;/Drawer.CloseTrigger&gt;
+                    &lt;/Drawer.Content&gt;
+                &lt;/Drawer.Positioner&gt;
+            &lt;/Portal&gt;
+        &lt;/Drawer.Root&gt;
+    );
+};
+
+export default CreateCustomerDrawer;</code></pre></figure>
+<p>Read it top to bottom and you can see the anatomy: a root that owns open state, a trigger, a portal, a backdrop, a positioner, the content with header/body/footer, and close triggers. <code>asChild</code> means "don't render your own element; merge your behaviour into my child", so the trigger <em>is</em> our <code>&lt;Button&gt;</code> rather than a button wrapped in a button.</p>
+<div class="callout warn">
+  <p class="t">Gotchas the upgrade hit</p>
+  <p>Forget <code>Drawer.Positioner</code> or <code>Portal</code> and the drawer renders inline in the page and looks broken. And <code>onOpenChange</code> receives an <em>object</em> <code>{ open }</code>, not a boolean: <code>onOpenChange={setOpen}</code> would set your state to an object, which is truthy, so the drawer never closes.</p>
+</div>
+<p>Also nice: on success we now close the drawer (<code>setOpen(false)</code>). The old one stayed open after you created a customer.</p>
+
+<h3>AlertDialog becomes Dialog with role="alertdialog"</h3>
+<figure class="code"><figcaption>frontend/react/src/components/customer/CustomerCard.jsx (before, trimmed)</figcaption>
+<pre><code class="language-jsx">const { isOpen, onOpen, onClose } = useDisclosure()
+const cancelRef = useRef()
+// ...
+&lt;AlertDialog isOpen={isOpen} leastDestructiveRef={cancelRef} onClose={onClose}&gt;
+    &lt;AlertDialogOverlay&gt;
+        &lt;AlertDialogContent&gt;
+            &lt;AlertDialogHeader&gt;Delete Customer&lt;/AlertDialogHeader&gt;
+            &lt;AlertDialogBody&gt;Are you sure you want to delete {name}? ...&lt;/AlertDialogBody&gt;
+            &lt;AlertDialogFooter&gt;
+                &lt;Button ref={cancelRef} onClick={onClose}&gt;Cancel&lt;/Button&gt;
+                &lt;Button colorScheme='red' onClick={() =&gt; { deleteCustomer(id).then(...) }}&gt;Delete&lt;/Button&gt;
+            &lt;/AlertDialogFooter&gt;
+        &lt;/AlertDialogContent&gt;
+    &lt;/AlertDialogOverlay&gt;
+&lt;/AlertDialog&gt;</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/components/customer/CustomerCard.jsx (after, the dialog part)</figcaption>
+<pre><code class="language-jsx">const [confirmOpen, setConfirmOpen] = useState(false);
+const [deleting, setDeleting] = useState(false);
+
+const handleDelete = () =&gt; {
+    setDeleting(true);
+    deleteCustomer(id)
+        .then(() =&gt; {
+            successNotification('Customer deleted', `${name} was successfully deleted`);
+            fetchCustomers();
+        })
+        .catch(err =&gt; {
+            errorNotification(err.code, errorMessage(err));
+        })
+        .finally(() =&gt; {
+            setDeleting(false);
+            setConfirmOpen(false);
+        });
+};
+// ...
+{/* v2 AlertDialog -&gt; v3 Dialog with role="alertdialog" */}
+&lt;Dialog.Root
+    role="alertdialog"
+    open={confirmOpen}
+    onOpenChange={(e) =&gt; setConfirmOpen(e.open)}
+&gt;
+    &lt;Dialog.Trigger asChild&gt;
+        &lt;Button bg="red.400" color="white" rounded="full"
+                _hover={{ transform: 'translateY(-2px)', boxShadow: 'lg' }}&gt;
+            Delete
+        &lt;/Button&gt;
+    &lt;/Dialog.Trigger&gt;
+    &lt;Portal&gt;
+        &lt;Dialog.Backdrop /&gt;
+        &lt;Dialog.Positioner&gt;
+            &lt;Dialog.Content&gt;
+                &lt;Dialog.Header&gt;
+                    &lt;Dialog.Title&gt;Delete Customer&lt;/Dialog.Title&gt;
+                &lt;/Dialog.Header&gt;
+                &lt;Dialog.Body&gt;
+                    Are you sure you want to delete {name}? You can't undo this action afterwards.
+                &lt;/Dialog.Body&gt;
+                &lt;Dialog.Footer&gt;
+                    &lt;Dialog.ActionTrigger asChild&gt;
+                        &lt;Button variant="outline"&gt;Cancel&lt;/Button&gt;
+                    &lt;/Dialog.ActionTrigger&gt;
+                    &lt;Button colorPalette="red" loading={deleting} onClick={handleDelete}&gt;
+                        Delete
+                    &lt;/Button&gt;
+                &lt;/Dialog.Footer&gt;
+            &lt;/Dialog.Content&gt;
+        &lt;/Dialog.Positioner&gt;
+    &lt;/Portal&gt;
+&lt;/Dialog.Root&gt;</code></pre></figure>
+<p>No more <code>leastDestructiveRef</code>. And because the element gets a real <code>role="alertdialog"</code>, a screen reader announces it as an alert, and a test can find it with <code>getByRole('alertdialog')</code>. Accessibility and testability usually come as a pair; you'll see that a lot in the next chapter. The delete logic moved out of an inline arrow into <code>handleDelete</code>, and the Delete button now shows a spinner while the request runs.</p>
+
+<h3>Forms: Field and NativeSelect, and one shared FormFields.jsx</h3>
+<p>Before, <code>MyTextInput</code> was copy-pasted into three files (Login, CreateCustomerForm, UpdateCustomerForm), each with a hand-wired <code>FormLabel htmlFor</code> and an <code>Alert</code> for errors:</p>
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.jsx (before, one of three copies)</figcaption>
+<pre><code class="language-jsx">const MyTextInput = ({label, ...props}) =&gt; {
+    const [field, meta] = useField(props);
+    return (
+        &lt;Box&gt;
+            &lt;FormLabel htmlFor={props.id || props.name}&gt;{label}&lt;/FormLabel&gt;
+            &lt;Input className="text-input" {...field} {...props} /&gt;
+            {meta.touched &amp;&amp; meta.error ? (
+                &lt;Alert className="error" status={"error"} mt={2}&gt;
+                    &lt;AlertIcon/&gt;
+                    {meta.error}
+                &lt;/Alert&gt;
+            ) : null}
+        &lt;/Box&gt;
+    );
+};
+
+const MySelect = ({label, ...props}) =&gt; {
+    const [field, meta] = useField(props);
+    return (
+        &lt;Box&gt;
+            &lt;FormLabel htmlFor={props.id || props.name}&gt;{label}&lt;/FormLabel&gt;
+            &lt;Select {...field} {...props} /&gt;
+            {/* ...same error Alert... */}
+        &lt;/Box&gt;
+    );
+};</code></pre></figure>
+<p>Look closely at that <code>htmlFor</code>: it points at <code>props.id || props.name</code>, but the <code>&lt;Input&gt;</code> never got an <code>id</code>. So the label wasn't actually connected to the input. Clicking "Email" didn't focus the field, and screen readers didn't read the label. Now there's one file:</p>
+<figure class="code"><figcaption>frontend/react/src/components/shared/FormFields.jsx</figcaption>
+<pre><code class="language-jsx">// Formik + Chakra v3 field helpers (were copy-pasted in 3 files before).
+// v2 FormLabel / Alert+AlertIcon  -&gt;  v3 Field.Root / Field.Label / Field.ErrorText
+// v2 &lt;Select&gt;                     -&gt;  v3 &lt;NativeSelect.Root&gt;&lt;NativeSelect.Field&gt;
+import { useField } from 'formik';
+import { Field, Input, NativeSelect } from '@chakra-ui/react';
+
+export const MyTextInput = ({ label, ...props }) =&gt; {
+    // useField() returns [formik.getFieldProps(), formik.getFieldMeta()]
+    const [field, meta] = useField(props);
+    const invalid = Boolean(meta.touched &amp;&amp; meta.error);
+    return (
+        &lt;Field.Root invalid={invalid}&gt;
+            &lt;Field.Label&gt;{label}&lt;/Field.Label&gt;
+            &lt;Input className="text-input" {...field} {...props} /&gt;
+            &lt;Field.ErrorText role="alert"&gt;{meta.error}&lt;/Field.ErrorText&gt;
+        &lt;/Field.Root&gt;
+    );
+};
+
+export const MySelect = ({ label, children, ...props }) =&gt; {
+    const [field, meta] = useField(props);
+    const invalid = Boolean(meta.touched &amp;&amp; meta.error);
+    return (
+        &lt;Field.Root invalid={invalid}&gt;
+            &lt;Field.Label&gt;{label}&lt;/Field.Label&gt;
+            &lt;NativeSelect.Root&gt;
+                &lt;NativeSelect.Field {...field} {...props}&gt;
+                    {children}
+                &lt;/NativeSelect.Field&gt;
+                &lt;NativeSelect.Indicator /&gt;
+            &lt;/NativeSelect.Root&gt;
+            &lt;Field.ErrorText role="alert"&gt;{meta.error}&lt;/Field.ErrorText&gt;
+        &lt;/Field.Root&gt;
+    );
+};</code></pre></figure>
+<p><code>Field.Root</code> generates ids and wires <code>Field.Label</code> to the input for you, sets <code>aria-invalid</code> when <code>invalid</code> is true, and only shows <code>Field.ErrorText</code> when the field is invalid. That's why <code>getByLabelText('Email')</code> works in tests now. <code>NativeSelect</code> is Chakra 3's styled wrapper around a real <code>&lt;select&gt;</code> (there's also a fancier custom <code>Select</code>; the native one is simpler and plays nicely with Formik and with Playwright's <code>selectOption</code>).</p>
+<p>This is the <strong>Adapter pattern</strong> in miniature: Formik speaks <code>field</code>/<code>meta</code>, Chakra speaks <code>Field.Root invalid</code>/<code>Field.ErrorText</code>, and <code>MyTextInput</code> translates between them so forms don't have to care.</p>
+
+<h3>The search-and-replace list</h3>
+<p>Most of the remaining changes are mechanical. Keep this table open while you migrate a file:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Chakra 2</th><th>Chakra 3</th></tr></thead>
+  <tbody>
+    <tr><td><code>isOpen</code> / <code>isDisabled</code> / <code>isLoading</code> / <code>isInvalid</code></td><td><code>open</code> / <code>disabled</code> / <code>loading</code> / <code>invalid</code></td></tr>
+    <tr><td><code>colorScheme="teal"</code></td><td><code>colorPalette="teal"</code></td></tr>
+    <tr><td><code>spacing</code> on Stack, HStack, Wrap</td><td><code>gap</code></td></tr>
+    <tr><td><code>leftIcon={&lt;FiPlus/&gt;}</code></td><td>icon in children: <code>&lt;Button&gt;&lt;FiPlus/&gt; Create&lt;/Button&gt;</code></td></tr>
+    <tr><td><code>&lt;IconButton icon={&lt;FiMenu/&gt;}/&gt;</code></td><td><code>&lt;IconButton aria-label="…"&gt;&lt;FiMenu/&gt;&lt;/IconButton&gt;</code></td></tr>
+    <tr><td><code>bgGradient="linear(to-r, blue.600, purple.600)"</code></td><td><code>bgGradient="to-r" gradientFrom="blue.600" gradientTo="purple.600"</code></td></tr>
+    <tr><td><code>useColorModeValue('white', 'gray.800')</code></td><td>removed; use semantic tokens: <code>bg="bg.panel"</code>, <code>color="fg.muted"</code>, <code>borderColor="border"</code></td></tr>
+    <tr><td><code>&lt;Avatar src name/&gt;</code></td><td><code>&lt;Avatar.Root&gt;&lt;Avatar.Fallback name/&gt;&lt;Avatar.Image src/&gt;&lt;/Avatar.Root&gt;</code></td></tr>
+    <tr><td><code>MenuButton</code> / <code>MenuList</code> / <code>MenuItem onClick</code></td><td><code>Menu.Trigger</code> / <code>Menu.Positioner &gt; Menu.Content</code> / <code>Menu.Item value onSelect</code></td></tr>
+    <tr><td><code>&lt;Tag&gt;</code></td><td><code>&lt;Tag.Root&gt;&lt;Tag.Label&gt;</code></td></tr>
+    <tr><td><code>role="group"</code> + <code>_groupHover</code></td><td><code>className="group"</code> + <code>_groupHover</code></td></tr>
+    <tr><td><code>useDisclosure()</code> returns <code>isOpen</code></td><td>still exists, returns <code>open</code></td></tr>
+  </tbody>
+</table>
+</div>
+<p>Chakra 3 also dropped built-in color mode. The official route is <code>next-themes</code> plus a snippet. We didn't add it, but because every component now uses semantic tokens like <code>bg.panel</code> instead of hard-coded <code>white</code>, dark mode is a one-place change later.</p>
+<div class="callout vim"><p class="t">In nvim: the mechanical part, fast</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>colorScheme</code> lists every file still on the Chakra 2 prop; <kbd>Enter</kbd> opens one</li>
+  <li>In that file, <code>:%s/colorScheme=/colorPalette=/gc</code> and answer <kbd>y</kbd> or <kbd>n</kbd> per match</li>
+  <li>For a prop that also appears in other words, <kbd>*</kbd> on <code>isOpen</code>, <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> <code>open</code>, then <kbd>n</kbd> <kbd>.</kbd> to repeat it match by match</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit to review the migration diff: <kbd>j</kbd>/<kbd>k</kbd> through files, <kbd>Enter</kbd> to read a diff, <kbd>q</kbd> to quit</li>
+  <li>Inside a buffer, <kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd> walk the changed hunks and <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews what was there before</li>
+</ul></div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You write <code>&lt;Drawer.Root open={open} onOpenChange={setOpen}&gt;</code>. What happens when the user presses Escape?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The drawer closes, as expected</button>
+    <button data-k="b" type="button">React throws because <code>setOpen</code> isn't a valid handler</button>
+    <button data-k="c" type="button"><code>open</code> becomes the object <code>{ open: false }</code>, which is truthy, so the drawer stays open</button>
+  </div>
+  <p class="explain"><code>onOpenChange</code> passes a details object, so you need <code>(e) =&gt; setOpen(e.open)</code>. This is exactly the kind of bug that makes a test like "Cancel closes the dialog" worth having.</p>
+</div>
+
+<h2 id="bugs">Four bugs we fixed along the way</h2>
+<p>Upgrades are a great excuse to read old code carefully. These four were hiding in the 2023 app. Each one is a small lesson that applies way beyond this project.</p>
+
+<h3>Bug 1: the sidebar reloaded the whole app on every click</h3>
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (before)</figcaption>
+<pre><code class="language-jsx">&lt;Link href={route} style={{textDecoration: 'none'}} _focus={{boxShadow: 'none'}}&gt;
+    &lt;Flex align="center" p="4" mx="4" borderRadius="lg" role="group" cursor="pointer" ...&gt;
+        {/* icon + label */}
+    &lt;/Flex&gt;
+&lt;/Link&gt;</code></pre></figure>
+<p>Chakra's <code>Link</code> is a plain <code>&lt;a href&gt;</code>. Clicking it makes the <em>browser</em> navigate: it throws the page away, re-downloads the HTML and JS, re-runs React from scratch, re-reads the token. In a single-page app that's a full reload pretending to be navigation. It's slow, it flashes, and any in-memory state (an open toast, a half-typed form) is gone.</p>
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (after, NavItem)</figcaption>
+<pre><code class="language-jsx">// Client-side navigation: Chakra &lt;Link asChild&gt; wrapping react-router's &lt;NavLink&gt;
+// (the old code used href= which caused a full page reload on every click).
+const NavItem = ({ icon, route, children, ...rest }) =&gt; {
+    return (
+        &lt;Link asChild textDecoration="none" _focus={{ boxShadow: 'none' }} display="block"&gt;
+            &lt;NavLink to={route} end&gt;
+                {({ isActive }) =&gt; (
+                    &lt;Flex
+                        align="center"
+                        p="4"
+                        mx="4"
+                        borderRadius="lg"
+                        className="group"
+                        cursor="pointer"
+                        bg={isActive ? 'blue.500' : undefined}
+                        color={isActive ? 'white' : undefined}
+                        _hover={{ bg: 'blue.400', color: 'white' }}
+                        {...rest}&gt;
+                        {icon &amp;&amp; (
+                            &lt;Icon mr="4" fontSize="16" _groupHover={{ color: 'white' }} as={icon} /&gt;
+                        )}
+                        {children}
+                    &lt;/Flex&gt;
+                )}
+            &lt;/NavLink&gt;
+        &lt;/Link&gt;
+    );
+};</code></pre></figure>
+<p><code>NavLink</code> intercepts the click and updates the URL with the History API, so React just swaps the page component. Its children can be a function receiving <code>{ isActive }</code>, which gives us active-item highlighting for free. And <code>Link asChild</code> keeps Chakra's styling while react-router owns the behaviour. The <code>end</code> prop makes <code>/dashboard</code> match only exactly, so it isn't highlighted when you're on <code>/dashboard/customers</code>.</p>
+<div class="callout tip">
+  <p class="t">Quick way to spot this bug in any SPA</p>
+  <p>Open DevTools, Network tab, and click around. If you see the document and every JS bundle re-downloading on each click, your links are real links. Client-side navigation shows only the API calls.</p>
+</div>
+
+<h3>Bug 2: a bad token white-screened the app</h3>
+<p>Put <code>access_token = "hello"</code> in localStorage and reload the old app. <code>jwtDecode</code> throws, nothing catches it, React unmounts the whole tree, and the user gets a blank white page with no way out except clearing storage by hand. It happens for real: a token from an older backend version, a browser extension, a half-written value.</p>
+<p>The fix, which you've already seen in <code>AuthContext.jsx</code>, is a <code>customerFromToken</code> helper that wraps the decode in <code>try/catch</code> and returns <code>null</code>, plus a <code>try/catch</code> in <code>isCustomerAuthenticated</code> that logs you out. A corrupt token now means "you're logged out", which is the honest answer. General lesson: <strong>anything you read from storage is untrusted input</strong>, exactly like a request body on the backend.</p>
+
+<h3>Bug 3: the multipart Content-Type that did nothing</h3>
+<figure class="code"><figcaption>frontend/react/src/services/client.js (before)</figcaption>
+<pre><code class="language-javascript">export const uploadCustomerProfilePicture = async (id, formData) =&gt; {
+    try {
+        return axios.post(
+            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers/${id}/profile-image`,
+            formData,
+            {
+                ...getAuthConfig(),
+                'Content-Type' : 'multipart/form-data'
+            }
+        );
+    } catch (e) {
+        throw e;
+    }
+}</code></pre></figure>
+<p>Two problems hide here. First, <code>'Content-Type'</code> sits at the top level of the axios config, not inside <code>headers</code>, so axios silently ignored it. The upload only worked <em>by accident</em>. Second, if someone "fixed" it by moving it into <code>headers</code>, it would break: a multipart body needs a <strong>boundary</strong>, the random string that separates the parts, and it has to be in the header: <code>multipart/form-data; boundary=----abc123</code>. Set the header yourself and the boundary is missing, so the server can't parse the body. When you pass a <code>FormData</code>, let axios and the browser set the header.</p>
+<p>(And <code>try { return await x } catch (e) { throw e }</code> is a no-op wrapper. Catching an error only to rethrow it unchanged adds lines and nothing else. The whole file is now one-liners.)</p>
+<figure class="code"><figcaption>frontend/react/src/services/client.js (after)</figcaption>
+<pre><code class="language-javascript">import axios from 'axios';
+
+const API_BASE_URL = () =&gt; import.meta.env.VITE_API_BASE_URL;
+
+export const getAuthConfig = () =&gt; ({
+    headers: {
+        Authorization: `Bearer ${localStorage.getItem("access_token")}`
+    }
+})
+
+export const getCustomers = () =&gt;
+    axios.get(`${API_BASE_URL()}/api/v1/customers`, getAuthConfig())
+
+export const saveCustomer = (customer) =&gt;
+    axios.post(`${API_BASE_URL()}/api/v1/customers`, customer)
+
+export const updateCustomer = (id, update) =&gt;
+    axios.put(`${API_BASE_URL()}/api/v1/customers/${id}`, update, getAuthConfig())
+
+export const deleteCustomer = (id) =&gt;
+    axios.delete(`${API_BASE_URL()}/api/v1/customers/${id}`, getAuthConfig())
+
+export const login = (usernameAndPassword) =&gt;
+    axios.post(`${API_BASE_URL()}/api/v1/auth/login`, usernameAndPassword)
+
+// Don't set Content-Type yourself: for FormData axios/the browser adds
+// "multipart/form-data; boundary=..." - a hand-written header loses the boundary.
+export const uploadCustomerProfilePicture = (id, formData) =&gt;
+    axios.post(
+        `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`,
+        formData,
+        getAuthConfig()
+    )
+
+export const customerProfilePictureUrl = (id) =&gt;
+    `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;</code></pre></figure>
+<p>A related crash: every <code>.catch</code> did <code>err.response.data.message</code>. On a network error (backend down, CORS failure) there's no response, so <code>err.response</code> is <code>undefined</code> and the error handler itself threw. That's why <code>errorMessage(err)</code> exists, with optional chaining and fallbacks.</p>
+
+<h3>Bug 4: the login redirect race</h3>
+<figure class="code"><figcaption>frontend/react/src/components/login/Login.jsx (before, trimmed)</figcaption>
+<pre><code class="language-jsx">// in LoginForm's onSubmit:
+login(values).then(res =&gt; {
+    navigate("/dashboard")
+})
+
+// in Login:
+useEffect(() =&gt; {
+    if (customer) {
+        navigate("/dashboard/customers");
+    }
+})   // no dependency array: runs after EVERY render</code></pre></figure>
+<p>When login succeeds, two things happen almost at once: <code>login</code> calls <code>setCustomer</code>, which re-renders, so the effect fires and navigates to <code>/dashboard/customers</code>; and the submit handler's <code>.then</code> navigates to <code>/dashboard</code>. Two navigations racing each other, and the winner depends on scheduling. Users landed on different pages on different days. Signup had the same effect.</p>
+<figure class="code"><figcaption>frontend/react/src/components/login/Login.jsx (after)</figcaption>
+<pre><code class="language-jsx">// already logged in? skip the login page
+useEffect(() =&gt; {
+    if (customer) {
+        navigate("/dashboard", { replace: true });
+    }
+}, [customer, navigate]);</code></pre></figure>
+<p>The effect now has dependencies, so it only runs when <code>customer</code> actually changes, and both paths agree on <code>/dashboard</code>. If they race now, they race to the same place. Lesson: an effect without a dependency array is almost never what you want, and two pieces of code that both "decide where to go next" will eventually disagree.</p>
+<p>Smaller fixes in the same pass: the Yup email message said "Must be 20 characters or less" (now "Invalid email address"), and the customer list used <code>key={index}</code> (now <code>key={customer.id}</code>, so React doesn't reuse the wrong card after a delete).</p>
+
+<h2 id="activity">Building the Activity page</h2>
+<p>Now the fun part. Back in Chapters <a href="07-kafka-outbox.html">7</a> and <a href="08-notification-service.html">8</a> the backend learned to publish customer events to Kafka, and the notification service learned to consume them and store notifications. Nobody can see them yet. Let's build a page that shows them as a live timeline: green for registrations, blue for updates, red for deletions, refreshed every five seconds.</p>
+<p>First, the map. Here's how data flows through the React app once the page exists:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 980 450" role="img" aria-label="Component and data flow: the Chakra Provider wraps AuthProvider, which wraps RouterProvider and the routes. AuthContext logs in through client.js and writes the token to localStorage. Customer pages call client.js, which calls amigoscode-api on port 8080. The Notifications container uses the useNotifications hook, which calls notificationClient.js, which reuses getAuthConfig and calls notification-service on port 8081. Kafka connects the API to the notification service.">
+  <defs>
+    <marker id="c10f-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c10f-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="20" width="290" height="410" rx="14"/>
+  <text class="ttl" x="36" y="44">Provider (Chakra + Toaster)</text>
+  <rect class="box hl" x="36" y="56" width="258" height="362" rx="12"/>
+  <text class="ttl" x="52" y="80">AuthProvider · AuthContext</text>
+  <rect class="box" x="52" y="92" width="226" height="314" rx="10"/>
+  <text class="lbl" x="68" y="114">RouterProvider (routes.jsx)</text>
+  <rect class="box" x="68" y="126" width="90" height="34" rx="8"/><text class="lbl" x="113" y="148" text-anchor="middle">Login</text>
+  <rect class="box" x="172" y="126" width="90" height="34" rx="8"/><text class="lbl" x="217" y="148" text-anchor="middle">Signup</text>
+  <rect class="box" x="68" y="172" width="194" height="222" rx="10"/>
+  <text class="lbl" x="80" y="192">ProtectedRoute</text>
+  <rect class="box" x="82" y="204" width="166" height="34" rx="8"/><text class="lbl" x="165" y="226" text-anchor="middle">Customer</text>
+  <rect class="box hl" x="82" y="250" width="166" height="54" rx="8"/><text class="lbl" x="165" y="272" text-anchor="middle">Notifications</text><text class="sm" x="165" y="290" text-anchor="middle">container</text>
+  <rect class="box" x="82" y="316" width="166" height="62" rx="8"/><text class="lbl" x="165" y="338" text-anchor="middle">NotificationItem,</text><text class="lbl" x="165" y="354" text-anchor="middle">StatTile</text><text class="sm" x="165" y="370" text-anchor="middle">presentational</text>
+  <path class="ln" d="M165 304V312" marker-end="url(#c10f-a)"/>
+
+  <rect class="box" x="370" y="24" width="210" height="48" rx="10"/>
+  <text class="lbl" x="475" y="44" text-anchor="middle">localStorage</text><text class="sm" x="475" y="62" text-anchor="middle">access_token</text>
+  <rect class="box" x="370" y="140" width="210" height="50" rx="10"/>
+  <text class="lbl" x="475" y="170" text-anchor="middle">services/client.js</text>
+  <rect class="box hl" x="370" y="252" width="210" height="50" rx="10"/>
+  <text class="lbl" x="475" y="276" text-anchor="middle">useNotifications()</text><text class="sm" x="475" y="292" text-anchor="middle">custom hook · polling</text>
+  <rect class="box" x="370" y="350" width="210" height="50" rx="10"/>
+  <text class="lbl" x="475" y="372" text-anchor="middle">notificationClient.js</text><text class="sm" x="475" y="390" text-anchor="middle">adapter: array or Page</text>
+
+  <rect class="box" x="720" y="140" width="240" height="50" rx="10"/>
+  <text class="lbl" x="840" y="162" text-anchor="middle">amigoscode-api</text><text class="sm" x="840" y="180" text-anchor="middle">:8080</text>
+  <rect class="box sky" x="780" y="248" width="120" height="40" rx="8"/>
+  <text class="lbl" x="840" y="273" text-anchor="middle">Kafka</text>
+  <rect class="box hl" x="720" y="350" width="240" height="50" rx="10"/>
+  <text class="lbl" x="840" y="372" text-anchor="middle">notification-service</text><text class="sm" x="840" y="390" text-anchor="middle">:8081</text>
+
+  <path class="ln dash" d="M294 64H366" marker-end="url(#c10f-a)"/><text class="sm" x="330" y="56" text-anchor="middle">writes</text>
+  <path class="ln" d="M294 120C330 120 330 156 366 156" marker-end="url(#c10f-a)"/><text class="sm" x="322" y="138">login()</text>
+  <path class="ln" d="M248 221C310 221 310 176 366 176" marker-end="url(#c10f-a)"/>
+  <path class="ln dash" d="M475 140V76" marker-end="url(#c10f-a)"/><text class="sm" x="482" y="112">getAuthConfig reads</text>
+  <path class="ln acc" d="M248 277H366" marker-end="url(#c10f-b)"/>
+  <path class="ln acc" d="M475 302V346" marker-end="url(#c10f-b)"/>
+  <path class="ln dash" d="M580 375H612V165H584" marker-end="url(#c10f-a)"/><text class="sm" x="618" y="270">reuses</text><text class="sm" x="618" y="284">getAuthConfig</text>
+  <path class="ln" d="M580 157H716" marker-end="url(#c10f-a)"/><text class="sm" x="648" y="149" text-anchor="middle">REST + Bearer JWT</text>
+  <path class="ln acc" d="M580 385H716" marker-end="url(#c10f-b)"/><text class="lbl acc" x="648" y="410" text-anchor="middle">GET /notifications</text>
+  <path class="ln dash" d="M840 190V244" marker-end="url(#c10f-a)"/><text class="sm" x="848" y="222">events</text>
+  <path class="ln dash" d="M840 288V346" marker-end="url(#c10f-a)"/><text class="sm" x="848" y="322">consume</text>
+</svg>
+<figcaption>Left: what wraps what. Middle: our services and the hook. Right: the two backends. The orange path is the new one. The same JWT the API issued at login authorises calls to the notification service.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><h4>Tell the app where the notification service lives</h4>
+<p>Vite exposes env vars that start with <code>VITE_</code> as <code>import.meta.env.VITE_…</code>. They're baked in at <em>build</em> time, which matters for Docker.</p>
+<figure class="code"><figcaption>frontend/react/.env</figcaption>
+<pre><code class="language-properties">VITE_API_BASE_URL=http://localhost:8080
+VITE_NOTIFICATION_API_BASE_URL=http://localhost:8081</code></pre></figure>
+<p>The Dockerfile takes a second build argument with a sensible default and writes both variables into <code>.env</code> before Vite starts:</p>
+<figure class="code"><figcaption>frontend/react/Dockerfile</figcaption>
+<pre><code class="language-docker">FROM node:24-alpine
+ARG api_base_url
+ARG notification_api_base_url=http://localhost:8081
+WORKDIR /app
+COPY package*.json .
+RUN npm ci --silent
+COPY . .
+RUN printf "VITE_API_BASE_URL=%s\nVITE_NOTIFICATION_API_BASE_URL=%s\n" "${api_base_url}" "${notification_api_base_url}" &gt; .env
+EXPOSE 5173
+CMD ["npm", "run", "dev"]</code></pre></figure>
+<figure class="code"><figcaption>docker-compose.yml (react service, trimmed)</figcaption>
+<pre><code class="language-yaml">    build:
+      context: frontend/react
+      args:
+        api_base_url: http://localhost:8088
+        notification_api_base_url: http://localhost:8081</code></pre></figure>
+<p>Both URLs say <code>localhost</code> because they're used by <em>your browser</em>, not by the container. The browser runs on your machine, where those ports are published.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: CORS preflight on :8081</p>
+  <p>The page on <code>:5173</code> calls <code>:8081</code> with an <code>Authorization</code> header. That's cross-origin and not a "simple" request, so the browser first sends an <code>OPTIONS</code> preflight. The notification service has to allow the origin, the <code>Authorization</code> header and <code>GET</code>, the same way the API does. When this was first wired up, the preflight came back 405 and the page showed "Network Error" with nothing more helpful. Check the Network tab for a failed <code>OPTIONS</code> before you debug anything else.</p>
+</div>
+</li>
+
+<li><h4>Write the service: notificationClient.js</h4>
+<p>Components should never build URLs or poke at axios directly. Everything about talking to the notification service goes in one module:</p>
+<figure class="code"><figcaption>frontend/react/src/services/notificationClient.js</figcaption>
+<pre><code class="language-javascript">// Talks to the notification-service (a separate Spring Boot app, default :8081)
+// which records an event every time a customer is registered / updated / deleted.
+import axios from 'axios';
+import { getAuthConfig } from './client.js';
+
+const NOTIFICATION_API_BASE_URL = () =&gt; import.meta.env.VITE_NOTIFICATION_API_BASE_URL;
+
+/**
+ * The endpoint may return either a plain JSON array or a Spring Data `Page`
+ * ({ content: [...], totalElements, ... }). Normalise both to an array.
+ */
+export const toNotificationList = (data) =&gt; {
+    if (Array.isArray(data)) return data;
+    if (data &amp;&amp; Array.isArray(data.content)) return data.content;
+    return [];
+};
+
+/** Newest first. Items without a date sink to the bottom. */
+export const sortNewestFirst = (notifications) =&gt;
+    [...notifications].sort(
+        (a, b) =&gt; (Date.parse(b.sentAt) || 0) - (Date.parse(a.sentAt) || 0)
+    );
+
+export const getNotifications = async () =&gt; {
+    const res = await axios.get(
+        `${NOTIFICATION_API_BASE_URL()}/api/v1/notifications`,
+        getAuthConfig()
+    );
+    return sortNewestFirst(toNotificationList(res.data));
+};</code></pre></figure>
+<p><code>toNotificationList</code> is an <strong>Adapter</strong>. The endpoint might return a plain JSON array, or a Spring Data <code>Page</code> (<code>{ content: [...], totalElements, ... }</code>) if someone adds pagination later. The rest of the app shouldn't care, so we normalise both to an array at the edge. Anything else becomes an empty list instead of a crash.</p>
+<p>Two smaller details. <code>sortNewestFirst</code> copies before sorting (<code>[...notifications]</code>), because <code>Array.prototype.sort</code> mutates in place and mutating data you received is a classic source of weird React bugs. And <code>getAuthConfig</code> is reused from <code>client.js</code>, so both backends get the same <code>Bearer</code> token the same way.</p>
+</li>
+
+<li><h4>Write the custom hook: useNotifications</h4>
+<p>This is where the interesting logic lives. A <strong>custom hook</strong> is just a function whose name starts with <code>use</code> and which calls other hooks. It lets you pull stateful behaviour (here: fetch, poll, track errors, spot new items) out of a component so the component only has to render.</p>
+<figure class="code"><figcaption>frontend/react/src/hooks/useNotifications.js</figcaption>
+<pre><code class="language-javascript">import { useCallback, useEffect, useRef, useState } from "react";
+import { getNotifications } from "../services/notificationClient.js";
+import { errorMessage } from "../services/notification.js";
+
+export const POLL_INTERVAL_MS = 5000;
+
+/**
+ * Loads notifications once, then polls every `intervalMs` while `live` is true.
+ *
+ * Returns { notifications, loading, error, refreshing, lastUpdated, newIds, refresh }
+ *   - loading:    true only until the very first response (success or failure)
+ *   - refreshing: true while any request is in flight (drives the refresh button spinner)
+ *   - newIds:     ids that arrived after the first load (for a "new" badge)
+ */
+export function useNotifications({ intervalMs = POLL_INTERVAL_MS, live = true } = {}) {
+    const [notifications, setNotifications] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    const [error, setError] = useState(null);
+    const [lastUpdated, setLastUpdated] = useState(null);
+    const [newIds, setNewIds] = useState(() =&gt; new Set());
+
+    const inFlight = useRef(false);
+    const seenIds = useRef(null); // null = we have not loaded anything yet
+
+    const refresh = useCallback(async () =&gt; {
+        if (inFlight.current) return; // never stack requests if the server is slow
+        inFlight.current = true;
+        setRefreshing(true);
+        try {
+            const data = await getNotifications();
+            if (seenIds.current !== null) {
+                const fresh = data.filter(n =&gt; !seenIds.current.has(n.id)).map(n =&gt; n.id);
+                if (fresh.length) setNewIds(prev =&gt; new Set([...prev, ...fresh]));
+            }
+            seenIds.current = new Set(data.map(n =&gt; n.id));
+            setNotifications(data);
+            setError(null);
+            setLastUpdated(new Date());
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            inFlight.current = false;
+            setRefreshing(false);
+            setLoading(false);
+        }
+    }, []);
+
+    // initial load
+    useEffect(() =&gt; {
+        refresh();
+    }, [refresh]);
+
+    // polling - the cleanup function clears the interval on unmount / pause
+    useEffect(() =&gt; {
+        if (!live) return undefined;
+        const id = setInterval(refresh, intervalMs);
+        return () =&gt; clearInterval(id);
+    }, [live, intervalMs, refresh]);
+
+    return { notifications, loading, refreshing, error, lastUpdated, newIds, refresh };
+}</code></pre></figure>
+<p>Let's walk through the decisions, because each one fixes a real problem.</p>
+<p><strong>Why <code>useRef</code> for <code>inFlight</code> and <code>seenIds</code>?</strong> A ref is a mutable box that survives re-renders but doesn't <em>cause</em> one when it changes. These values are bookkeeping, not UI. <code>inFlight</code> stops requests from stacking up: if the server takes 7 seconds and we poll every 5, we'd otherwise have two requests racing, and the slower one could overwrite fresher data. <code>seenIds</code> starts as <code>null</code> to mean "first load", so we don't flag every item as "new" when the page opens.</p>
+<p><strong>Why <code>useCallback</code> with an empty dependency list?</strong> <code>refresh</code> is a dependency of both effects. Without <code>useCallback</code> it would be a new function on every render, so the polling effect would tear down and recreate its interval on every render. With it, <code>refresh</code> is stable for the life of the component. It can have empty deps because it only touches refs and state setters, which are stable too.</p>
+<p><strong>Why <code>loading</code> and <code>refreshing</code> separately?</strong> <code>loading</code> is true only until the very first answer, and drives the big spinner. Background polls shouldn't make the page flash a spinner every five seconds.</p>
+<div class="callout vim"><p class="t">In nvim: read the hook</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>useNotifications</code> opens <code>src/hooks/useNotifications.js</code></li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>getNotifications</code> lands in <code>notificationClient.js</code>; there, <kbd>g</kbd><kbd>r</kbd> on <code>toNotificationList</code> shows who uses the adapter. <kbd>Ctrl</kbd>+<kbd>o</kbd> twice to come back</li>
+  <li><kbd>*</kbd> on <code>inFlight</code>, then <kbd>n</kbd> cycles through every read and write of the guard</li>
+  <li><kbd>%</kbd> on the <code>{</code> after <code>useEffect(() =&gt;</code> jumps to the closing brace, right next to the dependency array <code>[live, intervalMs, refresh]</code></li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Theory: effects, cleanup and why intervals leak</p>
+  <p>An effect can return a function. React calls that <strong>cleanup</strong> before running the effect again (when a dependency changes) and when the component unmounts. Our polling effect depends on <code>live</code>: when you click Pause, <code>live</code> becomes false, React runs the cleanup (<code>clearInterval</code>), then re-runs the effect, which returns early. Resume flips it back and a fresh interval starts.</p>
+  <p>Forget the cleanup and every timer you ever started keeps firing after you leave the page: requests to a page nobody is looking at, and state updates on an unmounted component. In development, React's <code>StrictMode</code> deliberately mounts, unmounts and re-mounts each component once, precisely so a missing cleanup shows up as doubled requests right away instead of in production.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 220" role="img" aria-label="Polling timeline: the initial load at 0 seconds, polls at 5 and 10 seconds, the user pauses at 12 seconds so the cleanup clears the interval and no polls happen at 15 and 20, the user resumes at 22 seconds and a new interval polls at 27, then unmount clears it again.">
+  <defs><marker id="c10p-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <path class="ln" d="M40 120H870" marker-end="url(#c10p-a)"/>
+  <text class="sm" x="872" y="140" text-anchor="end">time (s)</text>
+  <g>
+    <circle cx="60" cy="120" r="8" fill="#ff7a1a"/><text class="sm" x="60" y="146" text-anchor="middle">0</text><text class="lbl" x="60" y="100" text-anchor="middle">initial</text><text class="lbl" x="60" y="84" text-anchor="middle">load</text>
+    <circle cx="200" cy="120" r="8" fill="#ff7a1a"/><text class="sm" x="200" y="146" text-anchor="middle">5</text><text class="lbl" x="200" y="100" text-anchor="middle">poll</text>
+    <circle cx="340" cy="120" r="8" fill="#ff7a1a"/><text class="sm" x="340" y="146" text-anchor="middle">10</text><text class="lbl" x="340" y="100" text-anchor="middle">poll</text>
+    <rect class="box hl" x="380" y="60" width="200" height="34" rx="8"/><text class="lbl" x="480" y="82" text-anchor="middle">Pause → cleanup: clearInterval</text>
+    <path class="ln dash" d="M396 94V112"/>
+    <circle cx="480" cy="120" r="7" class="box"/><text class="sm" x="480" y="146" text-anchor="middle">15 · skipped</text>
+    <circle cx="620" cy="120" r="7" class="box"/><text class="sm" x="620" y="146" text-anchor="middle">20 · skipped</text>
+    <rect class="box sky" x="640" y="60" width="130" height="34" rx="8"/><text class="lbl" x="705" y="82" text-anchor="middle">Resume: new interval</text>
+    <path class="ln dash" d="M676 94V112"/>
+    <circle cx="816" cy="120" r="8" fill="#ff7a1a"/><text class="sm" x="816" y="146" text-anchor="middle">27</text><text class="lbl" x="816" y="100" text-anchor="middle">poll</text>
+  </g>
+  <text class="sm" x="40" y="190">Orange dots are requests. Unmounting the page runs the same cleanup, so nothing fires after you leave. Chapter 11 proves all of this with fake timers.</text>
+</svg>
+<figcaption>Pause and resume are just a dependency change: React cleans up the old interval and the effect decides whether to start a new one.</figcaption>
+</figure>
+</li>
+
+<li><h4>Describe the types once: notificationTypes.js</h4>
+<p>Every notification type needs a label, an icon and a colour, in the tiles <em>and</em> in the timeline. The tempting version is a <code>switch</code> in each component. Instead:</p>
+<figure class="code"><figcaption>frontend/react/src/components/notifications/notificationTypes.js</figcaption>
+<pre><code class="language-javascript">import { FiEdit3, FiHelpCircle, FiUserPlus, FiUserX } from "react-icons/fi";
+
+// One place that decides how each notification type looks.
+// Keys are the values of notification-service's NotificationType enum, i.e. what
+// GET /api/v1/notifications returns in `type` (see contracts/notification-response.example.json).
+// NOT the Kafka event types (CUSTOMER_REGISTERED/...): the service translates those.
+export const NOTIFICATION_TYPES = {
+    WELCOME:         { label: "Registered", icon: FiUserPlus, colorPalette: "green" },
+    PROFILE_UPDATED: { label: "Updated",    icon: FiEdit3,    colorPalette: "blue" },
+    GOODBYE:         { label: "Deleted",    icon: FiUserX,    colorPalette: "red" },
+};
+
+const UNKNOWN_TYPE = { label: "Event", icon: FiHelpCircle, colorPalette: "gray" };
+
+export const typeMeta = (type) =&gt; NOTIFICATION_TYPES[type] ?? UNKNOWN_TYPE;
+
+const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+const UNITS = [
+    ["year", 60 * 60 * 24 * 365],
+    ["month", 60 * 60 * 24 * 30],
+    ["week", 60 * 60 * 24 * 7],
+    ["day", 60 * 60 * 24],
+    ["hour", 60 * 60],
+    ["minute", 60],
+    ["second", 1],
+];
+
+/** "5 minutes ago", "now", "yesterday"... */
+export const timeAgo = (isoDate, now = Date.now()) =&gt; {
+    const time = Date.parse(isoDate);
+    if (Number.isNaN(time)) return "";
+    const diffSeconds = Math.round((time - now) / 1000);
+    for (const [unit, seconds] of UNITS) {
+        if (Math.abs(diffSeconds) &gt;= seconds || unit === "second") {
+            return rtf.format(Math.round(diffSeconds / seconds), unit);
+        }
+    }
+    return "";
+};</code></pre></figure>
+<p>This is a lookup table standing in for the <strong>Strategy pattern</strong>: instead of branching on <code>type</code> all over the place, we look up an object that knows how that type is presented. Adding a type is one new line, and an unknown type (the notification-service adds <code>SUSPENDED</code> next month) falls back to a grey "Event" instead of crashing. That fallback is a tiny <strong>Null Object</strong>: callers never have to check for <code>undefined</code>.</p>
+<div class="callout warn">
+  <p class="t">The bug the E2E suite caught</p>
+  <p>The first version of this table was keyed on <code>CUSTOMER_REGISTERED</code> / <code>CUSTOMER_UPDATED</code> / <code>CUSTOMER_DELETED</code>: the <em>Kafka event</em> types. But the REST API doesn't return those. The notification-service turns each event into a notification of its own <code>NotificationType</code>, and <code>GET /api/v1/notifications</code> returns <code>"type": "WELCOME"</code>, <code>"PROFILE_UPDATED"</code> or <code>"GOODBYE"</code>. Every item fell through to the grey "Event" fallback and the counters stayed at 0.</p>
+  <p>Nobody noticed, because every test was green. The React tests mocked the API with <code>CUSTOMER_REGISTERED</code>, the notification-service tests asserted <code>WELCOME</code>. The mocks on each side agreed with themselves, but not with each other. Only the full-stack suite, which runs the real services together, saw the broken page (<a href="14-e2e-fullstack.html">chapter 14</a>).</p>
+  <p>The fix: the API is the source of truth, so both frontends now key on <code>WELCOME</code> / <code>PROFILE_UPDATED</code> / <code>GOODBYE</code>. And their unit tests now mock with one shared fixture, <code>contracts/notification-response.example.json</code>, written from <code>NotificationResponse</code> and the enum, so React and Angular can't drift apart again. The next step up is a consumer-driven contract test (Pact or Spring Cloud Contract) that checks that fixture against the real service in CI.</p>
+</div>
+<p><code>timeAgo</code> uses the built-in <code>Intl.RelativeTimeFormat</code>, so "5 minutes ago", "yesterday" and "now" come from the browser, no date library needed. It takes <code>now</code> as a parameter (defaulting to <code>Date.now()</code>) so a test can pass a fixed time and get a deterministic answer.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>notificationTypes</code> opens <code>src/components/notifications/notificationTypes.js</code></li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> with the cursor on <code>WELCOME</code> greps that word across the repo: both frontends, the contract fixture and the notification-service enum</li>
+  <li><kbd>Space</kbd><kbd>-</kbd> then <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>notification-response.example.json</code> keeps the contract open below; <kbd>Ctrl</kbd>+<kbd>j</kbd> / <kbd>Ctrl</kbd>+<kbd>k</kbd> moves between them</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on <code>typeMeta</code> renames it here and in <code>Notifications.jsx</code> at once (try it, then <kbd>u</kbd> in each buffer if you prefer the old name)</li>
+</ul></div>
+</li>
+
+<li><h4>Render it: the Notifications page</h4>
+<p>The page is a <strong>container</strong>: it owns state (<code>live</code>, the manual-refresh spinner), calls the hook, and decides which state to show. The small components above it are <strong>presentational</strong>: they get props and return markup, with no fetching and no state. Here's one of those:</p>
+<figure class="code"><figcaption>frontend/react/src/Notifications.jsx (NotificationItem)</figcaption>
+<pre><code class="language-jsx">const NotificationItem = ({ notification, isNew }) =&gt; {
+    const { type, subject, message, recipientName, recipientEmail, customerId, sentAt } = notification;
+    const meta = typeMeta(type);
+    return (
+        &lt;Timeline.Item data-testid="notification-item" data-type={type}&gt;
+            &lt;Timeline.Connector&gt;
+                &lt;Timeline.Separator /&gt;
+                &lt;Timeline.Indicator bg={`${meta.colorPalette}.solid`} color={`${meta.colorPalette}.contrast`}&gt;
+                    &lt;Icon as={meta.icon} /&gt;
+                &lt;/Timeline.Indicator&gt;
+            &lt;/Timeline.Connector&gt;
+            &lt;Timeline.Content pb="6"&gt;
+                &lt;HStack gap="2" wrap="wrap"&gt;
+                    &lt;Timeline.Title fontWeight="semibold"&gt;{subject}&lt;/Timeline.Title&gt;
+                    &lt;Badge colorPalette={meta.colorPalette} variant="subtle"&gt;{meta.label}&lt;/Badge&gt;
+                    {isNew &amp;&amp; &lt;Badge colorPalette="purple" variant="solid"&gt;new&lt;/Badge&gt;}
+                &lt;/HStack&gt;
+                &lt;Timeline.Description title={sentAt ? new Date(sentAt).toLocaleString() : undefined}&gt;
+                    {timeAgo(sentAt)}
+                &lt;/Timeline.Description&gt;
+                {message &amp;&amp; &lt;Text textStyle="sm" mt="1"&gt;{message}&lt;/Text&gt;}
+                &lt;Text textStyle="xs" color="fg.muted" mt="1"&gt;
+                    to {recipientName} &amp;lt;{recipientEmail}&amp;gt; · customer #{customerId}
+                &lt;/Text&gt;
+            &lt;/Timeline.Content&gt;
+        &lt;/Timeline.Item&gt;
+    );
+};</code></pre></figure>
+<p>Note the backticks in <code>bg={`${meta.colorPalette}.solid`}</code>: Chakra 3 colour palettes expose semantic tokens like <code>green.solid</code>, <code>green.subtle</code>, <code>green.fg</code>, so a single palette name from our lookup table gives us a matching background, text and badge. The <code>&amp;lt;</code> and <code>&amp;gt;</code> in the JSX render as literal angle brackets around the email address.</p>
+<p>And the container:</p>
+<figure class="code"><figcaption>frontend/react/src/Notifications.jsx (the page component)</figcaption>
+<pre><code class="language-jsx">const Notifications = ({ intervalMs = POLL_INTERVAL_MS }) =&gt; {
+    const [live, setLive] = useState(true);
+    const [manualRefresh, setManualRefresh] = useState(false);
+    const { notifications, loading, error, lastUpdated, newIds, refresh } =
+        useNotifications({ intervalMs, live });
+
+    // only spin the button for clicks, not for every background poll
+    const handleRefresh = async () =&gt; {
+        setManualRefresh(true);
+        await refresh();
+        setManualRefresh(false);
+    };
+
+    const counts = Object.keys(NOTIFICATION_TYPES).map(type =&gt; ({
+        type,
+        count: notifications.filter(n =&gt; n.type === type).length,
+    }));
+
+    return (
+        &lt;SidebarWithHeader&gt;
+            &lt;Stack gap="6" maxW="3xl" mx="auto"&gt;
+                &lt;Flex justify="space-between" align={{ base: "start", md: "center" }} gap="4"
+                      direction={{ base: "column", md: "row" }}&gt;
+                    &lt;Box&gt;
+                        &lt;Heading as="h1" size="2xl"&gt;Activity&lt;/Heading&gt;
+                        &lt;Text color="fg.muted"&gt;
+                            Live feed from the notification-service
+                        &lt;/Text&gt;
+                    &lt;/Box&gt;
+                    &lt;HStack gap="3"&gt;
+                        &lt;Status.Root colorPalette={live ? "green" : "gray"} aria-live="polite"&gt;
+                            &lt;Status.Indicator /&gt;
+                            {live ? `Live · every ${intervalMs / 1000}s` : "Paused"}
+                        &lt;/Status.Root&gt;
+                        &lt;Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =&gt; setLive(l =&gt; !l)}
+                            aria-label={live ? "Pause live updates" : "Resume live updates"}
+                        &gt;
+                            {live ? &lt;FiPause /&gt; : &lt;FiPlay /&gt;} {live ? "Pause" : "Resume"}
+                        &lt;/Button&gt;
+                        &lt;Button size="sm" colorPalette="blue" onClick={handleRefresh} loading={manualRefresh}&gt;
+                            &lt;FiRefreshCw /&gt; Refresh
+                        &lt;/Button&gt;
+                    &lt;/HStack&gt;
+                &lt;/Flex&gt;
+
+                {lastUpdated &amp;&amp; (
+                    &lt;Text textStyle="xs" color="fg.subtle" data-testid="last-updated"&gt;
+                        Last updated {lastUpdated.toLocaleTimeString()}
+                    &lt;/Text&gt;
+                )}
+
+                {error &amp;&amp; (
+                    &lt;Alert.Root status="error" data-testid="notifications-error"&gt;
+                        &lt;Alert.Indicator /&gt;
+                        &lt;Alert.Content&gt;
+                            &lt;Alert.Title&gt;Couldn't load activity&lt;/Alert.Title&gt;
+                            &lt;Alert.Description&gt;{error}&lt;/Alert.Description&gt;
+                        &lt;/Alert.Content&gt;
+                        &lt;Button size="sm" variant="outline" onClick={handleRefresh}&gt;Try again&lt;/Button&gt;
+                    &lt;/Alert.Root&gt;
+                )}
+
+                {loading ? (
+                    &lt;VStack py="10" role="status"&gt;
+                        &lt;Spinner size="lg" color="blue.500" /&gt;
+                        &lt;Text color="fg.muted"&gt;Loading activity…&lt;/Text&gt;
+                    &lt;/VStack&gt;
+                ) : (
+                    &lt;&gt;
+                        &lt;SimpleGrid columns={{ base: 1, sm: 3 }} gap="4"&gt;
+                            {counts.map(c =&gt; &lt;StatTile key={c.type} {...c} /&gt;)}
+                        &lt;/SimpleGrid&gt;
+
+                        {notifications.length === 0 &amp;&amp; !error ? (
+                            &lt;EmptyState.Root data-testid="notifications-empty"&gt;
+                                &lt;EmptyState.Content&gt;
+                                    &lt;EmptyState.Indicator&gt;&lt;FiInbox /&gt;&lt;/EmptyState.Indicator&gt;
+                                    &lt;EmptyState.Title&gt;No activity yet&lt;/EmptyState.Title&gt;
+                                    &lt;EmptyState.Description&gt;
+                                        Register, update or delete a customer and it will show up here.
+                                    &lt;/EmptyState.Description&gt;
+                                &lt;/EmptyState.Content&gt;
+                            &lt;/EmptyState.Root&gt;
+                        ) : (
+                            &lt;Timeline.Root size="lg" variant="subtle" aria-label="Activity timeline"&gt;
+                                {notifications.map(n =&gt; (
+                                    &lt;NotificationItem key={n.id ?? n.eventId} notification={n} isNew={newIds.has(n.id)} /&gt;
+                                ))}
+                            &lt;/Timeline.Root&gt;
+                        )}
+                    &lt;/&gt;
+                )}
+            &lt;/Stack&gt;
+        &lt;/SidebarWithHeader&gt;
+    );
+};</code></pre></figure>
+<p>A few things worth noticing:</p>
+<ul>
+  <li><strong>Every state has a screen.</strong> Loading (spinner with <code>role="status"</code>), error (an alert with "Try again"), empty (an <code>EmptyState</code> that tells you how to make something appear), and the happy path. Designing all four is the difference between a demo and a product.</li>
+  <li><strong>The error doesn't hide old data.</strong> If a poll fails, the alert shows <em>above</em> the timeline you already had. A flaky network shouldn't erase what you were reading.</li>
+  <li><strong><code>manualRefresh</code> vs <code>refreshing</code>.</strong> The Refresh button spins only when <em>you</em> clicked it, not on every background poll.</li>
+  <li><strong>Accessibility hooks.</strong> <code>aria-live="polite"</code> on the status means screen readers announce "Paused". The pause button's <code>aria-label</code> changes with the state. Those same labels are what the tests in <a href="11-react-testing.html">Chapter 11</a> click.</li>
+  <li><strong><code>intervalMs</code> is a prop</strong> with a default. Production never passes it; it's a seam for tests and future tweaking.</li>
+</ul>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>Notifications.jsx</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> to jump between <code>NotificationItem</code> and <code>Notifications</code></li>
+  <li><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> on the <code>{isNew &amp;&amp; &lt;Badge …&gt;new&lt;/Badge&gt;}</code> line: inside JSX it comments with <code>{/* … */}</code>, not <code>//</code>. Save and the badge is gone from the dev server; <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> again brings it back</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>handleRefresh</code> in the <code>onClick</code> jumps to the handler; <kbd>g</kbd><kbd>d</kbd> on <code>useNotifications</code> opens the hook</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>aria-label</code> lists the labels <a href="11-react-testing.html">Chapter 11</a>'s tests will click</li>
+</ul></div>
+</li>
+
+<li><h4>Wire up the route and the sidebar</h4>
+<p>The route is already in <code>routes.jsx</code> (<code>/notifications</code>, wrapped in <code>ProtectedRoute</code>). The sidebar gets one more entry, and the header's bell icon links to the same page:</p>
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (LinkItems)</figcaption>
+<pre><code class="language-jsx">export const LinkItems = [
+    { name: 'Home', route: '/dashboard', icon: FiHome },
+    { name: 'Customers', route: '/dashboard/customers', icon: FiUsers },
+    { name: 'Activity', route: '/notifications', icon: FiActivity },
+    { name: 'Settings', route: '/dashboard/settings', icon: FiSettings },
+];</code></pre></figure>
+</li>
+</ol>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: see it live</p>
+  <p>Start the stack (<a href="01-setup.html">Chapter 1</a> shows the one-command compose setup), then the dev server, log in, and open Activity. In a second tab, register or update a customer. Within about five seconds a new item appears with a purple "new" badge.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd frontend/react
+nvm use            # reads .nvmrc -&gt; Node 24
+npm ci
+npm run dev        # http://localhost:5173</code></pre></figure>
+  <p>If you see "Couldn't load activity · Network Error", look for a failed <code>OPTIONS</code> request to <code>:8081</code> in DevTools. That's the CORS preflight from step 1.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim: dev server in a split</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> for a vertical split, <code>:term</code>, <kbd>i</kbd>, then <code>cd frontend/react &amp;&amp; npm run dev</code></li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> hops between your code and the Vite log; every <code>:w</code> hot-reloads the page</li>
+  <li>In the log, <kbd>Esc</kbd><kbd>Esc</kbd> then <code>/error</code> searches the scrollback; <kbd>i</kbd> and <kbd>Ctrl</kbd>+<kbd>c</kbd> stops the server when you are done</li>
+</ul></div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Why does <code>useNotifications</code> keep <code>inFlight</code> in a <code>useRef</code> instead of <code>useState</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It must be readable and writable immediately inside <code>refresh</code>, and changing it shouldn't trigger a re-render</button>
+    <button data-k="b" type="button">Refs are faster than state for booleans</button>
+    <button data-k="c" type="button"><code>useState</code> can't hold booleans inside a <code>useCallback</code></button>
+  </div>
+  <p class="explain">State updates are applied on the next render, so a second <code>refresh</code> call in the same tick would still see the old value, and every change would cause a pointless render. A ref updates synchronously and silently, which is exactly what a "request in progress" guard needs.</p>
+</div>
+
+<h2 id="patterns">The patterns, in one place</h2>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Pattern</th><th>Where</th><th>What it buys us</th></tr></thead>
+  <tbody>
+    <tr><td>Custom hook</td><td><code>useNotifications</code></td><td>Polling logic testable on its own, page component stays readable</td></tr>
+    <tr><td>Provider (Context)</td><td><code>AuthProvider</code> / <code>useAuth</code></td><td>Login state available everywhere without prop drilling</td></tr>
+    <tr><td>Container / presentational</td><td><code>Notifications</code> vs <code>NotificationItem</code>, <code>StatTile</code></td><td>Dumb components are trivial to restyle and reuse</td></tr>
+    <tr><td>Adapter</td><td><code>toNotificationList</code>, <code>MyTextInput</code></td><td>Array-or-Page and Formik-to-Chakra differences stop at one function</td></tr>
+    <tr><td>Strategy-style lookup table + Null Object</td><td><code>NOTIFICATION_TYPES</code>, <code>typeMeta</code></td><td>New event type = one line; unknown types don't crash</td></tr>
+    <tr><td>Facade</td><td><code>services/notification.js</code></td><td>Chakra's toast rewrite touched one file</td></tr>
+    <tr><td>Compound components</td><td>Chakra 3 <code>Drawer.*</code>, <code>Dialog.*</code>, <code>Field.*</code></td><td>Flexible structure, accessible by default</td></tr>
+  </tbody>
+</table>
+</div>
+<p><a href="19-design-patterns.html">Chapter 19</a> goes deeper on each of these, with the backend equivalents next to them.</p>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">Mission 1: a fourth event type</p>
+  <p>The backend team says they'll soon publish <code>CUSTOMER_PROFILE_IMAGE_UPLOADED</code> events, and the notification-service will turn them into a new notification type, <code>PROFILE_IMAGE_UPLOADED</code>. Make the Activity page ready for it: a "Photo" label, the <code>FiImage</code> icon, and the purple palette. Then add an assertion to <code>notificationTypes.test.js</code>. How many files did you have to touch? (If the answer is more than two, look again.)</p>
+  <details><summary>Hint</summary><p>The tiles are built from <code>Object.keys(NOTIFICATION_TYPES)</code>, so they'll pick up the new type by themselves. Think about whether a 4-column tile row still fits: <code>SimpleGrid columns={{ base: 1, sm: 3 }}</code>.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-javascript">// notificationTypes.js
+import { FiEdit3, FiHelpCircle, FiImage, FiUserPlus, FiUserX } from "react-icons/fi";
+
+export const NOTIFICATION_TYPES = {
+    WELCOME:                { label: "Registered", icon: FiUserPlus, colorPalette: "green" },
+    PROFILE_UPDATED:        { label: "Updated",    icon: FiEdit3,    colorPalette: "blue" },
+    GOODBYE:                { label: "Deleted",    icon: FiUserX,    colorPalette: "red" },
+    PROFILE_IMAGE_UPLOADED: { label: "Photo",      icon: FiImage,    colorPalette: "purple" },
+};
+
+// notificationTypes.test.js, inside 'maps each notification type to a label and colour'
+expect(typeMeta('PROFILE_IMAGE_UPLOADED'))
+    .toMatchObject({ label: 'Photo', colorPalette: 'purple' });
+
+// Notifications.jsx (optional): make room for four tiles
+// &lt;SimpleGrid columns={{ base: 2, md: 4 }} gap="4"&gt;</code></pre>
+  <p>Two files, plus an optional layout tweak. That's the lookup table doing its job. One thing to watch: the "new" badge is also purple, so you might pick <code>teal</code> instead to keep them apart.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: stop polling when nobody's looking</p>
+  <p>Polling a hidden browser tab every five seconds wastes battery and server time. Write a <code>usePageVisible()</code> hook that returns <code>true</code> while the tab is visible, and use it so the Activity page only polls when it's live <em>and</em> visible. Bonus: refresh once when the tab becomes visible again, so the user doesn't stare at stale data for up to five seconds.</p>
+  <details><summary>Hint</summary><p>The browser fires <code>visibilitychange</code> on <code>document</code>, and <code>document.visibilityState</code> is <code>"visible"</code> or <code>"hidden"</code>. Subscribe in an effect, and don't forget the cleanup. The hook already has a <code>live</code> option, so the page change is one line.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-jsx">// src/hooks/usePageVisible.js
+import { useEffect, useState } from "react";
+
+export function usePageVisible() {
+    const [visible, setVisible] = useState(() =&gt; document.visibilityState === "visible");
+    useEffect(() =&gt; {
+        const onChange = () =&gt; setVisible(document.visibilityState === "visible");
+        document.addEventListener("visibilitychange", onChange);
+        return () =&gt; document.removeEventListener("visibilitychange", onChange);
+    }, []);
+    return visible;
+}
+
+// Notifications.jsx
+const visible = usePageVisible();
+const { notifications, loading, error, lastUpdated, newIds, refresh } =
+    useNotifications({ intervalMs, live: live &amp;&amp; visible });
+
+// bonus: catch up as soon as the tab is visible again
+useEffect(() =&gt; {
+    if (visible &amp;&amp; live) refresh();
+}, [visible, live, refresh]);</code></pre>
+  <p>Notice we didn't touch <code>useNotifications</code> at all: it already treats "should I poll?" as an input. Hooks compose. (The bonus effect also fires on the first render, which means one extra request on page load; guard it with a ref if that bothers you.)</p>
+  </details>
+</div>
+
+<p>Next up: proving all of this works, without a backend, without a browser, and then with a real one. <a href="11-react-testing.html">On to Chapter 11</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

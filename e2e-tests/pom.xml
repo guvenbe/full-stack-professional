@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!--
+      Full-stack end-to-end tests: React (real browser) -> backend -> Postgres/Kafka -> notification-service.
+      Not a Spring Boot app, so we import the Boot BOM only for consistent versions
+      (JUnit 6, Testcontainers 2, AssertJ, Awaitility, Jackson 3) instead of using it as parent.
+
+      Prerequisites (run.sh does all of it):
+        1. backend + notification-service fat jars built (mvn -DskipTests package)
+        2. frontend/react node_modules installed (npm ci) and Node 24 on PATH or -De2e.node.dir
+      Then: mvn -B verify
+    -->
+    <groupId>com.amigoscode</groupId>
+    <artifactId>e2e-tests</artifactId>
+    <version>1.0-SNAPSHOT</version>
+    <name>e2e-tests</name>
+
+    <properties>
+        <java.version>25</java.version>
+        <maven.compiler.release>25</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <spring-boot.version>4.2.0</spring-boot.version>
+        <playwright.version>1.65.2</playwright.version>
+        <selenium.version>4.55.0</selenium.version>
+
+        <maven-compiler-plugin.version>3.16.0</maven-compiler-plugin.version>
+        <maven-surefire-plugin.version>3.7.0</maven-surefire-plugin.version>
+        <exec-maven-plugin.version>3.8.0</exec-maven-plugin.version>
+
+        <!-- defaults for the harness; override with -D... -->
+        <e2e.repo.root>${project.basedir}/..</e2e.repo.root>
+        <e2e.apps>process</e2e.apps>
+        <e2e.node.dir/>
+        <e2e.headless>true</e2e.headless>
+        <e2e.selenium.container>false</e2e.selenium.container>
+        <!-- JUnit tags to skip, e.g. -De2e.excludedGroups=known-bug to quarantine tests that document
+             a known app bug. Empty: nothing is quarantined right now. -->
+        <e2e.excludedGroups/>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-dependencies</artifactId>
+                <version>${spring-boot.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <!-- test framework -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.assertj</groupId>
+            <artifactId>assertj-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- infrastructure -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-selenium</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- browsers -->
+        <dependency>
+            <groupId>com.microsoft.playwright</groupId>
+            <artifactId>playwright</artifactId>
+            <version>${playwright.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.seleniumhq.selenium</groupId>
+            <artifactId>selenium-java</artifactId>
+            <version>${selenium.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- API client: JSON via Jackson 3 (same as the apps) -->
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- logging for Testcontainers / Selenium -->
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>${maven-compiler-plugin.version}</version>
+            </plugin>
+            <!-- there are no unit tests here: every test is an *E2E run by failsafe -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>${maven-surefire-plugin.version}</version>
+                <configuration>
+                    <skip>true</skip>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>${maven-surefire-plugin.version}</version>
+                <configuration>
+                    <includes>
+                        <include>**/*E2E.java</include>
+                    </includes>
+                    <groups>e2e</groups>
+                    <excludedGroups>${e2e.excludedGroups}</excludedGroups>
+                    <!-- TCP channel to the forked JVM: Playwright's first-run browser download
+                         writes to stdout, which would otherwise "corrupt" the default stdout channel -->
+                    <forkNode implementation="org.apache.maven.plugin.surefire.extensions.SurefireForkNodeFactory"/>
+                    <systemPropertyVariables>
+                        <e2e.repo.root>${e2e.repo.root}</e2e.repo.root>
+                        <e2e.apps>${e2e.apps}</e2e.apps>
+                        <e2e.node.dir>${e2e.node.dir}</e2e.node.dir>
+                        <e2e.headless>${e2e.headless}</e2e.headless>
+                        <e2e.selenium.container>${e2e.selenium.container}</e2e.selenium.container>
+                        <e2e.output.dir>${project.build.directory}</e2e.output.dir>
+                    </systemPropertyVariables>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+            <!-- mvn exec:java -Dexec.args="install chromium"  (pre-download Playwright's browser) -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>${exec-maven-plugin.version}</version>
+                <configuration>
+                    <mainClass>com.microsoft.playwright.CLI</mainClass>
+                    <classpathScope>test</classpathScope>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

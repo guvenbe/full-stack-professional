@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 1: Your toolbox · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Set up Java 25 with SDKMAN, Maven, Node 24 with nvm, Docker Desktop and IntelliJ, tour the repository, understand the docker-compose file (Postgres 19, Kafka 4.4 in KRaft mode with dual listeners, Kafka UI, healthchecks), build the images with Jib and smoke-test the whole stack with curl.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 1</p>
+    <h1>Your toolbox, and the whole stack in one command</h1>
+    <p class="lede">By the end of this chapter you'll have the right Java, Node and Docker on your machine, you'll know your way around the repo, and you'll have registered a customer, logged in and watched a welcome notification arrive through Kafka, all from your terminal.</p>
+    <div class="meta"><span>~50 min</span><span>Java 25</span><span>Node 24</span><span>Docker Compose</span><span>Kafka KRaft</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Your laptop holds the tools: Java 25, Maven, Node 24 and Docker. One docker compose up command starts Postgres, Kafka, Kafka UI, the customer API, the notification service and the React app.">
+      <defs>
+        <marker id="s1h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="s1h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="40" width="170" height="230" rx="14" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="80" width="138" height="34" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="122" width="138" height="34" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="164" width="138" height="34" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="206" width="138" height="34" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="290" y="20" width="216" height="290" rx="14" fill="rgb(255 255 255 / .35)" stroke-dasharray="6 4"/>
+        <rect x="306" y="56" width="88" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="402" y="56" width="88" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="306" y="112" width="88" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="402" y="112" width="88" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="306" y="168" width="184" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="306" y="224" width="184" height="44" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <path d="M184 223H286" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#s1h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="99" y="66">Your laptop</text>
+        <text x="398" y="44">docker compose</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="13" text-anchor="middle">
+        <text x="99" y="102">Java 25 + Maven</text>
+        <text x="99" y="144">Node 24 (nvm)</text>
+        <text x="99" y="186">IntelliJ IDEA</text>
+        <text x="99" y="228">Docker Desktop</text>
+        <text x="350" y="83">Postgres</text>
+        <text x="446" y="83">Kafka</text>
+        <text x="350" y="139">Kafka UI</text>
+        <text x="446" y="139">React</text>
+        <text x="398" y="195">amigoscode-api</text>
+        <text x="398" y="251">notification-service</text>
+        <text x="235" y="212" font-size="12">up -d</text>
+        <text x="235" y="244" font-size="12">one command</text>
+        <text x="398" y="296" font-size="12">six containers, one network</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why a whole chapter on setup?</h2>
+<p>Because setup is where courses quietly lose people. You follow along, something says <code>Unsupported class file major version 69</code> or <code>The Angular CLI requires a minimum Node.js version</code>, and suddenly you're debugging your laptop instead of learning Kafka.</p>
+<p>So let's spend fifty minutes doing it properly, once. The plan:</p>
+<ol>
+  <li>Install (or check) the four tools: Java 25, Maven, Node 24 and Docker. Plus a few IntelliJ settings that save real time, and a Neovim setup if that's where your fingers live.</li>
+  <li>Walk through the repo so you know where everything lives.</li>
+  <li>Read <code>docker-compose.yml</code> line by line. It's short, but it hides one of the most misunderstood bits of Kafka: listeners.</li>
+  <li>Build the images, start the stack and poke it with <code>curl</code> until a welcome notification pops out the other end.</li>
+</ol>
+<div class="callout human">
+  <p class="t">The one rule I'd tape to my monitor</p>
+  <p>Check versions <em>before</em> you debug anything. Half of the "weird" errors in this course turn out to be the wrong JDK in one terminal tab, an old Node picked up by IntelliJ, or a Docker disk that's quietly full. Every section below ends with a "check" command. Run it.</p>
+</div>
+
+<h2 id="java">Java 25 and Maven with SDKMAN</h2>
+<p>Java 25 is the current long-term-support release, and it's what both Spring Boot services compile against (<code>&lt;java.version&gt;25&lt;/java.version&gt;</code> in each <code>pom.xml</code>). You can install it any way you like, but I'd strongly suggest <a href="https://sdkman.io">SDKMAN</a>. It lets you keep several JDKs side by side and switch per terminal or per project. That matters, because you almost certainly have other projects still on 17 or 21.</p>
+
+<ol class="steps">
+  <li><h4>Install SDKMAN (skip if you have it)</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -s "https://get.sdkman.io" | bash
+# open a new terminal, then:
+sdk version</code></pre></figure></li>
+
+  <li><h4>Install Temurin 25 and Maven</h4>
+  <p>Temurin is the Eclipse Adoptium build of OpenJDK, and it's the same base image our containers use (<code>eclipse-temurin:25</code>), so your laptop and your Docker images run the same JVM.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">sdk list java | grep -i tem      # find the exact 25.x identifier
+sdk install java 25.0.5-tem
+sdk default java 25.0.5-tem
+sdk install maven</code></pre></figure>
+  <p>The identifier changes with every patch release, so copy whatever <code>sdk list java</code> shows for the newest 25.</p></li>
+
+  <li><h4>Check it</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">java -version
+mvn -v</code></pre></figure>
+  <p>You want to see something like this. The part that matters is <code>25</code> on both lines: Maven runs on whatever <code>JAVA_HOME</code> points at, and that's the JDK that compiles your code.</p>
+  <figure class="code"><figcaption>Expected output (trimmed)</figcaption>
+<pre><code class="language-bash">openjdk version "25.0.5" 2026-10-20 LTS
+OpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)
+Apache Maven 3.10.0
+Java version: 25.0.5, vendor: Eclipse Adoptium</code></pre></figure></li>
+</ol>
+
+<div class="callout tip">
+  <p class="t">Per-project Java with .sdkmanrc</p>
+  <p>Run <code>sdk env init</code> in the repo root and it writes a <code>.sdkmanrc</code> pinned to your current JDK. After that, <code>sdk env</code> (or <code>sdkman_auto_env=true</code> in <code>~/.sdkman/etc/config</code>) switches automatically when you <code>cd</code> in. Your other projects keep their own Java.</p>
+</div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "release version 25 not supported"</p>
+  <p>If Maven says <code>error: release version 25 not supported</code>, Maven is running on an older JDK even though <code>java -version</code> looks right. The usual culprit is a <code>JAVA_HOME</code> exported in <code>~/.zshrc</code> that points at an old JDK. Delete that line and let SDKMAN manage it. <code>mvn -v</code> prints the Java it really uses.</p>
+</div>
+
+<h2 id="node">Node 24 with nvm (and why exactly 24)</h2>
+<p>Both frontends need Node. The React app would run on older versions, but Angular is picky, and on purpose. Angular 22 checks the Node version when the CLI starts and refuses to run below <code>22.22.3</code> or <code>24.15.0</code>:</p>
+<figure class="code"><figcaption>frontend/angular/package.json (excerpt)</figcaption>
+<pre><code class="language-json">"engines": {
+  "node": "^22.22.3 || ^24.15.0 || &gt;=26.0.0"
+},</code></pre></figure>
+<p>When the agents upgrading this repo first tried Angular 22 on Node 22.17, <code>ng</code> exited straight away with <em>"The Angular CLI requires a minimum Node.js version of v22.22.3 or v24.15.0 or v26.0.0"</em>. Rather than juggle two minimums, both frontends standardised on <strong>Node 24 LTS</strong>. Each one has a <code>.nvmrc</code> containing just <code>24</code>, the React app declares <code>"node": "&gt;=24"</code>, and CI reads the same file with <code>node-version-file</code>. One source of truth.</p>
+
+<ol class="steps">
+  <li><h4>Install nvm</h4>
+  <p>Follow the install line from <a href="https://github.com/nvm-sh/nvm">nvm-sh/nvm</a> (it's a <code>curl … | bash</code> like SDKMAN), then open a new terminal.</p></li>
+  <li><h4>Install Node 24 and let .nvmrc pick it</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">nvm install 24
+cd frontend/angular &amp;&amp; nvm use     # reads .nvmrc → 24
+node -v                            # v24.x, needs to be ≥ 24.15
+npm -v                             # 11.x</code></pre></figure></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Gotcha: IntelliJ uses its own Node</p>
+  <p>Your terminal says v24, but the npm tool window in IntelliJ still fails? IntelliJ remembers the Node interpreter per project. Go to <em>Settings → Languages &amp; Frameworks → Node.js</em> and point it at the nvm one (<code>~/.nvm/versions/node/v24…/bin/node</code>).</p>
+</div>
+
+<h2 id="docker">Docker Desktop, and the disk nobody checks</h2>
+<p>Docker does two jobs in this course. It runs the stack (<code>docker compose up</code>), and it runs your tests: Testcontainers starts a real Postgres and a real Kafka for the backend and notification-service test suites. So Docker needs to be running whenever you run <code>mvn verify</code>.</p>
+<p>Install <a href="https://www.docker.com/products/docker-desktop/">Docker Desktop</a> (or OrbStack, Colima or Rancher Desktop on a Mac, or plain Docker Engine on Linux; all work). Give it at least 6 GB of memory, because Kafka, Postgres and two JVMs add up. Then check two things.</p>
+
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker version --format '{{.Server.Version}} {{.Server.Arch}}'
+docker compose version
+docker system df</code></pre></figure>
+
+<p>That last one is the important one. It tells you how much of Docker's disk you're using:</p>
+<figure class="code"><figcaption>Example output (yours will differ)</figcaption>
+<pre><code class="language-bash">TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          41        9         17.2GB    9.8GB (56%)
+Containers      12        6         210MB     180MB (85%)
+Local Volumes   23        8         4.1GB     1.2GB (29%)
+Build Cache     30        0         2.3GB     2.3GB</code></pre></figure>
+
+<h3>The "No space left on device" story</h3>
+<p>Here's something that actually happened while this course was being built. The backend tests suddenly failed with this:</p>
+<figure class="code"><figcaption>Test output</figcaption>
+<pre><code class="language-bash">initdb: error: could not create directory "/var/lib/postgresql/19/docker/pg_wal": No space left on device</code></pre></figure>
+<p>...plus a Kafka container that never became ready. The laptop had plenty of free disk. But Docker Desktop on macOS and Windows runs containers inside a small Linux VM with its <em>own</em> virtual disk, and that disk (58 GB in this case) was at 100%. Your Mac's Finder knows nothing about it. That's why <code>docker system df</code> is the check, not "About This Mac".</p>
+<p>You have three ways out:</p>
+<ul>
+  <li><strong>Clean up.</strong> <code>docker image prune</code> (dangling images), <code>docker builder prune</code> (build cache), <code>docker container prune</code> (stopped containers). Read what each one deletes before you say yes. <code>docker volume prune</code> deletes database data, so be careful with that one.</li>
+  <li><strong>Grow the disk.</strong> Docker Desktop → <em>Settings → Resources → Disk usage limit</em>.</li>
+  <li><strong>Don't write to the disk at all in tests.</strong> This is what we did, and it's worth knowing about anyway.</li>
+</ul>
+
+<div class="callout theory">
+  <p class="t">Theory: tmpfs, a filesystem that lives in RAM</p>
+  <p>A <em>tmpfs</em> mount is a directory backed by memory instead of disk. Writes are fast, nothing touches the VM disk, and everything vanishes when the container stops. That last property sounds bad, but for a test database it's exactly what you want: every run starts clean anyway. Testcontainers lets you mount one with <code>withTmpFs(...)</code>.</p>
+</div>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java (excerpt)</figcaption>
+<pre><code class="language-java">public static final PostgreSQLContainer POSTGRES =
+        new PostgreSQLContainer("postgres:19.0-alpine")
+                .withDatabaseName("amigoscode-test")
+                .withUsername("amigoscode")
+                .withPassword("password")
+                // tmpfs: the data directory lives in RAM. Faster, and nothing is written to Docker's disk.
+                // Since Postgres 18 the image keeps data under /var/lib/postgresql/&lt;major&gt;/docker.
+                .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+// org.testcontainers.kafka.KafkaContainer runs the official apache/kafka image in KRaft mode
+public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.4.0")
+        .withEnv("KAFKA_LOG_DIRS", "/var/lib/kafka/data")
+        // mode=1777: the apache/kafka image runs as a non-root user, a default tmpfs is root-only
+        .withTmpFs(Map.of("/var/lib/kafka/data", "rw,mode=1777", "/opt/kafka/logs", "rw,mode=1777"));</code></pre></figure>
+<p>Notice the <code>mode=1777</code> on the Kafka mounts. A fresh tmpfs belongs to root, and the <code>apache/kafka</code> image runs as a non-root user, so without that flag Kafka can't write its own log directory. That one cost a while to figure out. We'll come back to this class properly in <a href="04-backend-testing.html">Chapter 4</a>.</p>
+
+<h2 id="intellij">IntelliJ tips that pay for themselves</h2>
+<p>Any editor works, but if you use IntelliJ IDEA, these five settings remove most of the friction:</p>
+<ul>
+  <li><strong>Project SDK = 25.</strong> <em>File → Project Structure → Project → SDK</em>. Pick the SDKMAN one (<code>~/.sdkman/candidates/java/25.0.5-tem</code>). Language level: 25.</li>
+  <li><strong>Maven runner JRE = Project SDK.</strong> <em>Settings → Build Tools → Maven → Runner → JRE</em>. Otherwise IntelliJ can build with its bundled JDK and you get the "release version not supported" error from earlier.</li>
+  <li><strong>Open the root, import each pom.</strong> Open the repo folder, then right-click <code>backend/pom.xml</code> and <code>notification-service/pom.xml</code> → <em>Add as Maven Project</em>. There's no parent pom, on purpose: they're independent services.</li>
+  <li><strong>Services tool window.</strong> <em>View → Tool Windows → Services</em> shows your compose containers with logs and start/stop buttons, right next to your Spring Boot run configs.</li>
+  <li><strong>HTTP Client.</strong> A <code>.http</code> file with the smoke-test requests from later in this chapter is a nice alternative to curl. You can save the token into a variable with a response handler.</li>
+</ul>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Your Mac shows 200 GB free, but Testcontainers fails with "No space left on device". What's the most likely cause?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Postgres 19 needs more than 200 GB to initialise</button>
+    <button data-k="b" type="button">Docker Desktop's VM has its own virtual disk, and that disk is full</button>
+    <button data-k="c" type="button">Testcontainers only writes to <code>/tmp</code>, which is limited to 1 GB on macOS</button>
+  </div>
+  <p class="explain">Right. Containers on macOS and Windows live inside a Linux VM with a fixed-size disk image. <code>docker system df</code> shows what's using it. Prune, raise the limit, or keep test data in tmpfs.</p>
+</div>
+
+<h2 id="tour">A tour of the repo</h2>
+<p>Clone it, switch to the course branch, and have a look around:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">git clone https://github.com/amigoscode/full-stack-professional.git
+cd full-stack-professional
+git switch upgrade/spring-boot-4-kafka
+ls</code></pre></figure>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Folder</th><th>What's in it</th><th>Chapters</th></tr></thead>
+  <tbody>
+    <tr><td><code>backend/</code></td><td>The customer API (<code>amigoscode-api</code>): Spring Boot 4.2, JWT login, customers, profile images, the transactional outbox that publishes to Kafka. Port 8080.</td><td><a href="02-spring-boot-4.html">2</a>, <a href="04-backend-testing.html">4</a>–<a href="07-kafka-outbox.html">7</a></td></tr>
+    <tr><td><code>notification-service/</code></td><td>The second service. Listens to <code>customer.events</code>, dedupes, stores notifications, serves them over REST with the same JWT. Port 8081.</td><td><a href="08-notification-service.html">8</a>, <a href="09-testing-events.html">9</a></td></tr>
+    <tr><td><code>assistant-service/</code></td><td>The third Spring Boot service: an AI assistant that answers questions about this tutorial (pgvector + Claude) and indexes customer events for semantic search. Port 8082.</td><td><a href="17-ai-assistant.html">17</a></td></tr>
+    <tr><td><code>rust/</code></td><td>A Cargo workspace: the <code>event-gateway</code> (Kafka consumer, WebSocket/SSE to browsers, port 8083), <code>event-analytics</code> (gRPC ingest and stats API, port 8084), a Dioxus dashboard and a load generator.</td><td><a href="18-rust-realtime.html">18</a></td></tr>
+    <tr><td><code>frontend/react/</code></td><td>React 19 + Vite 8 + Chakra UI 3, including the Activity page (and later the Ask page). Dev server on 5173, compose serves it on 3000.</td><td><a href="10-react.html">10</a>, <a href="11-react-testing.html">11</a></td></tr>
+    <tr><td><code>frontend/angular/</code></td><td>Angular 22 + PrimeNG 22, standalone components and signals. Dev server on 4200.</td><td><a href="12-angular.html">12</a>, <a href="13-angular-testing.html">13</a></td></tr>
+    <tr><td><code>e2e-tests/</code></td><td>The full-stack suite: Testcontainers boots Postgres, Kafka, both Spring services and the React build, then Playwright, Selenium and REST Assured drive it.</td><td><a href="14-e2e-fullstack.html">14</a></td></tr>
+    <tr><td><code>infra/</code></td><td>Terraform modules and environments plus a LocalStack compose file, so we can "deploy to AWS" without an AWS bill.</td><td><a href="15-terraform-localstack.html">15</a></td></tr>
+    <tr><td><code>observability/</code></td><td>Grafana dashboards and alert rules as code, k6 load tests and chaos scripts for the OpenTelemetry + Grafana LGTM setup.</td><td><a href="16-observability.html">16</a></td></tr>
+    <tr><td><code>contracts/</code></td><td><code>notification-response.example.json</code>: one shared example of the notification API's JSON that tests on both sides read, so the services can't drift apart silently.</td><td><a href="14-e2e-fullstack.html">14</a>, <a href="20-cicd-next.html#pact">20</a></td></tr>
+    <tr><td><code>docker/</code></td><td>Support files for compose: <code>postgres/init.sql</code>, which creates one database per service.</td><td>1, <a href="17-ai-assistant.html">17</a></td></tr>
+    <tr><td><code>tutorial/</code></td><td>You're reading it. (It's also the assistant-service's knowledge base.)</td><td>all</td></tr>
+    <tr><td><code>docker-compose.yml</code></td><td>The whole local stack. Next section.</td><td>1</td></tr>
+    <tr><td><code>docker-compose.observability.yml</code></td><td>An overlay that adds Grafana LGTM (Grafana on 3001) and points the services' OpenTelemetry at it.</td><td><a href="16-observability.html">16</a></td></tr>
+    <tr><td><code>.github/workflows/</code></td><td>CI for each app (and CD for the API and React).</td><td><a href="20-cicd-next.html">20</a></td></tr>
+  </tbody>
+</table>
+</div>
+<p>Don't worry if that looks like a lot: in this chapter you only need <code>backend/</code>, <code>notification-service/</code>, the frontends and <code>docker-compose.yml</code>. The rest arrives chapter by chapter. One thing to notice: there's no root <code>pom.xml</code> and no monorepo tool. Each service builds on its own, has its own CI workflow and its own database. That's deliberate. Two microservices that share a build tend to end up sharing a lot more than a build.</p>
+
+<h2 id="nvim">Setting up Neovim for this course</h2>
+<p>IntelliJ is lovely, but if your hands live on the home row, you'll want Neovim. Every chapter in this course has little green <strong>"In nvim"</strong> boxes that list the exact keys for the task at hand: which file to jump to, which symbol to follow, how to run the test you just wrote. They assume one specific setup, so let's build it now. It takes about fifteen minutes, most of it watching plugins download.</p>
+<p>The setup is <a href="https://www.lazyvim.org">LazyVim</a>: a Neovim distribution with sensible defaults, a plugin manager (lazy.nvim) and optional "extras" for each language. We stay on its defaults on purpose. When a box says <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, it means the same thing on your machine as on mine, and you can look any key up in the LazyVim docs.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: the leader key, and how to read the boxes</p>
+  <p>Vim has a "leader" key, a prefix for your own shortcuts, so they don't collide with the built-in ones. LazyVim sets it to <kbd>Space</kbd>. The docs write it as <code>&lt;leader&gt;</code>, so <code>&lt;leader&gt;ff</code> means press <kbd>Space</kbd>, then <kbd>f</kbd>, then <kbd>f</kbd>, one after another, not together. Chords that <em>are</em> held together are written <kbd>Ctrl</kbd>+<kbd>o</kbd>. Ex-commands (the ones you type after a colon) look like <code>:w</code>. Press <kbd>Space</kbd> and wait half a second: <em>which-key</em> pops up a menu of everything that follows, which is the best way to learn.</p>
+</div>
+
+<ol class="steps">
+  <li><h4>Install Neovim and its helpers</h4>
+  <p>LazyVim needs Neovim <strong>0.11.2 or newer</strong>. Homebrew's current stable is <strong>0.13.0</strong> (the machine this course was written on still runs 0.12.4, which is fine too). Along with Neovim, grab the tools LazyVim leans on: <code>git</code>, <code>ripgrep</code> (project grep), <code>fd</code> (file finder), <code>lazygit</code> (the git UI), <code>tree-sitter-cli</code> (builds syntax parsers) and a Nerd Font so the icons don't show up as boxes.</p>
+  <figure class="code"><figcaption>Terminal (macOS; on Linux use your package manager)</figcaption>
+<pre><code class="language-bash">brew install neovim git ripgrep fd lazygit tree-sitter-cli
+brew install --cask font-jetbrains-mono-nerd-font   # then pick it in your terminal's settings
+nvim --version | head -1</code></pre></figure>
+  <figure class="code"><figcaption>Expected output (yours may be newer)</figcaption>
+<pre><code class="language-bash">NVIM v0.13.0</code></pre></figure>
+  <p>Anything from <code>v0.11.2</code> up works. If you see <code>v0.9</code> or <code>v0.10</code>, an older Neovim is earlier on your <code>PATH</code> (an old apt package, an AppImage in <code>~/bin</code>). <code>which -a nvim</code> shows all of them.</p></li>
+
+  <li><h4>Back up any old config, then clone the LazyVim starter</h4>
+  <p>The starter is a tiny template repo: a few Lua files that load LazyVim. If you already have a Neovim config, move it aside first (you can always move it back):</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash"># back up an existing config (skip if you've never used Neovim)
+mv ~/.config/nvim{,.bak}
+mv ~/.local/share/nvim{,.bak}
+mv ~/.local/state/nvim{,.bak}
+mv ~/.cache/nvim{,.bak}
+
+git clone https://github.com/LazyVim/starter ~/.config/nvim
+rm -rf ~/.config/nvim/.git      # it's YOUR config now; make it your own repo later if you like
+nvim</code></pre></figure>
+  <p>The first start installs every plugin. Let it finish, then press <kbd>q</kbd> to close the lazy.nvim window. You're looking at the LazyVim dashboard.</p></li>
+
+  <li><h4>Enable the extras this course needs with <code>:LazyExtras</code></h4>
+  <p>Out of the box LazyVim knows Lua and not much else. Language support comes as "extras". Type <code>:LazyExtras</code>, move the cursor onto each line below and press <kbd>x</kbd> to toggle it on, then restart Neovim (<code>:qa</code>, then <code>nvim</code> again) so they install.</p>
+  <div class="scroll">
+  <table class="stack">
+    <thead><tr><th>Extra</th><th>What it gives you here</th><th>Chapters</th></tr></thead>
+    <tbody>
+      <tr><td><code>lang.java</code></td><td>nvim-jdtls: the Eclipse Java language server for completion, <kbd>g</kbd><kbd>d</kbd>, rename, imports and test running. jdtls itself needs JDK 21+ to <em>run</em>; our JDK 25 is fine, and it compiles against the project's Java 25.</td><td>2–9</td></tr>
+      <tr><td><code>lang.typescript</code></td><td>vtsls, the TypeScript server, for the React app and plain TS.</td><td>10–14</td></tr>
+      <tr><td><code>lang.angular</code></td><td>The Angular language server: completion and go-to-definition inside component templates.</td><td>12, 13</td></tr>
+      <tr><td><code>lang.sql</code></td><td>vim-dadbod and its UI: talk to Postgres from a buffer, toggled with <kbd>Space</kbd><kbd>D</kbd>.</td><td>5, 6</td></tr>
+      <tr><td><code>lang.docker</code></td><td>Dockerfile and compose language servers plus hadolint for linting Dockerfiles.</td><td>1, 18</td></tr>
+      <tr><td><code>lang.yaml</code></td><td>yamlls with SchemaStore, so <code>docker-compose.yml</code> and GitHub workflow files get completion and validation.</td><td>1, 2, 16, 20</td></tr>
+      <tr><td><code>lang.json</code></td><td>jsonls with schemas for <code>package.json</code>, <code>tsconfig.json</code> and friends.</td><td>10–13</td></tr>
+      <tr><td><code>lang.terraform</code></td><td>terraform-ls and tflint for the <code>infra/</code> modules.</td><td>15</td></tr>
+      <tr><td><code>lang.rust</code></td><td>rustaceanvim (rust-analyzer, plus a neotest adapter) and crates.nvim for <code>Cargo.toml</code>, for the <code>rust/</code> workspace.</td><td>18</td></tr>
+      <tr><td><code>lang.markdown</code></td><td>Nicely rendered Markdown in the buffer, plus a browser preview.</td><td>all</td></tr>
+      <tr><td><code>test.core</code></td><td>neotest: run the nearest test, the file or the suite, with results in the gutter. The Java adapter comes with <code>lang.java</code>, the Rust one with <code>lang.rust</code>, and the Vitest adapter below covers the React tests. Angular's specs are the exception: they compile through Angular's own unit-test builder, so you run them with <code>ng test</code> (<code>npm test</code>) in a terminal instead (<a href="13-angular-testing.html">Chapter 13</a>).</td><td>3, 4, 9, 11, 18</td></tr>
+      <tr><td><code>dap.core</code></td><td>nvim-dap and its UI: breakpoints, step in/over, inspect variables, including in Spring Boot tests.</td><td>4–9</td></tr>
+      <tr><td><code>util.rest</code></td><td>kulala.nvim: write requests in <code>.http</code> files and send them with <kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd>. A curl you can save.</td><td>1, 2, 8</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>One thing for the frontends: neotest needs an adapter per test runner, and Vitest's isn't bundled. Drop this file into your config to add it. It drives plain Vitest, which is exactly what the React app uses. The Angular app runs Vitest <em>through</em> <code>@angular/build:unit-test</code>, which compiles the templates first, so for Angular specs you'll use <code>ng test</code> in a terminal rather than <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd>; <a href="13-angular-testing.html">Chapter 13</a> shows the workflow.</p>
+  <figure class="code"><figcaption>~/.config/nvim/lua/plugins/neotest-vitest.lua</figcaption>
+<pre><code class="language-lua">return {
+  {
+    "nvim-neotest/neotest",
+    dependencies = { "marilari88/neotest-vitest" },
+    opts = { adapters = { ["neotest-vitest"] = {} } },
+  },
+}</code></pre></figure></li>
+
+  <li><h4>Check the tools with <code>:Mason</code> and <code>:checkhealth</code></h4>
+  <p>Extras install their language servers, linters and debug adapters through Mason. Open <code>:Mason</code> and you should see <code>jdtls</code>, <code>vtsls</code>, <code>angular-language-server</code>, <code>java-debug-adapter</code>, <code>java-test</code> and the rest with a tick next to them (<kbd>g</kbd><kbd>?</kbd> shows Mason's own keys, <kbd>q</kbd> closes it). Then run <code>:checkhealth</code>, or the shorter <code>:LazyHealth</code>. Red <code>ERROR</code> lines matter; most yellow warnings are about languages we don't use (no, you don't need a Ruby provider).</p></li>
+
+  <li><h4>Open the repo</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd full-stack-professional
+nvim .</code></pre></figure>
+  <p>Neovim treats the folder you start in as the project root, so file search and grep cover the whole repo. Open a Java file and give jdtls a minute the first time: it imports the Maven project and downloads dependencies (watch the progress messages in the bottom-right). Because there's no root pom, the backend and the notification service each get their own jdtls instance, exactly like two Maven projects in IntelliJ.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Space</kbd><kbd>e</kbd> opens the file tree (neo-tree). Walk the folders from the table above with <kbd>j</kbd>/<kbd>k</kbd>, <kbd>Enter</kbd> to open, <kbd>?</kbd> for its help</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>CustomerService</code> to fuzzy-find a file by name, no tree needed</li>
+    <li><kbd>Space</kbd><kbd>/</kbd> then type <code>customer.events</code> to grep the whole repo and see who mentions the topic</li>
+    <li><kbd>Space</kbd><kbd>,</kbd> switches between open buffers; <kbd>Shift</kbd>+<kbd>h</kbd> / <kbd>Shift</kbd>+<kbd>l</kbd> cycles them</li>
+  </ul></div></li>
+</ol>
+
+<h3>Running Maven and npm without leaving the editor</h3>
+<p>You'll run a lot of <code>mvn</code> and <code>npm</code> in this course. Two ways to do it from Neovim:</p>
+<ul>
+  <li><strong>Floating terminal.</strong> <kbd>Ctrl</kbd>+<kbd>/</kbd> pops a terminal over your code, rooted at the project. Type <code>cd backend &amp;&amp; mvn -q test</code>, then press <kbd>Ctrl</kbd>+<kbd>/</kbd> again to hide it while the build keeps running, and again to bring it back. Great for one-off commands. (Some terminals send <kbd>Ctrl</kbd>+<kbd>_</kbd> for that chord; LazyVim maps both.)</li>
+  <li><strong>A terminal in a split.</strong> For something long-running, like <code>npm run dev</code> or <code>docker compose logs -f</code>, give it a window of its own: <kbd>Space</kbd><kbd>-</kbd> for a horizontal split (or <kbd>Space</kbd><kbd>|</kbd> for a vertical one), then <code>:term</code>, then <kbd>i</kbd> to start typing. Hop between code and terminal with <kbd>Ctrl</kbd>+<kbd>j</kbd> / <kbd>Ctrl</kbd>+<kbd>k</kbd>.</li>
+</ul>
+<div class="callout warn">
+  <p class="t">Gotcha: "I can't scroll the build output"</p>
+  <p>A terminal buffer starts in <em>terminal mode</em>, where every key goes to the shell, so <kbd>k</kbd> types a "k". Press <kbd>Esc</kbd> <kbd>Esc</kbd> to drop into normal mode, and now <kbd>k</kbd>, <kbd>Ctrl</kbd>+<kbd>u</kbd> and <code>/BUILD FAILURE</code> all work on the output. <kbd>i</kbd> takes you back to the shell.</p>
+</div>
+
+<h3>Your cheat sheet</h3>
+<p>These are the keys the "In nvim" boxes use, all LazyVim defaults. Print it, or keep it in a split. You don't need to memorise anything today; by <a href="04-backend-testing.html">Chapter 4</a> your fingers will have most of it.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Group</th><th>Keys</th><th>What it does</th></tr></thead>
+  <tbody>
+    <tr><td rowspan="7">Find and search</td><td><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd></td><td>Find a file by name</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd></td><td>Recent files</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>/</kbd> or <kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd></td><td>Grep the project</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd></td><td>Grep the word under the cursor</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> / <kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd></td><td>Symbols in this file / in the whole workspace</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>e</kbd></td><td>File tree</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>,</kbd> · <kbd>Shift</kbd>+<kbd>h</kbd>/<kbd>l</kbd> · <kbd>Space</kbd><kbd>b</kbd><kbd>d</kbd></td><td>Switch buffer · previous/next buffer · close buffer</td></tr>
+    <tr><td rowspan="7">LSP (code)</td><td><kbd>g</kbd><kbd>d</kbd> · <kbd>Ctrl</kbd>+<kbd>o</kbd></td><td>Go to definition · jump back</td></tr>
+    <tr><td><kbd>g</kbd><kbd>r</kbd></td><td>Find references</td></tr>
+    <tr><td><kbd>g</kbd><kbd>I</kbd> · <kbd>g</kbd><kbd>y</kbd></td><td>Go to implementation · type definition</td></tr>
+    <tr><td><kbd>K</kbd></td><td>Hover docs</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd></td><td>Code action (add import, implement methods…)</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> · <kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd></td><td>Rename symbol everywhere · format file</td></tr>
+    <tr><td><kbd>]</kbd><kbd>d</kbd> / <kbd>[</kbd><kbd>d</kbd> · <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd></td><td>Next/previous diagnostic · diagnostics list</td></tr>
+    <tr><td rowspan="6">Editing</td><td><kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> · <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd></td><td>Change word · change inside quotes</td></tr>
+    <tr><td><kbd>d</kbd><kbd>a</kbd><kbd>p</kbd> · <kbd>y</kbd><kbd>a</kbd><kbd>p</kbd></td><td>Delete · copy a paragraph (a blank-line-separated block)</td></tr>
+    <tr><td><kbd>.</kbd> · <kbd>u</kbd> · <kbd>Ctrl</kbd>+<kbd>r</kbd></td><td>Repeat last change · undo · redo</td></tr>
+    <tr><td><kbd>*</kbd> then <kbd>n</kbd>/<kbd>N</kbd> · <code>:%s/old/new/gc</code></td><td>Search word under cursor · replace with confirmation</td></tr>
+    <tr><td><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> · <kbd>V</kbd> then <kbd>&gt;</kbd>/<kbd>&lt;</kbd></td><td>Toggle comment · indent a selection</td></tr>
+    <tr><td><kbd>%</kbd> · <kbd>z</kbd><kbd>z</kbd></td><td>Matching bracket · centre the screen on the cursor</td></tr>
+    <tr><td rowspan="4">Windows and terminal</td><td><kbd>Space</kbd><kbd>|</kbd> · <kbd>Space</kbd><kbd>-</kbd></td><td>Vertical · horizontal split</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>h</kbd>/<kbd>j</kbd>/<kbd>k</kbd>/<kbd>l</kbd></td><td>Move between windows</td></tr>
+    <tr><td><kbd>Ctrl</kbd>+<kbd>/</kbd></td><td>Toggle the floating terminal</td></tr>
+    <tr><td><kbd>Esc</kbd> <kbd>Esc</kbd> · <kbd>i</kbd></td><td>Terminal → normal mode · back to typing</td></tr>
+    <tr><td rowspan="5">Tests (neotest)</td><td><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd></td><td>Run the nearest test</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> · <kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd></td><td>Run this file · run all test files</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd></td><td>Re-run the last test</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> · <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> · <kbd>Space</kbd><kbd>t</kbd><kbd>O</kbd></td><td>Summary tree · output of one test · output panel</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>t</kbd><kbd>S</kbd></td><td>Stop a running test</td></tr>
+    <tr><td rowspan="2">Debug (dap)</td><td><kbd>Space</kbd><kbd>d</kbd><kbd>b</kbd> · <kbd>Space</kbd><kbd>d</kbd><kbd>c</kbd></td><td>Toggle breakpoint · start/continue</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>d</kbd><kbd>i</kbd> · <kbd>Space</kbd><kbd>d</kbd><kbd>o</kbd></td><td>Step into · step over</td></tr>
+    <tr><td rowspan="4">Git</td><td><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd></td><td>lazygit: stage, diff, commit, browse history</td></tr>
+    <tr><td><kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd></td><td>Next/previous changed hunk</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd></td><td>Preview the hunk under the cursor</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>g</kbd><kbd>b</kbd></td><td>Blame this line</td></tr>
+    <tr><td rowspan="2">Extras</td><td><kbd>Space</kbd><kbd>D</kbd></td><td>Database UI (vim-dadbod)</td></tr>
+    <tr><td><kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd></td><td>Send the HTTP request under the cursor (kulala)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="callout tip">
+  <p class="t">This tutorial speaks Vim too</p>
+  <p>While you read, keep your hands where they are. The course pages respond to <kbd>j</kbd>/<kbd>k</kbd> (scroll), <kbd>d</kbd>/<kbd>u</kbd> (half a page), <kbd>g</kbd><kbd>g</kbd>/<kbd>G</kbd> (top/bottom), <kbd>]</kbd><kbd>]</kbd>/<kbd>[</kbd><kbd>[</kbd> (next/previous section), <kbd>H</kbd>/<kbd>L</kbd> (previous/next chapter), <kbd>t</kbd> (chapter list), <kbd>m</kbd> (mark this chapter complete) and <kbd>y</kbd> (yank the code block nearest the top of the screen). Forgot one? <kbd>?</kbd> shows them all.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">You started <code>mvn test</code> in the floating terminal. It failed, and you want to scroll up and search the output for the first <code>ERROR</code>. You press <kbd>k</kbd> and a "k" appears at the prompt. What now?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Close the terminal and run the build again with <code>| less</code></button>
+    <button data-k="b" type="button">Press <kbd>Esc</kbd> <kbd>Esc</kbd> to leave terminal mode, then use <kbd>k</kbd> and <code>/ERROR</code> like in any buffer</button>
+    <button data-k="c" type="button">Press <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd>, because terminal output only shows up in the neotest panel</button>
+  </div>
+  <p class="explain">Right. The terminal is just a buffer with two modes. In terminal mode keys go to the shell; in normal mode it's text you can scroll, search and even yank from. <kbd>i</kbd> hands control back to the shell.</p>
+</div>
+
+<h2 id="compose">Reading docker-compose.yml</h2>
+<p>Here's the core of the stack: six services on one network called <code>backend</code>. That's what this chapter walks through.</p>
+<div class="callout tip">
+  <p class="t">The compose file keeps growing</p>
+  <p>Open the real <code>docker-compose.yml</code> and you'll find three more services that later chapters add to the same network: <code>assistant-service</code> on <strong>8082</strong> (<a href="17-ai-assistant.html">Chapter 17</a>, the AI assistant), and the Rust pair <code>event-gateway</code> on <strong>8083</strong> and <code>event-analytics</code> on <strong>8084</strong> (<a href="18-rust-realtime.html">Chapter 18</a>, built from their own Dockerfiles). The <code>db</code> service also runs <code>pgvector/pgvector:1.0.0-pg19</code> instead of plain <code>postgres:19.0</code>: that's Postgres 19 with the pgvector extension the assistant needs, and the other databases don't notice the difference. Grafana and friends live in a separate overlay, <code>docker-compose.observability.yml</code> (<a href="16-observability.html">Chapter 16</a>). Skip all of that for now; the diagram below is the part you need today.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 400" role="img" aria-label="Startup order in docker compose. db and kafka start first and run healthchecks. kafka-ui, amigoscode-api and notification-service wait until both are healthy. amigoscode-react only waits for the API and notification containers to be started. Host ports: 5332 for Postgres, 9092 for Kafka, 8090 for Kafka UI, 8088 for the API, 8081 for notifications, 3000 for React.">
+  <defs>
+    <marker id="s1c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="s1c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="30">1 · start, then wait for healthy</text>
+  <text class="ttl" x="330" y="30">2 · start when both are healthy</text>
+  <text class="ttl" x="680" y="30">3 · start after 2 has started</text>
+
+  <rect class="box sky" x="20" y="60" width="220" height="110" rx="12"/>
+  <text class="ttl" x="40" y="88">db · postgres:19.0</text>
+  <text class="sm" x="40" y="110">host 5332 → 5432</text>
+  <text class="sm" x="40" y="130">init.sql: customer + notification</text>
+  <text class="lbl acc" x="40" y="155">healthcheck: pg_isready</text>
+
+  <rect class="box sky" x="20" y="220" width="220" height="110" rx="12"/>
+  <text class="ttl" x="40" y="248">kafka · apache/kafka:4.4.0</text>
+  <text class="sm" x="40" y="270">host 9092 · network kafka:29092</text>
+  <text class="sm" x="40" y="290">KRaft, single node</text>
+  <text class="lbl acc" x="40" y="315">healthcheck: api-versions</text>
+
+  <rect class="box" x="330" y="50" width="250" height="80" rx="12"/>
+  <text class="ttl" x="350" y="80">amigoscode-api</text>
+  <text class="sm" x="350" y="102">host 8088 → 8080 · db customer</text>
+
+  <rect class="box" x="330" y="150" width="250" height="80" rx="12"/>
+  <text class="ttl" x="350" y="180">notification-service</text>
+  <text class="sm" x="350" y="202">host 8081 · db notification</text>
+
+  <rect class="box" x="330" y="250" width="250" height="80" rx="12"/>
+  <text class="ttl" x="350" y="280">kafka-ui</text>
+  <text class="sm" x="350" y="302">host 8090 → 8080 · needs kafka only</text>
+
+  <rect class="box hl" x="680" y="100" width="200" height="90" rx="12"/>
+  <text class="ttl" x="700" y="132">amigoscode-react</text>
+  <text class="sm" x="700" y="154">host 3000 → 5173</text>
+  <text class="sm" x="700" y="172">built from frontend/react</text>
+
+  <path class="ln acc" d="M240 115H290V90H326" marker-end="url(#s1c-b)"/>
+  <path class="ln acc" d="M240 115H290V190H326" marker-end="url(#s1c-b)"/>
+  <path class="ln acc" d="M240 275H300V100H326" marker-end="url(#s1c-b)"/>
+  <path class="ln acc" d="M240 275H300V200H326" marker-end="url(#s1c-b)"/>
+  <path class="ln acc" d="M240 295H326" marker-end="url(#s1c-b)"/>
+  <text class="sm" x="248" y="210">service_healthy</text>
+
+  <path class="ln dash" d="M580 90H630V130H676" marker-end="url(#s1c-a)"/>
+  <path class="ln dash" d="M580 190H630V160H676" marker-end="url(#s1c-a)"/>
+  <text class="sm" x="600" y="230">service_started</text>
+  <text class="sm" x="600" y="246">(plain depends_on)</text>
+
+  <text class="sm" x="20" y="370">Orange: waits for a passing healthcheck. Dashed: waits only until the container process has started.</text>
+</svg>
+<figcaption>Compose starts things in dependency order. Orange arrows wait for a passing healthcheck. Dashed arrows only wait for the container to start.</figcaption>
+</figure>
+
+<p>Let's go through it service by service.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then <code>compose</code> opens <code>docker-compose.yml</code> from the repo root</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the YAML keys as symbols: type <code>kafka</code> to land on that service</li>
+  <li><kbd>K</kbd> on a key like <code>healthcheck</code> shows the compose schema docs (that's <code>lang.yaml</code> and <code>lang.docker</code> at work)</li>
+  <li><code>/ADVERTISED</code> then <kbd>Enter</kbd> jumps straight to the listener lines we dissect below; <kbd>z</kbd><kbd>z</kbd> centres them</li>
+</ul></div>
+
+<h3>db: Postgres 19, one server, a database per service</h3>
+<figure class="code"><figcaption>docker-compose.yml (db service)</figcaption>
+<pre><code class="language-yaml">  db:
+    container_name: postgres
+    # Postgres 19 + the pgvector 1.0.0 extension (same layout as the official image, which it is built on).
+    # assistant-service needs it for VECTOR(384) columns and HNSW indexes; the other databases don't care.
+    image: pgvector/pgvector:1.0.0-pg19
+    environment:
+      POSTGRES_USER: amigoscode
+      POSTGRES_PASSWORD: password
+    volumes:
+      # Postgres 18+ images keep data in /var/lib/postgresql/&lt;major&gt;/docker (no PGDATA override) -&gt; mount the parent dir
+      - db:/var/lib/postgresql
+      # creates the "customer", "notification" and "assistant" databases on first start
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5332:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amigoscode -d notification"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped</code></pre></figure>
+<p>Three things worth your attention here.</p>
+<p><strong>The volume path changed.</strong> For years every tutorial mounted <code>/var/lib/postgresql/data</code>. Since Postgres 18, the official image stores data in <code>/var/lib/postgresql/&lt;major&gt;/docker</code> (so <code>/var/lib/postgresql/19/docker</code> for us), and you mount the parent directory. The upside is that a future major upgrade can sit side by side with the old data, which is what <code>pg_upgrade --link</code> wants. The downside: a volume created with the old layout isn't picked up. If you ran the old course's compose file before, start fresh with <code>docker compose down -v</code> (that deletes the old data).</p>
+<p><strong><code>init.sql</code> creates one database per service.</strong> Anything in <code>/docker-entrypoint-initdb.d/</code> runs once, the first time the container starts with an <em>empty</em> data directory:</p>
+<figure class="code"><figcaption>docker/postgres/init.sql</figcaption>
+<pre><code class="language-sql">-- Runs once, on the first start of an EMPTY data volume (docker-entrypoint-initdb.d).
+-- One Postgres server, one database per service (database-per-service pattern).
+CREATE DATABASE customer;
+CREATE DATABASE notification;
+CREATE DATABASE assistant;   -- assistant-service (needs the pgvector extension, see the db image)</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>f</kbd> with the cursor on <code>./docker/postgres/init.sql</code> in the volumes list opens the file it names; <kbd>Ctrl</kbd>+<kbd>o</kbd> takes you back to the compose file</li>
+  <li><kbd>Space</kbd><kbd>/</kbd> then <code>5332</code> shows everywhere the host port appears: compose, the <code>application.yml</code> files and more</li>
+</ul></div>
+<p>This is the <em>database-per-service</em> pattern, done cheaply: one Postgres process to save memory on your laptop, but separate databases (<code>customer</code> and <code>notification</code> today, <code>assistant</code> from <a href="17-ai-assistant.html">Chapter 17</a>), so no service can reach into another's tables. They communicate only through Kafka and HTTP. Each service runs its own Flyway migrations into its own database.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: "database customer does not exist"</p>
+  <p>Init scripts only run on an empty volume. If your <code>db</code> volume already existed before <code>init.sql</code> was added, the script is skipped silently and the API fails on startup. Fix: <code>docker compose down -v</code>, then up again. Or create them by hand: <code>docker exec -it postgres psql -U amigoscode -c 'CREATE DATABASE customer'</code>.</p>
+</div>
+<p><strong>The healthcheck.</strong> <code>pg_isready</code> asks "are you accepting connections?". Compose runs it every 5 seconds and marks the container <em>healthy</em> after the first success. One honest caveat: on the very first start, the image's entrypoint runs <code>init.sql</code> on a temporary server before starting the real one, and <code>pg_isready</code> doesn't verify that the named database exists. So there's a small window where a fast client could connect too early. <code>restart: unless-stopped</code> on the services is the safety net: if the API loses that race, it crashes, Docker restarts it, and the second attempt works.</p>
+
+<h3>kafka: a one-node KRaft cluster</h3>
+<figure class="code"><figcaption>docker-compose.yml (kafka service)</figcaption>
+<pre><code class="language-yaml">  kafka:
+    container_name: kafka
+    image: apache/kafka:4.4.0
+    environment:
+      # single node KRaft cluster (no ZooKeeper): this node is both broker and controller
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # HOST     -&gt; clients on your laptop:            localhost:9092
+      # DOCKER   -&gt; clients inside the compose network: kafka:29092
+      KAFKA_LISTENERS: HOST://0.0.0.0:9092,DOCKER://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9092,DOCKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka:/var/lib/kafka/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 &gt; /dev/null 2&gt;&amp;1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped</code></pre></figure>
+<p>If you learned Kafka a few years ago, you're looking for ZooKeeper. It's gone. Kafka 4 runs only in <strong>KRaft</strong> mode, where Kafka keeps its own cluster metadata using a Raft quorum of <em>controller</em> nodes. In production you'd have three controllers and several brokers. On a laptop, one node does both jobs: <code>KAFKA_PROCESS_ROLES: broker,controller</code>, and the "quorum" is just itself (<code>1@kafka:9093</code>).</p>
+<p>The <code>*_REPLICATION_FACTOR: 1</code> lines exist because Kafka's internal topics (consumer offsets, transaction state) default to 3 replicas, and with one broker that's impossible. <code>KAFKA_NUM_PARTITIONS: 3</code> means auto-created topics get three partitions, which lets us show per-key ordering later. The healthcheck asks the broker for its supported API versions. If it answers, it's up.</p>
+<p>Now the interesting bit.</p>
+
+<h3>Listeners vs advertised listeners</h3>
+<p>This is the single most common reason people's Kafka-in-Docker setup "connects but then times out". Once you see how a Kafka client connects, it makes total sense.</p>
+<div class="callout theory">
+  <p class="t">Theory: how a Kafka client really connects</p>
+  <p>A Kafka client doesn't just open a socket and start sending. It does two steps:</p>
+  <ol>
+    <li><strong>Bootstrap.</strong> It connects to any address you gave it in <code>bootstrap.servers</code> and asks for <em>metadata</em>: which brokers exist and which one leads each partition.</li>
+    <li><strong>Reconnect.</strong> The metadata contains each broker's <em>advertised</em> address. The client throws away the bootstrap address and opens new connections to those advertised addresses for the real work.</li>
+  </ol>
+  <p>So the advertised address has to be reachable <em>from wherever the client is</em>. And here's the catch: <code>localhost:9092</code> means your laptop when you're on your laptop, but it means "this very container" when you're inside the API container. There's no single address that works for both.</p>
+</div>
+<p>The fix is two listeners, two ports, two advertised names:</p>
+<ul>
+  <li><code>KAFKA_LISTENERS</code> is what the broker <em>binds</em> to: ports 9092 (HOST), 29092 (DOCKER) and 9093 (CONTROLLER) on every interface.</li>
+  <li><code>KAFKA_ADVERTISED_LISTENERS</code> is what the broker <em>tells clients</em>, per listener. Connect on 9092 and you're told "reconnect to <code>localhost:9092</code>". Connect on 29092 and you're told "<code>kafka:29092</code>", which resolves through Docker's DNS on the <code>backend</code> network.</li>
+  <li>The CONTROLLER listener isn't advertised at all. It's for KRaft's internal traffic only.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 420" role="img" aria-label="Kafka dual listeners. A client on the host, such as the API running in IntelliJ, bootstraps to localhost:9092, which Docker forwards to the HOST listener. The broker answers with advertised address localhost:9092 and the client reconnects there. A client inside the compose network, such as the amigoscode-api container, bootstraps to kafka:29092 on the DOCKER listener and is told to reconnect to kafka:29092. Port 9093 is the controller listener, used only internally.">
+  <defs>
+    <marker id="s1k-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="s1k-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="860" height="380" rx="16"/>
+  <text class="ttl" x="40" y="48">Your laptop (host)</text>
+
+  <rect class="box sky" x="40" y="80" width="230" height="90" rx="12"/>
+  <text class="ttl" x="60" y="110">API in IntelliJ</text>
+  <text class="sm" x="60" y="132">bootstrap-servers:</text>
+  <text class="lbl" x="60" y="152">localhost:9092</text>
+
+  <rect class="box" x="330" y="70" width="530" height="310" rx="14"/>
+  <text class="ttl" x="350" y="98">Docker network "backend"</text>
+
+  <rect class="box hl" x="560" y="130" width="280" height="200" rx="12"/>
+  <text class="ttl" x="580" y="158">kafka container</text>
+  <rect class="box" x="580" y="172" width="240" height="36" rx="8"/>
+  <text class="lbl" x="592" y="195">HOST :9092 → adv. localhost:9092</text>
+  <rect class="box" x="580" y="218" width="240" height="36" rx="8"/>
+  <text class="lbl" x="592" y="241">DOCKER :29092 → adv. kafka:29092</text>
+  <rect class="box" x="580" y="264" width="240" height="36" rx="8"/>
+  <text class="lbl" x="592" y="287">CONTROLLER :9093 (internal)</text>
+
+  <rect class="box sky" x="350" y="250" width="180" height="90" rx="12"/>
+  <text class="ttl" x="368" y="278">amigoscode-api</text>
+  <text class="sm" x="368" y="298">bootstrap-servers:</text>
+  <text class="lbl" x="368" y="320">kafka:29092</text>
+
+  <path class="ln acc" d="M270 110H520V182H576" marker-end="url(#s1k-b)"/>
+  <text class="lbl acc" x="345" y="128">① bootstrap via 9092:9092</text>
+  <path class="ln dash" d="M576 198H500V150H274" marker-end="url(#s1k-a)"/>
+  <text class="sm" x="290" y="168">② told: localhost:9092 ✓</text>
+
+  <path class="ln acc" d="M530 280H555V236H576" marker-end="url(#s1k-b)"/>
+  <text class="lbl acc" x="440" y="236" text-anchor="end">① bootstrap</text>
+  <path class="ln dash" d="M576 246H545V320H534" marker-end="url(#s1k-a)"/>
+  <text class="sm" x="350" y="364">② "reconnect to kafka:29092" ✓ Docker DNS resolves it</text>
+</svg>
+<figcaption>Each client talks to the listener whose advertised address makes sense from where it sits. If the API container were told <code>localhost:9092</code>, it would try to connect to itself and time out.</figcaption>
+</figure>
+
+<p>Now look at who uses which:</p>
+<ul>
+  <li>The API and notification containers get <code>KAFKA_BOOTSTRAP_SERVERS: kafka:29092</code>. Kafka UI gets <code>kafka:29092</code> too.</li>
+  <li>When you run the API from IntelliJ, <code>application.yml</code> falls back to <code>${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}</code>, which goes through the port mapping to the HOST listener.</li>
+  <li>The healthcheck runs <em>inside</em> the kafka container and uses <code>localhost:9092</code>. That works because, from inside that container, "localhost" really is the broker.</li>
+  <li><code>KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER</code> says which listener brokers would use to talk to each other. With one broker it barely matters, but Kafka wants it set when you have more than one listener.</li>
+</ul>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Someone "simplifies" the file to <code>KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9092</code> only, and points the API container at <code>kafka:9092</code>. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The bootstrap succeeds, then the API tries to reach localhost:9092 inside its own container, and producing times out</button>
+    <button data-k="b" type="button">It works fine, because Docker rewrites localhost to the right container</button>
+    <button data-k="c" type="button">The broker refuses to start because a listener is missing</button>
+  </div>
+  <p class="explain">Exactly. The first connection works (Docker DNS resolves <code>kafka</code>), but the metadata says "talk to localhost:9092", and from inside the API container that's the API itself. The classic symptom is a client that logs a successful bootstrap and then times out. In our setup the outbox relay would just keep retrying, and nothing would reach the topic.</p>
+</div>
+
+<h3>kafka-ui, the API, and the notification service</h3>
+<figure class="code"><figcaption>docker-compose.yml (excerpt: kafka-ui and amigoscode-api)</figcaption>
+<pre><code class="language-yaml">  kafka-ui:
+    container_name: kafka-ui
+    image: kafbat/kafka-ui:latest
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    ports:
+      - "8090:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  amigoscode-api:
+    container_name: amigoscode-api
+    image: amigoscode/amigoscode-api
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/customer
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # both services MUST share the same HMAC secret (backend signs, notification-service verifies)
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+    ports:
+      - "8088:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy</code></pre></figure>
+<p>Kafka UI (the <a href="https://github.com/kafbat/kafka-ui">kafbat</a> fork of the old Provectus UI) gives you a browser view of topics, partitions, messages and consumer groups at <a href="http://localhost:8090">localhost:8090</a>. It's a lifesaver when you're asking "did the event even get published?".</p>
+<p>The API container is the same Spring Boot app you'll run from IntelliJ, configured through environment variables. Spring maps <code>SPRING_DATASOURCE_URL</code> to <code>spring.datasource.url</code> automatically (that's <em>relaxed binding</em>). Note the database host is <code>db</code>, the service name, on port 5432, the container port. The <code>5332</code> mapping is only for you on the host.</p>
+<p>Two things to remember about the API's ports:</p>
+<ul>
+  <li>In compose it's on <strong>host port 8088</strong>. That's so you can run the stack and still start the API from IntelliJ on 8080 at the same time without a clash.</li>
+  <li><code>${JWT_SECRET:-…}</code> is compose's "use the env var, or this default" syntax. Both services get the same expression, because the API signs tokens and the notification service verifies them. Different secrets means every notification request gets a 401. <a href="02-spring-boot-4.html">Chapter 2</a> explains the JWT side.</li>
+</ul>
+<p>The notification service looks almost the same (port 8081, database <code>notification</code>), with one extra: its own healthcheck.</p>
+<figure class="code"><figcaption>docker-compose.yml (notification-service healthcheck)</figcaption>
+<pre><code class="language-yaml">    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -&gt; plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3&lt;&gt;/dev/tcp/localhost/8081 &amp;&amp; printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' &gt;&amp;3 &amp;&amp; grep -q UP &lt;&amp;3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s</code></pre></figure>
+<p>This one's a fun hack. The <code>eclipse-temurin:25</code> image doesn't ship <code>curl</code> or <code>wget</code>, so the usual <code>curl -f http://localhost:8081/actuator/health</code> fails with "not found". But bash has a built-in pseudo-device, <code>/dev/tcp/host/port</code>. Opening it opens a TCP socket. The command opens one on file descriptor 3, writes a raw HTTP/1.0 request into it, and greps the response for <code>UP</code>. A tiny HTTP client in one line, no extra packages in the image.</p>
+<p><code>start_period: 30s</code> gives the JVM time to boot before failures count. During that period a failing check doesn't mark the container unhealthy.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: depends_on is about order, not readiness, unless you ask</p>
+  <p>A plain <code>depends_on: [db]</code> only waits until the <code>db</code> container has <em>started</em>, meaning the process is running. Postgres might still be initialising for another ten seconds. <code>condition: service_healthy</code> waits until the healthcheck passes. That's why every service that needs Postgres or Kafka uses the long form. The React container uses the short form, because a static web server doesn't care whether the API is ready. It only serves JavaScript, and the browser calls the API later. Our <code>docker compose up --wait</code> (below) uses the same health information to decide when to return.</p>
+</div>
+
+<h2 id="run">Build the images and start everything</h2>
+<p>The two Spring Boot images aren't on Docker Hub under these names, so you build them locally first. There's no <code>Dockerfile</code> for either service. We use <strong>Jib</strong>, a Maven plugin from Google that builds an OCI image straight from your compiled classes and dependencies.</p>
+<div class="callout theory">
+  <p class="t">Why Jib instead of a Dockerfile?</p>
+  <p>Jib puts your app into <em>layers</em>: dependencies in one, resources in another, your classes in a third. Dependencies rarely change, so a rebuild after a code change only rewrites the small classes layer, and a push only uploads that. It doesn't need a Docker daemon at all for <code>jib:build</code> (which pushes to a registry). <code>jib:dockerBuild</code>, which we use here, loads the result into your local Docker instead. Both poms configure it with the <code>eclipse-temurin:25</code> base image for two platforms, <code>linux/arm64</code> and <code>linux/amd64</code>.</p>
+</div>
+
+<ol class="steps">
+  <li><h4>Build the API image</h4>
+  <p>Look at the backend pom: the target image is <code>docker.io/${docker.username}/${docker.image.name}:${docker.image.tag}</code>, with an extra <code>latest</code> tag. But <code>docker.image.tag</code> is empty by default (the CD pipeline fills it with a build number), so pass one. We also build for just your machine's platform, because loading a multi-platform image into a local daemon is more than we need.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+# Apple Silicon: linux/arm64 · Intel/AMD (most Windows and Linux boxes): linux/amd64
+mvn -B -ntp compile jib:dockerBuild \
+  -Ddocker.image.tag=latest \
+  -Djib.from.platforms=linux/arm64
+cd ..</code></pre></figure>
+  <p><code>compile</code> is enough: Jib packages the compiled classes, not a fat jar, so we don't need <code>package</code>, and tests don't run.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal at the repo root; paste the command and press <kbd>Enter</kbd></li>
+    <li><kbd>Ctrl</kbd>+<kbd>/</kbd> again hides it while Jib works; bring it back the same way to check on it</li>
+    <li><kbd>Esc</kbd> <kbd>Esc</kbd> then <code>?BUILD</code> searches backwards for <code>BUILD SUCCESS</code> (or <code>FAILURE</code>) in the output</li>
+    <li>Curious where <code>docker.image.tag</code> comes from? <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>backend/pom.xml</code>, then <kbd>*</kbd> on the property and <kbd>n</kbd> through its uses</li>
+  </ul></div></li>
+
+  <li><h4>Build the notification-service image</h4>
+  <p>Its pom already sets <code>docker.image.tag</code> to <code>latest</code>, so one property fewer:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd notification-service
+mvn -B -ntp compile jib:dockerBuild -Djib.from.platforms=linux/arm64
+cd ..
+docker images | grep amigoscode</code></pre></figure>
+  <p>You should see <code>amigoscode/amigoscode-api</code> and <code>amigoscode/notification-service</code>, both tagged <code>latest</code>.</p></li>
+
+  <li><h4>Start the stack</h4>
+  <p>The React image builds from its own Dockerfile as part of <code>up</code>. <code>--wait</code> blocks until every container with a healthcheck is healthy, so when the prompt comes back, things are really ready. We name the six services this chapter covers: the React container also lists <code>assistant-service</code> under <code>depends_on</code>, and that image doesn't exist until <a href="17-ai-assistant.html">Chapter 17</a>, so <code>--no-deps</code> tells compose not to drag it (or the Rust services) in.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d --build --wait --no-deps \
+  db kafka kafka-ui amigoscode-api notification-service amigoscode-react
+docker compose ps</code></pre></figure>
+  <p>Once you've built the assistant image in <a href="17-ai-assistant.html">Chapter 17</a>, a plain <code>docker compose up -d --build --wait</code> starts everything, Rust services included (their first image build compiles the workspace, so give it a few minutes).</p>
+  <figure class="code"><figcaption>Expected output (trimmed)</figcaption>
+<pre><code class="language-bash">NAME                   STATUS                    PORTS
+amigoscode-api         Up 40 seconds             0.0.0.0:8088-&gt;8080/tcp
+amigoscode-react       Up 38 seconds             0.0.0.0:3000-&gt;5173/tcp
+kafka                  Up 1 minute (healthy)     0.0.0.0:9092-&gt;9092/tcp
+kafka-ui               Up 45 seconds             0.0.0.0:8090-&gt;8080/tcp
+notification-service   Up 40 seconds (healthy)   0.0.0.0:8081-&gt;8081/tcp
+postgres               Up 1 minute (healthy)     0.0.0.0:5332-&gt;5432/tcp</code></pre></figure>
+  <p>If something is <code>Restarting</code>, look at its logs: <code>docker compose logs -f amigoscode-api</code>.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Space</kbd><kbd>-</kbd> splits the window, then <code>:term docker compose logs -f amigoscode-api</code> keeps the logs streaming below your code</li>
+    <li><kbd>Ctrl</kbd>+<kbd>k</kbd> back up to the code, <kbd>Ctrl</kbd>+<kbd>j</kbd> down to the logs</li>
+    <li>In the log window, <kbd>Esc</kbd> <kbd>Esc</kbd> then <code>/Started</code> finds the Spring Boot "Started Main" line; <kbd>G</kbd> jumps back to the live tail</li>
+  </ul></div></li>
+</ol>
+
+<div class="callout tip">
+  <p class="t">Only the infrastructure, please</p>
+  <p>Most of the time while coding you want Postgres and Kafka in Docker and the Spring apps in IntelliJ, so you can debug them. That's <code>docker compose up -d --wait db kafka kafka-ui</code>. The apps then use their defaults: <code>localhost:5332</code> for Postgres and <code>localhost:9092</code> for Kafka.</p>
+</div>
+
+<h2 id="smoke">Smoke-test it with curl</h2>
+<p>A smoke test answers one question: is it on fire? We'll follow one customer through the whole system. I'm using <code>jq</code> to pretty-print JSON (<code>brew install jq</code>), but it's optional.</p>
+
+<ol class="steps">
+  <li><h4>Is the API alive?</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -s localhost:8088/ping
+# {"result":"Pong: 1"}</code></pre></figure></li>
+
+  <li><h4>Register a customer</h4>
+  <p>Registration is public. The API answers with an empty 200 and a token in the <code>Authorization</code> header.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -i -X POST localhost:8088/api/v1/customers \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Jamila Ahmed","email":"jamila@example.com","password":"password","age":28,"gender":"FEMALE"}'</code></pre></figure>
+  <figure class="code"><figcaption>Expected output (trimmed)</figcaption>
+<pre><code class="language-bash">HTTP/1.1 200
+Authorization: eyJhbGciOiJIUzI1NiJ9.eyJzY29wZXMiOlsiUk9MRV9VU0VSIl0sInN1YiI6ImphbWlsYUBleGFtcGxlLmNvbSIs...
+Content-Length: 0</code></pre></figure>
+  <p>That <code>eyJhbGciOiJIUzI1NiJ9</code> prefix is base64 for <code>{"alg":"HS256"}</code>. Keep that in mind for <a href="02-spring-boot-4.html">Chapter 2</a>. Run the same command a second time and you get a <code>409 Conflict</code>, because the email is taken. (In the old code that was a 500. We'll fix that bug together in the next chapter.)</p></li>
+
+  <li><h4>Log in and keep the token</h4>
+  <p>The login response carries the token both in the header and in the JSON body, so <code>jq</code> can grab it:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">TOKEN=$(curl -s -X POST localhost:8088/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"jamila@example.com","password":"password"}' | jq -r .token)
+echo ${TOKEN:0:20}…</code></pre></figure>
+  <p>No jq? Use the header instead: <code>curl -s -D - -o /dev/null … | awk 'tolower($1)=="authorization:"{print $2}' | tr -d '\r'</code>.</p></li>
+
+  <li><h4>List customers with the token</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -s localhost:8088/api/v1/customers -H "Authorization: Bearer $TOKEN" | jq '.[] | {id, name, email}'
+# and without the token, for comparison:
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8088/api/v1/customers</code></pre></figure>
+  <p>With the token you get Jamila plus the random customer that <code>RandomCustomerSeeder</code> inserts at every startup. Without it you get a <code>403</code>.</p></li>
+
+  <li><h4>Ask the notification service, with the same token</h4>
+  <p>This is the payoff. A different service, on a different port, with a different database, accepts the token the API issued, and it has already heard about Jamila through Kafka.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -s localhost:8081/api/v1/notifications -H "Authorization: Bearer $TOKEN" | jq '.[0]'</code></pre></figure>
+  <figure class="code"><figcaption>Expected output (ids and times will differ)</figcaption>
+<pre><code class="language-json">{
+  "id": 1,
+  "eventId": "6f1c0e5a-…",
+  "customerId": 2,
+  "recipientEmail": "jamila@example.com",
+  "recipientName": "Jamila Ahmed",
+  "type": "WELCOME",
+  "subject": "Welcome to Amigoscode, Jamila Ahmed!",
+  "message": "Hi Jamila Ahmed, thanks for registering with Amigoscode. Your account is ready to use.",
+  "sentAt": "2026-12-13T10:15:31.204Z"
+}</code></pre></figure>
+  <p>If the list is empty, wait a second and try again. The outbox relay polls every 500 ms, and the consumer needs a moment on its first message.</p></li>
+  <div class="callout vim"><p class="t">In nvim: the same smoke test as a .http file</p><ul>
+    <li><code>:e smoke.http</code> in the repo root, then type <code>GET http://localhost:8088/ping</code> on the first line</li>
+    <li><kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd> sends the request under the cursor; kulala shows the response in a split</li>
+    <li>Separate requests with a <code>###</code> line, and put the JSON body one blank line below the headers, just like the curl <code>-d</code> payload above</li>
+    <li>Add <code>Authorization: Bearer</code> plus your token as a header line to call <code>localhost:8081/api/v1/notifications</code>; don't commit the file with a real token in it</li>
+  </ul></div>
+</ol>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: the whole journey works</p>
+  <p>You've proven the full path from the big picture in the welcome page: REST → Postgres (customer + outbox row in one transaction) → relay → Kafka → notification service → its own Postgres → REST with a shared JWT. Open <a href="http://localhost:3000">localhost:3000</a>, log in as Jamila, and the Activity page shows the same notification.</p>
+  <div class="callout vim"><p class="t">In nvim: look in both databases</p><ul>
+    <li><kbd>Space</kbd><kbd>D</kbd> opens the dadbod UI; <kbd>A</kbd> adds a connection: <code>postgres://amigoscode:password@localhost:5332/customer</code></li>
+    <li>Add a second one ending in <code>/notification</code>: two databases, one server, just like <code>init.sql</code> promised</li>
+    <li>Expand <code>customer</code> → Tables with <kbd>o</kbd>, open <code>outbox_event</code>, and Jamila's <code>CUSTOMER_REGISTERED</code> row is there; in the notification DB, <code>notification</code> holds the welcome message</li>
+    <li>On a connection, <kbd>Enter</kbd> on <code>New query</code> opens a query buffer; write <code>select * from processed_event;</code> and press <kbd>Space</kbd><kbd>S</kbd> to run it (LazyVim turns off run-on-save, so <code>:w</code> only saves)</li>
+  </ul></div>
+  <figure class="code"><figcaption>Terminal: quick summary</figcaption>
+<pre><code class="language-bash">curl -s -o /dev/null -w 'api %{http_code}\n'   localhost:8088/ping
+curl -s -o /dev/null -w 'notif %{http_code}\n' -H "Authorization: Bearer $TOKEN" localhost:8081/api/v1/notifications
+curl -s -o /dev/null -w 'ui %{http_code}\n'    localhost:8090
+# api 200
+# notif 200
+# ui 200</code></pre></figure>
+</div>
+
+<h2 id="trouble">When it doesn't start: ports, licences and Node</h2>
+
+<h3>Port already in use</h3>
+<p>If <code>up</code> fails with <code>Bind for 0.0.0.0:8081 failed: port is already allocated</code>, another process owns that host port. This happened on the machine this course was built on: another local project was already on 8081. Find the culprit first:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">lsof -nP -iTCP:8081 -sTCP:LISTEN              # macOS / Linux
+docker ps --format '{{.Names}}  {{.Ports}}' | grep 8081</code></pre></figure>
+<p>Then either stop it, or change the <em>left</em> side of the mapping. The format is <code>"HOST:CONTAINER"</code>. The container side stays the same, because other containers talk to it on the container port over the network:</p>
+<figure class="code"><figcaption>docker-compose.yml (change)</figcaption>
+<pre><code class="language-yaml">  notification-service:
+    ports:
+      - "18081:8081"     # you now call localhost:18081; containers still use notification-service:8081</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>docker-compose.yml</code>, <code>/8081:8081</code> then <kbd>Enter</kbd> lands on the mapping</li>
+  <li><kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> replaces everything inside the quotes; type <code>18081:8081</code> and <kbd>Esc</kbd></li>
+  <li><code>/notification_api_base_url</code> finds the React build arg that has to change with it; <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> on <code>8081</code> to update the port</li>
+  <li>Changed your mind? <kbd>u</kbd> undoes each edit, or <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews the hunk against git first</li>
+</ul></div>
+<p>One catch: the React image bakes the API URLs in at build time (<code>api_base_url: http://localhost:8088</code> and <code>notification_api_base_url: http://localhost:8081</code> under <code>build.args</code>), because the browser calls them from your host. If you change a host port, change the matching build arg and rebuild with <code>docker compose up -d --build amigoscode-react</code>.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: "container name postgres is already in use"</p>
+  <p>Compose pins <code>container_name: postgres</code> (and <code>kafka</code>, and so on). If an old container from another project already has that name, even a stopped one, <code>up</code> refuses. <code>docker rm postgres</code> if you don't need it, or delete the <code>container_name</code> lines and let compose generate names.</p>
+</div>
+
+<h3>That red "Invalid PrimeUI License" badge in Angular</h3>
+<p>When you run the Angular app (<code>cd frontend/angular &amp;&amp; npm ci &amp;&amp; npm start</code>, then <a href="http://localhost:4200">localhost:4200</a>), you'll see a small red badge in the bottom-right corner, and the console says <code>[PrimeUI] PrimeUI license is not configured.</code>. Nothing is broken. PrimeNG 22 introduced a licence manager: it's free under the Community License for individuals, students, non-profits and small companies (under $1M revenue or fewer than 5 developers), and paid for everyone else. Without a key, it shows the badge. The badge has <code>pointer-events: none</code>, so it never blocks a click. If you have a key, put it in <code>environment.primeNgLicenseKey</code>; the app passes it to <code>providePrimeNG({ license })</code>. We'll look at it again in <a href="12-angular.html">Chapter 12</a>.</p>
+
+<h3>Node version errors</h3>
+<p>If <code>npm start</code> in the Angular app prints <em>"The Angular CLI requires a minimum Node.js version…"</em>, you're on an older Node in that terminal. <code>nvm use</code> inside <code>frontend/angular</code> fixes it. npm may also warn <code>EBADENGINE</code> during install, which is the <code>engines</code> field doing its job.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You change the API mapping to <code>"9999:8080"</code>. What else needs to change for everything to keep working?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The notification service's <code>KAFKA_BOOTSTRAP_SERVERS</code></button>
+    <button data-k="b" type="button"><code>server.port</code> in the API's <code>application.yml</code></button>
+    <button data-k="c" type="button">The React build arg <code>api_base_url</code>, then rebuild the React image</button>
+  </div>
+  <p class="explain">Right. Only things on your host use the host port, and the React app runs in your browser, on your host. Containers talking to each other use service names and container ports, which didn't change. The app inside still listens on 8080.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">Mission 1: find Jamila's event in Kafka UI</p>
+  <p>Open <a href="http://localhost:8090">Kafka UI</a> and find the <code>CUSTOMER_REGISTERED</code> event for the customer you just registered. Answer three questions: which <strong>partition</strong> is it in, what is the message <strong>key</strong>, and which <strong>consumer group</strong> has read it? Then register a second customer and update the first one (<code>PUT /api/v1/customers/{id}</code> with a new name). Is the update event in the same partition as the first customer's registration? Why does that matter?</p>
+  <details><summary>Hint</summary><p>Topics → <code>customer.events</code> → Messages. Consumers lives in the left menu. Look at the key, then think about how Kafka chooses a partition for a keyed record.</p></details>
+  <details><summary>Solution</summary>
+  <p>The key is the customer id as a string (the outbox stores it, and <code>CustomerEventOutbox</code> sets it with <code>String.valueOf(event.customerId())</code>). The default partitioner hashes the key, so all events for the same customer land in the <em>same</em> partition. The second customer may or may not land in another one. The consumer group is <code>notification-service</code>, and its lag should be 0.</p>
+  <p>Why it matters: Kafka only guarantees order <em>within</em> a partition. Same key → same partition → the notification service sees "registered" before "updated" for any given customer. You can check the same thing from the terminal:</p>
+  <pre><code class="language-bash">docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server kafka:29092 --topic customer.events --from-beginning \
+  --formatter-property print.key=true --formatter-property print.partition=true \
+  --timeout-ms 5000</code></pre>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: break the healthcheck and watch compose react</p>
+  <p>Edit the <code>db</code> healthcheck so it can never pass: change the test to <code>pg_isready -U amigoscode -h nowhere</code>. Run <code>docker compose down</code> and then <code>docker compose up -d --wait</code>. Predict first: which containers start, which never start, and what does <code>--wait</code> do? Then check with <code>docker compose ps -a</code> and <code>docker inspect --format '{{json .State.Health}}' postgres | jq</code>. Put the healthcheck back afterwards.</p>
+  <details><summary>Hint</summary><p>Postgres itself is fine. Only the <em>check</em> fails. Who depends on <code>db</code> with <code>condition: service_healthy</code>? And Kafka UI only depends on Kafka.</p></details>
+  <details><summary>Solution</summary>
+  <p><code>postgres</code> runs but goes from <code>health: starting</code> to <code>unhealthy</code> after 10 retries (about 50 seconds). <code>kafka</code> becomes healthy and <code>kafka-ui</code> starts, because it only depends on Kafka. <code>amigoscode-api</code> and <code>notification-service</code> stay in <code>Created</code> and never start. Compose reports that dependency <code>db</code> is unhealthy, and <code>up --wait</code> exits with an error. React depends only on those two being <em>started</em>, so it doesn't start either.</p>
+  <p><code>State.Health.Log</code> shows each failed probe with its output (<code>nowhere:5432 - no response</code>). That's the first place to look whenever a container is "unhealthy" in real life.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><code>/pg_isready</code> then <kbd>Enter</kbd> lands in the <code>db</code> healthcheck; <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> and type <code>pg_isready -U amigoscode -h nowhere</code> to break it</li>
+    <li>Putting it back: <kbd>]</kbd><kbd>h</kbd> jumps to your change, <kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit, where <kbd>d</kbd> on <code>docker-compose.yml</code> discards it</li>
+    <li>For Mission 1, <kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> then <code>CustomerEventOutbox</code> opens the class; <code>/valueOf</code> shows the line that sets the record key</li>
+  </ul></div>
+  <pre><code class="language-bash">docker compose ps -a --format 'table {{.Name}}\t{{.State}}\t{{.Status}}'
+docker inspect --format '{{json .State.Health}}' postgres | jq '.Status, .Log[-1].Output'</code></pre>
+  </details>
+</div>
+
+<div class="callout human">
+  <p class="t">Before you move on</p>
+  <p>Leave the stack running if you like, or stop it with <code>docker compose down</code> (keeps the data) or <code>docker compose down -v</code> (wipes the volumes). In the next chapter we open the backend and see what it took to get it from Spring Boot 3.0 to 4.2.</p>
+</div>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

@@ -2,4 +2,7 @@ node_modules
 Dockerfile
 .env
 .dockerignore
-.DS_Store
+.DS_Storedist
+coverage
+playwright-report
+test-results

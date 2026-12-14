@@ -1,13 +1,13 @@
-import { Component, Input } from '@angular/core';
+import { Component, input } from '@angular/core';
+import { RouterLink, RouterLinkActive } from '@angular/router';
 import { MenuItem } from 'primeng/api';
 
 @Component({
   selector: 'app-menu-item',
+  imports: [RouterLink, RouterLinkActive],
   templateUrl: './menu-item.component.html',
-  styleUrls: ['./menu-item.component.scss']
+  styleUrl: './menu-item.component.scss'
 })
 export class MenuItemComponent {
-
-  @Input()
-  menuItem: MenuItem = {};
+  readonly menuItem = input.required<MenuItem>();
 }

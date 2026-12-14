@@ -1,0 +1,42 @@
+<app-page-layout>
+  <div class="flex align-items-center justify-content-between mb-3">
+    <h2 class="m-0">Activity</h2>
+    <p-button icon="pi pi-refresh" label="Refresh" severity="secondary" [outlined]="true"
+              [loading]="loading()" (onClick)="load()" />
+  </div>
+
+  @if (error(); as message) {
+    <p-message severity="error" class="mb-3 block" data-testid="activity-error">{{ message }}</p-message>
+  }
+
+  @if (loading() && timeline().length === 0) {
+    <div class="flex justify-content-center mt-6">
+      <p-progress-spinner ariaLabel="Loading activity" />
+    </div>
+  } @else if (!error() && timeline().length === 0) {
+    <p class="text-gray-600" data-testid="activity-empty">No activity yet.</p>
+  } @else {
+    <p-timeline [value]="timeline()" align="alternate" class="activity-timeline">
+      <ng-template #marker let-event>
+        <span class="marker" [style.background-color]="meta(event.type).color">
+          <i [class]="meta(event.type).icon"></i>
+        </span>
+      </ng-template>
+      <ng-template #opposite let-event>
+        <small class="text-gray-600">{{ event.sentAt | date: 'medium' }}</small>
+      </ng-template>
+      <ng-template #content let-event>
+        <p-card class="mb-4 block" data-testid="notification-item" [attr.data-type]="event.type">
+          <div class="notification-body">
+          <div class="flex align-items-center gap-2 mb-2">
+            <p-tag [value]="meta(event.type).label" [severity]="meta(event.type).severity" />
+            <strong>{{ event.subject }}</strong>
+          </div>
+          <p class="mt-0 mb-2">{{ event.message }}</p>
+          <small class="text-gray-600">To {{ event.recipientName }} &lt;{{ event.recipientEmail }}&gt;</small>
+          </div>
+        </p-card>
+      </ng-template>
+    </p-timeline>
+  }
+</app-page-layout>

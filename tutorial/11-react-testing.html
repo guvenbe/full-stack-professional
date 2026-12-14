@@ -1,0 +1,1501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 11: Testing React · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Testing the React 19 frontend the way users use it: Vitest, Testing Library and MSW for component and integration tests in jsdom, with a renderWithProviders helper, fake timers for polling, and v8 coverage. Then Playwright end-to-end tests in a real Chromium with page.route mocking, role-based locators, a full-stack tagged spec, the trace viewer and UI mode, plus the jsdom and axios gotchas we hit.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 11</p>
+    <h1>Test it like a user, mock it at the network</h1>
+    <p class="lede">You'll write React tests that click buttons and read the screen instead of poking at internals, fake the backend with MSW so the real axios code runs, freeze time to test polling, and then drive a real Chromium with Playwright.</p>
+    <div class="meta"><span>~75 min</span><span>Vitest 5.1</span><span>Testing Library</span><span>MSW 3</span><span>jsdom 31</span><span>Playwright 1.66</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A test clicks the component like a user; the component calls client.js and axios for real; Mock Service Worker intercepts the request at the network boundary and answers from handlers, so the real backend is never contacted.">
+      <defs>
+        <marker id="c11h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="c11h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="24" width="150" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="130" width="150" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="236" width="150" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M89 94V126" marker-end="url(#c11h-a)"/>
+        <path d="M89 200V232" marker-end="url(#c11h-a)"/>
+        <path d="M164 271H262" marker-end="url(#c11h-a)"/>
+        <path d="M270 30V310" stroke="#ff7a1a" stroke-width="3" stroke-dasharray="8 5"/>
+        <rect x="300" y="200" width="200" height="90" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <path d="M272 262C290 262 280 246 296 246" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#c11h-b)"/>
+        <rect x="320" y="40" width="160" height="70" rx="12" stroke-dasharray="5 4" opacity=".6"/>
+        <path d="M376 62L424 92M424 62L376 92" stroke-width="2.4" opacity=".7"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="89" y="56">Test</text>
+        <text x="89" y="162">Component</text>
+        <text x="89" y="268">client.js · axios</text>
+        <text x="400" y="236">MSW handlers</text>
+        <text x="400" y="134">real backend</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="89" y="76">click · type · read</text>
+        <text x="89" y="182">Chakra · Router · Auth</text>
+        <text x="89" y="288">real code</text>
+        <text x="400" y="256">fake JSON, any status</text>
+        <text x="400" y="274">per-test overrides</text>
+        <text x="400" y="152">never contacted</text>
+        <text x="270" y="22" fill="#ff7a1a">network boundary</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Test what the user sees, not how you built it</h2>
+<p>Here's a test I've seen in a hundred codebases:</p>
+<figure class="code"><figcaption>The kind of test we're NOT writing</figcaption>
+<pre><code class="language-jsx">const wrapper = shallow(&lt;Notifications /&gt;);
+expect(wrapper.state('live')).toBe(true);
+wrapper.instance().togglePause();
+expect(wrapper.find('Status').prop('colorPalette')).toBe('gray');</code></pre></figure>
+<p>It reads component state, calls a method by name, and checks a prop of a child component. Now rename <code>togglePause</code>, or switch from a class to a hook, or swap Chakra's <code>Status</code> for something else. The feature still works perfectly, and the test fails. Flip it around: break the button's <code>onClick</code> so clicking does nothing, and this test still passes, because it never clicks anything. That test is <strong>coupled to the implementation and blind to the behaviour</strong>, the worst of both worlds.</p>
+<p>Testing Library's whole philosophy fits in one sentence from its author, Kent C. Dodds: <em>"The more your tests resemble the way your software is used, the more confidence they can give you."</em> A user doesn't know about state or props. They see a button labelled "Pause live updates", they click it, and they see the word "Paused". So that's the test:</p>
+<figure class="code"><figcaption>The kind we ARE writing</figcaption>
+<pre><code class="language-jsx">await user.click(screen.getByRole('button', { name: 'Pause live updates' }));
+expect(screen.getByText('Paused')).toBeInTheDocument();</code></pre></figure>
+<p>Refactor the component however you like. As long as the user experience is the same, this test stays green. Break the experience and it goes red. That's the deal you want.</p>
+
+<h3>The query priority</h3>
+<p>Testing Library gives you several ways to find an element, and the docs rank them. The ranking isn't arbitrary: the higher a query is, the closer it is to how real people (including people using screen readers) find things.</p>
+<div class="bars">
+  <div class="row"><span>getByRole</span><div class="track"><div class="fill acc" style="width:100%">first choice · what assistive tech sees</div></div></div>
+  <div class="row"><span>getByLabelText</span><div class="track"><div class="fill" style="width:82%">form fields · how users find inputs</div></div></div>
+  <div class="row"><span>getByPlaceholderText</span><div class="track"><div class="fill" style="width:62%">if there's no label (fix that)</div></div></div>
+  <div class="row"><span>getByText</span><div class="track"><div class="fill" style="width:58%">non-interactive content</div></div></div>
+  <div class="row"><span>getByTestId</span><div class="track"><div class="fill" style="width:28%">last resort</div></div></div>
+</div>
+<p><code>getByRole('button', { name: 'Delete' })</code> doesn't just find a button. It checks that the element is <em>exposed as a button</em> to the accessibility tree, with that accessible name. If someone replaces the button with a clickable <code>&lt;div&gt;</code>, the test fails, and so would a keyboard user. That's why I said in <a href="10-react.html">Chapter 10</a> that accessibility and testability come as a pair: a test written with role queries is a free accessibility check.</p>
+<p>We do use a few test ids (<code>customer-card</code>, <code>notification-item</code>, <code>toast</code>, <code>stat-WELCOME</code>). Each one is for something that has no good role, like "one card in a grid of cards". Use them, but notice when you're reaching for them out of laziness.</p>
+<div class="callout tip">
+  <p class="t">getBy, queryBy, findBy</p>
+  <p><code>getBy…</code> throws if the element isn't there: use it for things that must exist right now. <code>queryBy…</code> returns <code>null</code> instead: use it only to assert something is <em>absent</em>. <code>findBy…</code> returns a promise and retries until the element appears (default timeout 1 s): use it for anything that shows up after a network call or a state update.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You need to click the "Delete" button inside the confirmation dialog, not the one on the card. What's the best query?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>screen.getAllByText('Delete')[1]</code></button>
+    <button data-k="b" type="button"><code>screen.getByTestId('confirm-delete')</code></button>
+    <button data-k="c" type="button"><code>within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Delete' })</code></button>
+  </div>
+  <p class="explain">Scope with <code>within</code> to the dialog, found by its role, then find the button by role and name. Index-based queries break when the layout changes, and a test id would skip the accessibility check you get for free.</p>
+</div>
+
+<h2 id="msw">Why we mock the network, not axios</h2>
+<p>Our components call <code>client.js</code>, which calls axios, which makes an HTTP request. In a unit-ish test we don't want a real backend. So where do we cut?</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 980 300" role="img" aria-label="The request chain from test to backend: test, component, client.js, axios, fetch adapter, network, backend. vi.mock of axios cuts at the axios box, so client.js headers and URL building and axios behaviour are not tested. MSW cuts at the network boundary, so everything up to the request leaving is real code.">
+  <defs>
+    <marker id="c11m-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="10" y="40" width="110" height="56" rx="10"/><text class="lbl" x="65" y="73" text-anchor="middle">test + user</text>
+  <rect class="box" x="150" y="40" width="120" height="56" rx="10"/><text class="lbl" x="210" y="73" text-anchor="middle">Component</text>
+  <rect class="box" x="300" y="40" width="110" height="56" rx="10"/><text class="lbl" x="355" y="66" text-anchor="middle">client.js</text><text class="sm" x="355" y="84" text-anchor="middle">URL, Bearer</text>
+  <rect class="box" x="440" y="40" width="110" height="56" rx="10"/><text class="lbl" x="495" y="66" text-anchor="middle">axios</text><text class="sm" x="495" y="84" text-anchor="middle">errors, headers</text>
+  <rect class="box" x="580" y="40" width="120" height="56" rx="10"/><text class="lbl" x="640" y="66" text-anchor="middle">fetch adapter</text><text class="sm" x="640" y="84" text-anchor="middle">Node fetch</text>
+  <rect class="box hl" x="740" y="30" width="80" height="76" rx="10"/><text class="lbl acc" x="780" y="64" text-anchor="middle">MSW</text><text class="sm" x="780" y="82" text-anchor="middle">intercepts</text>
+  <rect class="box" x="860" y="40" width="110" height="56" rx="10" stroke-dasharray="5 4"/><text class="lbl" x="915" y="73" text-anchor="middle">backend</text>
+  <path class="ln" d="M120 68H146" marker-end="url(#c11m-a)"/>
+  <path class="ln" d="M270 68H296" marker-end="url(#c11m-a)"/>
+  <path class="ln" d="M410 68H436" marker-end="url(#c11m-a)"/>
+  <path class="ln" d="M550 68H576" marker-end="url(#c11m-a)"/>
+  <path class="ln" d="M700 68H736" marker-end="url(#c11m-a)"/>
+  <path class="ln dash" d="M820 68H856" marker-end="url(#c11m-a)"/>
+
+  <path class="ln acc" d="M10 140H730"/>
+  <path class="ln acc" d="M730 130V150"/>
+  <text class="lbl acc" x="12" y="164">MSW: everything left of the network is your real code, exactly as in production</text>
+
+  <path class="ln" d="M10 210H430"/>
+  <path class="ln" d="M430 200V220"/>
+  <path class="ln dash" d="M440 210H730"/>
+  <text class="lbl" x="12" y="234">vi.mock('axios'): real code stops here</text>
+  <text class="sm" x="446" y="234">replaced by your guess of what axios does</text>
+  <text class="sm" x="12" y="270">With vi.mock you'd never notice a wrong URL, a missing Bearer header, a lost multipart boundary, or err.response being undefined on network errors.</text>
+</svg>
+<figcaption>Where you cut decides what you test. MSW sits at the very edge, so client.js, axios and the error handling all run for real.</figcaption>
+</figure>
+
+<p>With <code>vi.mock('axios')</code> or <code>vi.mock('./services/client.js')</code>, you replace your own code with a fake that returns whatever you tell it. Three problems:</p>
+<ul>
+  <li>You stop testing the code that most often breaks: URLs, headers, how errors are shaped. Two of the four bugs in <a href="10-react.html">Chapter 10</a> (the multipart header and <code>err.response</code> on network errors) live exactly in that gap.</li>
+  <li>The mock encodes your <em>assumptions</em> about axios. If you assume errors look like <code>{ message }</code> but axios gives you <code>{ response: { data: { message } } }</code>, test and code agree with each other and are both wrong.</li>
+  <li>Tests know which HTTP library you use. Swap axios for <code>fetch</code> and every test file changes.</li>
+</ul>
+<p><strong>Mock Service Worker</strong> (MSW) intercepts at the network level instead. In the browser it uses a Service Worker; in Node (our case) it hooks into Node's request machinery. Your handlers look like a tiny backend: "for <code>GET /api/v1/notifications</code>, reply with this JSON". The app has no idea it's being tested. And the same handler style works in Storybook, in the browser during development, and in tests.</p>
+
+<h3>jsdom is not a browser (and that's fine, mostly)</h3>
+<p>Vitest runs in Node. Node has no DOM, so we use <strong>jsdom</strong>: a JavaScript implementation of the DOM and many web APIs. It's fast (no browser to start) and good enough for "render this component, click that button". But it's a simulation:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th></th><th>jsdom (Vitest)</th><th>Real browser (Playwright)</th></tr></thead>
+  <tbody>
+    <tr><td>Layout and CSS</td><td>None. Everything has zero size; nothing is "visible" in the CSS sense</td><td>Real layout, real paint, real visibility</td></tr>
+    <tr><td>Browser APIs</td><td>Gaps: no <code>matchMedia</code>, <code>ResizeObserver</code>, <code>IntersectionObserver</code>… we polyfill</td><td>All of them</td></tr>
+    <tr><td>Speed</td><td>Milliseconds per test</td><td>Seconds per test</td></tr>
+    <tr><td>Best for</td><td>Components, hooks, forms, states, many cases</td><td>A few critical journeys, routing, CORS, real rendering</td></tr>
+  </tbody>
+</table>
+</div>
+<p>That's the testing pyramid from <a href="03-testing-strategy.html">Chapter 3</a> applied to the frontend: lots of fast jsdom tests, a handful of slow browser tests.</p>
+
+<h2 id="setup">Build the test harness</h2>
+<p>Five small files under <code>src/test/</code> do all the heavy lifting, so each test file can stay short and readable:</p>
+<figure class="code"><figcaption>frontend/react/src/test/</figcaption>
+<pre><code class="language-bash">src/test/
+  setup.js                 # jest-dom matchers, MSW lifecycle, jsdom polyfills, axios adapter
+  server.js                # setupServer(...handlers)
+  handlers.js              # the fake backend + fixtures
+  jwt.js                   # makeJwt() / loginAs(): unsigned JWTs for tests
+  renderWithProviders.jsx  # render like the real app: Chakra + Auth + Router</code></pre></figure>
+
+<ol class="steps">
+<li><h4>Configure Vitest in vite.config.js</h4>
+<p>Vitest reads Vite's config, so the same plugins and env handling apply to tests. One file for both tools:</p>
+<figure class="code"><figcaption>frontend/react/vite.config.js (test section)</figcaption>
+<pre><code class="language-javascript">    // Vitest reads the same config file - one place for both tools.
+    test: {
+        environment: 'jsdom',
+        globals: true,
+        setupFiles: ['./src/test/setup.js'],
+        include: ['src/**/*.{test,spec}.{js,jsx}'],
+        // Playwright specs live in e2e/ and must not be picked up by Vitest
+        exclude: ['node_modules', 'dist', 'e2e/**'],
+        css: false,
+        coverage: {
+            provider: 'v8',
+            reporter: ['text', 'html', 'lcov'],
+            include: ['src/**/*.{js,jsx}'],
+            exclude: ['src/test/**', 'src/main.jsx', 'src/**/*.test.{js,jsx}'],
+        },
+    },</code></pre></figure>
+<p><code>environment: 'jsdom'</code> gives every test file a DOM. <code>exclude: ['e2e/**']</code> matters: Playwright specs also end in <code>.spec.js</code>, and Vitest would happily try to run them and fail in confusing ways. <code>css: false</code> skips CSS processing, which jsdom can't use anyway.</p>
+<p>Scripts in <code>package.json</code>: <code>npm test</code> (watch mode), <code>npm run test:run</code> (once, for CI), <code>npm run coverage</code>.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>vite.config.js</code>, then <code>/test:</code> to jump to the Vitest block</li>
+  <li>Open any <code>*.test.jsx</code>: with the Vitest adapter from <a href="01-setup.html#nvim">Chapter 1</a>, neotest sees the file, and <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> shows its <code>describe</code>/<code>it</code> tree</li>
+  <li>Prefer watch mode? <kbd>Space</kbd><kbd>|</kbd>, <code>:term</code>, <code>cd frontend/react &amp;&amp; npm test</code>, and it reruns on every <code>:w</code> in the other window</li>
+</ul></div>
+</li>
+
+<li><h4>The setup file</h4>
+<figure class="code"><figcaption>frontend/react/src/test/setup.js</figcaption>
+<pre><code class="language-javascript">// Runs before every test file (see `test.setupFiles` in vite.config.js).
+import '@testing-library/jest-dom/vitest';
+import { afterAll, afterEach, beforeAll, vi } from 'vitest';
+import { cleanup } from '@testing-library/react';
+import axios from 'axios';
+import { server } from './server.js';
+
+// ---- axios adapter ---------------------------------------------------------
+// In jsdom, axios picks the XMLHttpRequest adapter, and jsdom's XHR enforces
+// CORS like a real browser. Our MSW mocks don't send CORS headers (the real
+// Spring backend does), so every call would fail with "Network Error".
+// Tests aren't about CORS -&gt; use Node's fetch (no CORS) which MSW intercepts.
+axios.defaults.adapter = 'fetch';
+
+// ---- MSW lifecycle --------------------------------------------------------
+// 'error' makes a test fail loudly if the app calls an endpoint we forgot to mock.
+beforeAll(() =&gt; server.listen({ onUnhandledRequest: 'error' }));
+afterEach(() =&gt; {
+    server.resetHandlers(); // drop per-test overrides
+    cleanup();
+    localStorage.clear();
+    vi.useRealTimers();
+});
+afterAll(() =&gt; server.close());
+
+// ---- Browser APIs jsdom doesn't implement but Chakra v3 / Ark UI use ------
+if (!window.matchMedia) {
+    window.matchMedia = (query) =&gt; ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () =&gt; {},
+        removeListener: () =&gt; {},
+        addEventListener: () =&gt; {},
+        removeEventListener: () =&gt; {},
+        dispatchEvent: () =&gt; false,
+    });
+}
+
+class NoopObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+}
+window.ResizeObserver ??= NoopObserver;
+window.IntersectionObserver ??= NoopObserver;
+
+window.scrollTo = () =&gt; {};
+Element.prototype.scrollTo ??= () =&gt; {};
+Element.prototype.scrollIntoView ??= () =&gt; {};
+Element.prototype.getAnimations ??= () =&gt; [];
+// Chakra Image / Avatar call URL.createObjectURL in some paths
+URL.createObjectURL ??= () =&gt; 'blob:mock';
+URL.revokeObjectURL ??= () =&gt; {};</code></pre></figure>
+<p>Three jobs. The MSW lifecycle: start intercepting before all tests, drop per-test overrides after each one (so a "server returns 500" override can't leak into the next test), stop at the end. Cleanup: unmount, clear localStorage, restore real timers. And polyfills: Chakra 3's Ark UI layer measures things and listens for media queries, and jsdom doesn't implement those APIs, so we add no-op versions. <code>??=</code> only assigns if the API is missing, so if a future jsdom adds one, the real one wins.</p>
+<p><code>onUnhandledRequest: 'error'</code> is a quiet hero. If a component calls an endpoint you forgot to mock, the test fails loudly with the URL, instead of hanging or passing by accident.</p>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "Network Error" and nothing else (the axios adapter)</p>
+  <p>This one cost real time, so learn it here for free. In jsdom, axios sees <code>XMLHttpRequest</code> and picks its XHR adapter. jsdom's XHR <strong>enforces CORS</strong>, like a real browser. Our tests run on origin <code>http://localhost:3000</code> (jsdom's default) and call <code>http://localhost:8080</code>: cross-origin. MSW's mocked responses don't include CORS headers, so jsdom blocks every response, and axios reports <code>AxiosError: Network Error</code>. Nothing in the error mentions CORS. Every test that touches the network fails.</p>
+  <p>The fix is the line at the top: <code>axios.defaults.adapter = 'fetch'</code>. Node's <code>fetch</code> has no CORS (it's not a browser), and MSW intercepts it fine. CORS is a browser-to-server contract. We test it where it actually happens: in Playwright, and in the backend's own tests.</p>
+</div>
+</li>
+
+<li><h4>The fake backend: server.js and handlers.js</h4>
+<figure class="code"><figcaption>frontend/react/src/test/server.js</figcaption>
+<pre><code class="language-javascript">import { setupServer } from 'msw/node';
+import { handlers } from './handlers.js';
+
+// One Node "server" (really: a request interceptor) for the whole test run.
+export const server = setupServer(...handlers);</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/test/handlers.js</figcaption>
+<pre><code class="language-javascript">// MSW request handlers = a fake backend shared by every test.
+// Individual tests override a handler with `server.use(...)` for error/empty cases.
+import { http, HttpResponse } from 'msw';
+import { makeJwt } from './jwt.js';
+
+export const API = import.meta.env.VITE_API_BASE_URL;                       // http://localhost:8080
+export const NOTIFICATION_API = import.meta.env.VITE_NOTIFICATION_API_BASE_URL; // http://localhost:8081
+
+export const customers = [
+    { id: 1, name: 'Jamila', email: 'jamila@amigoscode.com', age: 22, gender: 'FEMALE' },
+    { id: 2, name: 'Ali', email: 'ali@amigoscode.com', age: 30, gender: 'MALE' },
+];
+
+// Notification-service responses come from ONE shared fixture at the repo root,
+// also used by the Angular specs, so both frontends test against the same shape.
+// It mirrors notification-service's NotificationResponse record + NotificationType enum.
+// Next step: replace this hand-written fixture with a consumer-driven contract
+// (Pact, or Spring Cloud Contract stubs) verified against the real service in CI.
+import notificationFixture from '../../../../contracts/notification-response.example.json';
+
+export const notifications = notificationFixture;
+
+export const handlers = [
+    http.post(`${API}/api/v1/auth/login`, async ({ request }) =&gt; {
+        const { username, password } = await request.json();
+        if (password !== 'password') {
+            return HttpResponse.json({ message: 'Bad credentials' }, { status: 401 });
+        }
+        return HttpResponse.json(
+            { token: 'ignored', customerDTO: { email: username } },
+            { headers: { Authorization: makeJwt({ sub: username }) } }
+        );
+    }),
+
+    http.get(`${API}/api/v1/customers`, () =&gt; HttpResponse.json(customers)),
+
+    http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+        const body = await request.json();
+        return new HttpResponse(null, {
+            status: 201,
+            headers: { Authorization: makeJwt({ sub: body.email }) },
+        });
+    }),
+
+    http.put(`${API}/api/v1/customers/:id`, () =&gt; new HttpResponse(null, { status: 200 })),
+    http.delete(`${API}/api/v1/customers/:id`, () =&gt; new HttpResponse(null, { status: 200 })),
+    http.post(`${API}/api/v1/customers/:id/profile-image`, () =&gt; new HttpResponse(null, { status: 200 })),
+
+    http.get(`${NOTIFICATION_API}/api/v1/notifications`, () =&gt; HttpResponse.json(notifications)),
+];</code></pre></figure>
+<figure class="code"><figcaption>contracts/notification-response.example.json (shared with the Angular tests)</figcaption>
+<pre><code class="language-json">[
+  {
+    "id": 1,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e01",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "WELCOME",
+    "subject": "Welcome to Amigoscode, Jamila!",
+    "message": "Hi Jamila, thanks for registering with Amigoscode. Your account is ready to use.",
+    "sentAt": "2026-12-13T10:00:00Z"
+  },
+  {
+    "id": 2,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e02",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "PROFILE_UPDATED",
+    "subject": "Your profile was updated",
+    "message": "Hi Jamila, the details of your Amigoscode profile were just updated. If this wasn't you, please contact support.",
+    "sentAt": "2026-12-13T11:00:00Z"
+  },
+  {
+    "id": 3,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e03",
+    "customerId": 2,
+    "recipientEmail": "ali@amigoscode.com",
+    "recipientName": "Ali",
+    "type": "GOODBYE",
+    "subject": "Goodbye from Amigoscode",
+    "message": "Hi Ali, your Amigoscode account has been deleted. We're sorry to see you go!",
+    "sentAt": "2026-12-13T09:00:00Z"
+  }
+]</code></pre></figure>
+<div class="callout warn">
+  <p class="t">The bug the E2E suite caught</p>
+  <p>The notification fixtures used to live right here in <code>handlers.js</code>, with <code>type: 'CUSTOMER_REGISTERED'</code>. That's the <em>Kafka event</em> type, and it's not what the REST API returns: the notification-service answers with its own <code>NotificationType</code>, <code>WELCOME</code> / <code>PROFILE_UPDATED</code> / <code>GOODBYE</code>. The Angular specs made the same assumption. So the mocks on each side agreed with themselves but not with each other: every unit test was green and the real Activity page showed nothing but grey "Event" items.</p>
+  <p>The full-stack suite in <a href="14-e2e-fullstack.html">chapter 14</a> caught it. The fix: the frontends adapt to the API, and both test suites import this one JSON file, written from <code>NotificationResponse</code> and the enum, so the two frontends can't drift apart again. A test in <code>notificationTypes.test.js</code> also checks that every <code>type</code> in the fixture has a label. A consumer-driven contract test (Pact, Spring Cloud Contract) would close the last gap by verifying the fixture against the real service in CI.</p>
+</div>
+<p>These are the <em>default, happy</em> answers. The fixtures are exported, so tests can assert against the same data the handlers return. When a test needs something different (a 500, an empty list, a slow response), it overrides just one handler with <code>server.use(...)</code> and the <code>afterEach</code> resets it. Notice the login handler sends the JWT in the <code>Authorization</code> <em>response header</em>, just like the real Spring backend does, so <code>AuthContext</code> runs exactly as in production.</p>
+<p>MSW 3 imports: <code>http</code> and <code>HttpResponse</code> from <code>'msw'</code>, <code>setupServer</code> from <code>'msw/node'</code>.</p>
+<div class="callout vim"><p class="t">In nvim: follow the fixture</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>handlers</code> opens <code>src/test/handlers.js</code></li>
+  <li><kbd>g</kbd><kbd>f</kbd> on the path in <code>import notificationFixture from '../../../../contracts/…'</code> opens <code>contracts/notification-response.example.json</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> comes back</li>
+  <li>In the JSON, <kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> on <code>WELCOME</code> shows everyone who must agree on that name: React, Angular and the notification-service</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>makeJwt</code> shows where the fake tokens are minted: the handlers and the tests that log someone in</li>
+</ul></div>
+</li>
+
+<li><h4>Fake JWTs: jwt.js</h4>
+<figure class="code"><figcaption>frontend/react/src/test/jwt.js</figcaption>
+<pre><code class="language-javascript">// Build an *unsigned* JWT that jwt-decode can read. Good enough for the UI,
+// which only decodes the token (the backend is the one that verifies signatures).
+const base64Url = (obj) =&gt;
+    btoa(JSON.stringify(obj)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+
+export const makeJwt = ({
+    sub = 'jamila@amigoscode.com',
+    scopes = ['ROLE_USER'],
+    expiresInSeconds = 60 * 60,
+} = {}) =&gt; {
+    const now = Math.floor(Date.now() / 1000);
+    return [
+        base64Url({ alg: 'HS256', typ: 'JWT' }),
+        base64Url({ sub, scopes, iat: now, exp: now + expiresInSeconds }),
+        'test-signature',
+    ].join('.');
+};
+
+/** Put a valid token in localStorage, i.e. "be logged in" before rendering. */
+export const loginAs = (claims) =&gt; {
+    const token = makeJwt(claims);
+    localStorage.setItem('access_token', token);
+    return token;
+};</code></pre></figure>
+<p>The frontend never <em>verifies</em> a JWT; it only decodes it to read the email and expiry. Verification is the backend's job. So an unsigned token with the right shape is a perfectly honest test double. <code>expiresInSeconds: -60</code> gives you an expired token in one argument.</p>
+</li>
+
+<li><h4>renderWithProviders: render like the real app</h4>
+<p>Render <code>&lt;Login /&gt;</code> on its own and it crashes: no Chakra system, no auth context, no router for <code>useNavigate</code>. Every test would need the same wrapping, so we write it once:</p>
+<figure class="code"><figcaption>frontend/react/src/test/renderWithProviders.jsx</figcaption>
+<pre><code class="language-jsx">// Render a component the way the real app does: Chakra + Auth + Router.
+import { render } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createMemoryRouter } from 'react-router';
+import { RouterProvider } from 'react-router/dom';
+import { Provider } from '../components/ui/provider.jsx';
+import AuthProvider from '../components/context/AuthContext.jsx';
+
+/**
+ * @param ui            element to render at `path`
+ * @param options.route initial URL (default "/")
+ * @param options.path  route pattern the ui is mounted at (default = route)
+ * @param options.routes full route table instead of `ui` (e.g. the app's `routes`)
+ * @param options.extraRoutes additional routes, e.g. a fake "/dashboard" to land on
+ * @param options.userEventOptions passed to userEvent.setup (e.g. { advanceTimers })
+ * @returns RTL render result + `user` (userEvent instance) + `router` (assert on router.state.location)
+ */
+export function renderWithProviders(
+    ui,
+    { route = '/', path, routes, extraRoutes = [], userEventOptions } = {}
+) {
+    const routeTable = routes ?? [
+        { path: path ?? route, element: ui },
+        ...extraRoutes,
+        // anything we navigate to that isn't declared renders a marker we can assert on
+        { path: '*', element: &lt;div data-testid="not-found-route" /&gt; },
+    ];
+
+    const router = createMemoryRouter(routeTable, { initialEntries: [route] });
+
+    const result = render(
+        &lt;Provider&gt;
+            &lt;AuthProvider&gt;
+                &lt;RouterProvider router={router} /&gt;
+            &lt;/AuthProvider&gt;
+        &lt;/Provider&gt;
+    );
+
+    return { ...result, router, user: userEvent.setup(userEventOptions) };
+}
+
+export * from '@testing-library/react';</code></pre></figure>
+<p>The provider order matches <code>main.jsx</code> exactly. <code>createMemoryRouter</code> keeps the URL in memory instead of the address bar, and we return the <code>router</code>, so tests can assert <code>router.state.location.pathname</code>. Pass <code>routes</code> to test against the app's real route table (that's why <a href="10-react.html">Chapter 10</a> moved it into <code>routes.jsx</code>), or <code>extraRoutes</code> to add a fake landing page like <code>&lt;h1&gt;Dashboard&lt;/h1&gt;</code>. The <code>*</code> route catches any surprise navigation with a marker you can look for.</p>
+<p>Re-exporting everything from <code>@testing-library/react</code> means tests import <code>screen</code>, <code>within</code>, <code>waitFor</code> from one place.</p>
+</li>
+</ol>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Every network test fails with <code>AxiosError: Network Error</code>, even though the MSW handler for that URL clearly exists. What's the most likely cause in our setup?</p>
+  <div class="opts">
+    <button data-k="a" type="button">axios is using jsdom's XHR adapter, which enforces CORS, and the mocked responses carry no CORS headers</button>
+    <button data-k="b" type="button">MSW only works with <code>fetch</code>, never with axios</button>
+    <button data-k="c" type="button">The handler URL is missing a trailing slash</button>
+  </div>
+  <p class="explain">MSW intercepts XHR too, so the request <em>is</em> answered. But jsdom's XHR then applies browser CORS rules to that answer and blocks it, and axios can only say "Network Error". Switching axios to the fetch adapter in <code>setup.js</code> sidesteps CORS in Node. (A wrong URL would make <code>onUnhandledRequest: 'error'</code> complain loudly instead.)</p>
+</div>
+
+<h2 id="tests">The tests, from the bottom up</h2>
+<p>Ten test files, 60 tests. Let's go from the simplest (plain functions) to the trickiest (polling with frozen time).</p>
+
+<h3>Services: client.js and notificationClient.js</h3>
+<p>No rendering at all, just functions that make requests. The trick is to <em>capture</em> what the request looked like inside a handler and assert on it afterwards:</p>
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js (two of eight tests)</figcaption>
+<pre><code class="language-javascript">    it('getCustomers returns the list and sends the bearer token', async () =&gt; {
+        localStorage.setItem('access_token', 'abc.def.ghi');
+        let authHeader;
+        server.use(
+            http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
+                authHeader = request.headers.get('Authorization');
+                return HttpResponse.json(customers);
+            })
+        );
+
+        const res = await getCustomers();
+
+        expect(res.status).toBe(200);
+        expect(res.data).toHaveLength(2);
+        expect(authHeader).toBe('Bearer abc.def.ghi');
+    });
+
+    it('saveCustomer POSTs the body without auth (signup is public)', async () =&gt; {
+        let received, authHeader;
+        server.use(
+            http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+                received = await request.json();
+                authHeader = request.headers.get('Authorization');
+                return new HttpResponse(null, { status: 201, headers: { Authorization: 'tok' } });
+            })
+        );
+
+        const res = await saveCustomer({ name: 'Jane', email: 'jane@x.com' });
+
+        expect(res.status).toBe(201);
+        expect(res.headers.authorization).toBe('tok');
+        expect(received).toEqual({ name: 'Jane', email: 'jane@x.com' });
+        expect(authHeader).toBeNull();
+    });</code></pre></figure>
+<p>The second test checks a <em>negative</em>: signup must not send a token. That's a security-relevant behaviour, and it's one line to pin down.</p>
+<p>For the adapter from <a href="10-react.html">Chapter 10</a>, <code>it.each</code> turns a table of inputs into one test per row:</p>
+<figure class="code"><figcaption>frontend/react/src/services/notificationClient.test.js (excerpt)</figcaption>
+<pre><code class="language-javascript">    it.each([
+        [[{ id: 1 }], [{ id: 1 }]],
+        [{ content: [{ id: 2 }] }, [{ id: 2 }]],
+        [null, []],
+        [{ unexpected: true }, []],
+    ])('toNotificationList(%j) -&gt; %j', (input, expected) =&gt; {
+        expect(toNotificationList(input)).toEqual(expected);
+    });
+
+    it('sortNewestFirst does not mutate its input', () =&gt; {
+        const input = [{ sentAt: '2020-01-01' }, { sentAt: '2021-01-01' }];
+        const sorted = sortNewestFirst(input);
+        expect(sorted[0].sentAt).toBe('2021-01-01');
+        expect(input[0].sentAt).toBe('2020-01-01');
+    });</code></pre></figure>
+<p>The second test is a classic. <code>Array.prototype.sort</code> sorts in place. If <code>sortNewestFirst</code> forgot the <code>[...notifications]</code> copy, it would silently reorder the caller's array. A test named "does not mutate its input" documents the intention for the next person who "simplifies" the code.</p>
+<div class="callout vim"><p class="t">In nvim: run it, then break it</p><ul>
+  <li>In <code>notificationClient.test.js</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file; passes and failures show up in the sign column</li>
+  <li>Cursor inside "does not mutate its input", <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs only that test</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>sortNewestFirst</code>, delete the <code>[...</code> spread so it sorts the input in place, <code>:w</code>, then <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> reruns the last test from right there: red</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the failure message; <kbd>u</kbd> and <code>:w</code> put the copy back</li>
+</ul></div>
+
+<h3>AuthContext with renderHook</h3>
+<p>To test a hook you'd normally need a throwaway component that calls it. <code>renderHook</code> does that for you, and the <code>wrapper</code> option supplies the provider:</p>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import AuthProvider, { useAuth } from './AuthContext.jsx';
+import { loginAs, makeJwt } from '../../test/jwt.js';
+
+// renderHook lets us test a hook (and its provider) without writing a fake component
+const renderAuth = () =&gt; renderHook(() =&gt; useAuth(), { wrapper: AuthProvider });
+
+describe('AuthContext', () =&gt; {
+    it('starts logged out when there is no token', () =&gt; {
+        const { result } = renderAuth();
+        expect(result.current.customer).toBeNull();
+        expect(result.current.isCustomerAuthenticated()).toBe(false);
+    });
+
+    it('restores the customer from a token already in localStorage', () =&gt; {
+        loginAs({ sub: 'ali@amigoscode.com', scopes: ['ROLE_ADMIN'] });
+        const { result } = renderAuth();
+        expect(result.current.customer).toEqual({ username: 'ali@amigoscode.com', roles: ['ROLE_ADMIN'] });
+        expect(result.current.isCustomerAuthenticated()).toBe(true);
+    });
+
+    it('login stores the token from the Authorization header and sets the customer', async () =&gt; {
+        const { result } = renderAuth();
+
+        await act(() =&gt; result.current.login({ username: 'jamila@amigoscode.com', password: 'password' }));
+
+        expect(localStorage.getItem('access_token')).toMatch(/\./);
+        await waitFor(() =&gt;
+            expect(result.current.customer?.username).toBe('jamila@amigoscode.com')
+        );
+    });
+
+    it('login rejects and stores nothing on bad credentials', async () =&gt; {
+        const { result } = renderAuth();
+        await expect(
+            act(() =&gt; result.current.login({ username: 'jamila@amigoscode.com', password: 'nope' }))
+        ).rejects.toMatchObject({ response: { status: 401 } });
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(result.current.customer).toBeNull();
+    });
+
+    it('logOut clears the token and the customer', () =&gt; {
+        loginAs();
+        const { result } = renderAuth();
+        expect(result.current.customer).not.toBeNull();
+
+        act(() =&gt; result.current.logOut());
+
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(result.current.customer).toBeNull();
+    });
+
+    it('treats an expired token as logged out and removes it', () =&gt; {
+        localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -60 }));
+        const { result } = renderAuth();
+
+        let authenticated;
+        act(() =&gt; { authenticated = result.current.isCustomerAuthenticated(); });
+
+        expect(authenticated).toBe(false);
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('does not crash on a malformed token', () =&gt; {
+        localStorage.setItem('access_token', 'not-a-jwt');
+        const { result } = renderAuth();
+        expect(result.current.customer).toBeNull();
+        act(() =&gt; { expect(result.current.isCustomerAuthenticated()).toBe(false); });
+    });
+});</code></pre></figure>
+<p>The last two tests are the <a href="10-react.html">Chapter 10</a> bug fixes, nailed down: an expired token logs you out <em>and</em> is removed, and a malformed token doesn't crash. Without them, someone could "clean up" the <code>try/catch</code> and bring the white screen back. <code>act()</code> wraps anything that updates React state outside of a user event, so React flushes the update before we assert.</p>
+
+<h3>ProtectedRoute: assert on the redirect</h3>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { loginAs, makeJwt } from '../../test/jwt.js';
+import ProtectedRoute from './ProtectedRoute.jsx';
+
+const renderProtected = () =&gt;
+    renderWithProviders(
+        &lt;ProtectedRoute&gt;&lt;h1&gt;Secret dashboard&lt;/h1&gt;&lt;/ProtectedRoute&gt;,
+        {
+            route: '/dashboard',
+            extraRoutes: [{ path: '/', element: &lt;h1&gt;Login page&lt;/h1&gt; }],
+        }
+    );
+
+describe('&lt;ProtectedRoute&gt;', () =&gt; {
+    it('redirects anonymous users to the login page', async () =&gt; {
+        const { router } = renderProtected();
+
+        expect(await screen.findByRole('heading', { name: 'Login page' })).toBeInTheDocument();
+        expect(screen.queryByText('Secret dashboard')).not.toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+
+    it('redirects when the token is expired', async () =&gt; {
+        localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -1 }));
+        renderProtected();
+        expect(await screen.findByRole('heading', { name: 'Login page' })).toBeInTheDocument();
+    });
+
+    it('renders the children for an authenticated user', async () =&gt; {
+        loginAs();
+        const { router } = renderProtected();
+
+        expect(await screen.findByRole('heading', { name: 'Secret dashboard' })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard');
+    });
+});</code></pre></figure>
+<p>We mount the protected element at <code>/dashboard</code>, add a fake <code>/</code> page, and check both what the user sees ("Login page") and where the router ended up. Checking only the URL would miss a bug where the redirect happens but the secret content flashes first; checking only the screen would miss a redirect to the wrong place.</p>
+
+<h3>Login: validation and navigation</h3>
+<figure class="code"><figcaption>frontend/react/src/components/login/Login.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen, waitFor } from '../../test/renderWithProviders.jsx';
+import { server } from '../../test/server.js';
+import { API } from '../../test/handlers.js';
+import Login from './Login.jsx';
+
+const renderLogin = () =&gt;
+    renderWithProviders(&lt;Login /&gt;, {
+        route: '/',
+        extraRoutes: [{ path: '/dashboard', element: &lt;h1&gt;Dashboard&lt;/h1&gt; }],
+    });
+
+describe('&lt;Login&gt;', () =&gt; {
+    it('renders the form', async () =&gt; {
+        renderLogin();
+        expect(screen.getByRole('heading', { name: /sign in to your account/i })).toBeInTheDocument();
+        expect(screen.getByLabelText('Email')).toBeInTheDocument();
+        expect(screen.getByLabelText('Password')).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: /signup now/i })).toHaveAttribute('href', '/signup');
+    });
+
+    it('keeps the Login button disabled until the form is valid', async () =&gt; {
+        const { user } = renderLogin();
+        const button = screen.getByRole('button', { name: 'Login' });
+
+        // validateOnMount -&gt; empty form is invalid from the start
+        await waitFor(() =&gt; expect(button).toBeDisabled());
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'password');
+
+        await waitFor(() =&gt; expect(button).toBeEnabled());
+    });
+
+    it('shows validation messages after the user leaves a field', async () =&gt; {
+        const { user } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'not-an-email');
+        await user.click(screen.getByLabelText('Password'));   // blur email
+        await user.tab();                                         // blur password
+
+        expect(await screen.findByText('Must be valid email')).toBeInTheDocument();
+        expect(await screen.findByText('Password is required')).toBeInTheDocument();
+    });
+
+    it('logs in and navigates to /dashboard', async () =&gt; {
+        const { user, router } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'password');
+        await user.click(screen.getByRole('button', { name: 'Login' }));
+
+        expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard');
+        expect(localStorage.getItem('access_token')).not.toBeNull();
+    });
+
+    it('shows an error toast and stays on the page when the API rejects', async () =&gt; {
+        server.use(
+            http.post(`${API}/api/v1/auth/login`, () =&gt;
+                HttpResponse.json({ message: 'Bad credentials' }, { status: 401 })
+            )
+        );
+        const { user, router } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'wrong');
+        await user.click(screen.getByRole('button', { name: 'Login' }));
+
+        expect(await screen.findByText('Bad credentials')).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+});</code></pre></figure>
+<p>Read the "validation messages" test as a user story: type a bad email, click into the password field (which blurs email), tab away (which blurs password), and see two messages. Formik shows errors only for <em>touched</em> fields, so the test has to touch them the way a person would. <code>getByLabelText('Email')</code> works only because <code>Field.Root</code> wires the label to the input; under Chakra 2 with the old <code>MyTextInput</code> it would have failed, because the label pointed at an id that didn't exist.</p>
+<p>The happy path runs the real <code>AuthContext.login</code> against the MSW login handler, which returns a JWT built by <code>makeJwt</code>. Then we assert three things: the Dashboard heading is on screen, the router is at <code>/dashboard</code>, and a token was stored.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>Login.test</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> to jump straight to the "validation messages" test</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs it; <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the summary so you can see all of <code>Login.test.jsx</code> at a glance</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>renderWithProviders</code> opens <code>src/test/renderWithProviders.jsx</code>; <kbd>K</kbd> on <code>createMemoryRouter</code> there shows its docs</li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Testing the schema without rendering</p>
+  <p><code>CreateCustomerForm.test.jsx</code> splits its 11 tests in two. Eight test the exported Yup schema <em>directly</em> with <code>it.each</code> and <code>schema.validateAt(field, values)</code>, with no DOM at all; they run in microseconds and cover every rule. Three test the wiring: labels, error display, submit. That's a good general move: pull pure logic out of components so you can test it as a function, and keep the rendered tests for the glue.</p>
+</div>
+
+<h3>CustomerCard: the delete confirmation</h3>
+<figure class="code"><figcaption>frontend/react/src/components/customer/CustomerCard.test.jsx (setup and four of the five tests)</figcaption>
+<pre><code class="language-jsx">const jamila = { id: 1, name: 'Jamila', email: 'jamila@amigoscode.com', age: 22, gender: 'FEMALE' };
+
+const renderCard = (props = {}) =&gt; {
+    const fetchCustomers = vi.fn();
+    const utils = renderWithProviders(&lt;CustomerCard {...jamila} fetchCustomers={fetchCustomers} {...props} /&gt;);
+    return { ...utils, fetchCustomers };
+};
+
+describe('&lt;CustomerCard&gt;', () =&gt; {
+    it('renders the customer details', () =&gt; {
+        renderCard();
+        const card = screen.getByTestId('customer-card');
+        expect(within(card).getByRole('heading', { name: 'Jamila' })).toBeInTheDocument();
+        expect(within(card).getByText('jamila@amigoscode.com')).toBeInTheDocument();
+        expect(within(card).getByText('Age 22 | FEMALE')).toBeInTheDocument();
+        expect(within(card).getByText('1')).toBeInTheDocument();
+    });
+
+    it('asks for confirmation and can be cancelled', async () =&gt; {
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+        const dialog = await screen.findByRole('alertdialog');
+        expect(within(dialog).getByText(/are you sure you want to delete jamila/i)).toBeInTheDocument();
+
+        await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+        await waitFor(() =&gt; expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+        expect(fetchCustomers).not.toHaveBeenCalled();
+    });
+
+    it('deletes the customer after confirming, then refreshes the list', async () =&gt; {
+        let deletedId;
+        server.use(
+            http.delete(`${API}/api/v1/customers/:id`, ({ params }) =&gt; {
+                deletedId = params.id;
+                return new HttpResponse(null, { status: 204 });
+            })
+        );
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        const dialog = await screen.findByRole('alertdialog');
+        await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+        await waitFor(() =&gt; expect(fetchCustomers).toHaveBeenCalledTimes(1));
+        expect(deletedId).toBe('1');
+        expect(await screen.findByText('Jamila was successfully deleted')).toBeInTheDocument();
+        await waitFor(() =&gt; expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    });
+
+    it('shows an error toast when the delete fails', async () =&gt; {
+        server.use(
+            http.delete(`${API}/api/v1/customers/:id`, () =&gt;
+                HttpResponse.json({ message: 'customer with id [1] not found' }, { status: 404 })
+            )
+        );
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        const dialog = await screen.findByRole('alertdialog');
+        await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+        expect(await screen.findByText('customer with id [1] not found')).toBeInTheDocument();
+        expect(fetchCustomers).not.toHaveBeenCalled();
+    });</code></pre></figure>
+<p>This is where the Chakra 3 migration pays off in tests. The dialog has <code>role="alertdialog"</code>, so <code>findByRole('alertdialog')</code> finds it, and <code>within(dialog)</code> scopes the second "Delete" so we don't click the card's button again. <code>fetchCustomers</code> is a <code>vi.fn()</code> spy: we're not testing the parent, only that the card tells the parent to refresh at the right time (and <em>not</em> after a cancel or a failure).</p>
+<p>The error test overrides the delete handler with a 404 and checks that the server's message appears in a toast. That's the real <code>errorMessage(err)</code> pulling <code>err.response.data.message</code> out of a real axios error. A <code>vi.mock</code> setup could never have caught the original <code>err.response</code> crash.</p>
+
+<h3>The Notifications page: states</h3>
+<figure class="code"><figcaption>frontend/react/src/Notifications.test.jsx (setup and state tests)</figcaption>
+<pre><code class="language-jsx">import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { act, renderWithProviders, screen, waitFor, within } from './test/renderWithProviders.jsx';
+import { server } from './test/server.js';
+import { NOTIFICATION_API, notifications } from './test/handlers.js';
+import { loginAs } from './test/jwt.js';
+import Notifications from './Notifications.jsx';
+
+const URL = `${NOTIFICATION_API}/api/v1/notifications`;
+
+const renderPage = () =&gt; renderWithProviders(&lt;Notifications /&gt;, { route: '/notifications' });
+
+describe('&lt;Notifications&gt; page', () =&gt; {
+    beforeEach(() =&gt; {
+        loginAs();
+    });
+
+    it('renders one timeline item per event, newest first, with type badges', async () =&gt; {
+        renderPage();
+
+        const items = await screen.findAllByTestId('notification-item');
+        expect(items).toHaveLength(3);
+
+        // sorted by sentAt desc: UPDATED (11:00), REGISTERED (10:00), DELETED (09:00)
+        expect(items.map(i =&gt; i.dataset.type)).toEqual([
+            'PROFILE_UPDATED', 'WELCOME', 'GOODBYE',
+        ]);
+        expect(within(items[1]).getByText('Welcome to Amigoscode, Jamila!')).toBeInTheDocument();
+        expect(within(items[1]).getByText('Registered')).toBeInTheDocument();
+        expect(within(items[1]).getByText(/jamila@amigoscode.com/)).toBeInTheDocument();
+
+        // summary tiles count each type
+        expect(within(screen.getByTestId('stat-WELCOME')).getByText('1')).toBeInTheDocument();
+    });
+
+    it('sends the JWT from localStorage', async () =&gt; {
+        const token = loginAs({ sub: 'me@amigoscode.com' });
+        let auth;
+        server.use(http.get(URL, ({ request }) =&gt; {
+            auth = request.headers.get('Authorization');
+            return HttpResponse.json([]);
+        }));
+
+        renderPage();
+
+        await waitFor(() =&gt; expect(auth).toBe(`Bearer ${token}`));
+    });
+
+    it('handles a Spring Page response ({ content: [...] })', async () =&gt; {
+        server.use(http.get(URL, () =&gt; HttpResponse.json({ content: notifications.slice(0, 1), totalElements: 1 })));
+        renderPage();
+        expect(await screen.findAllByTestId('notification-item')).toHaveLength(1);
+    });
+
+    it('shows an empty state when there is no activity', async () =&gt; {
+        server.use(http.get(URL, () =&gt; HttpResponse.json([])));
+        renderPage();
+
+        const empty = await screen.findByTestId('notifications-empty');
+        expect(within(empty).getByText('No activity yet')).toBeInTheDocument();
+        expect(screen.queryByTestId('notification-item')).not.toBeInTheDocument();
+    });
+
+    it('shows an error state and recovers with "Try again"', async () =&gt; {
+        server.use(http.get(URL, () =&gt; HttpResponse.json({ message: 'notification-service down' }, { status: 503 })));
+        const { user } = renderPage();
+
+        const alert = await screen.findByTestId('notifications-error');
+        expect(within(alert).getByText('notification-service down')).toBeInTheDocument();
+
+        // the service comes back up
+        server.resetHandlers();
+        await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+
+        expect(await screen.findAllByTestId('notification-item')).toHaveLength(3);
+        expect(screen.queryByTestId('notifications-error')).not.toBeInTheDocument();
+    });</code></pre></figure>
+<p>Every state from <a href="10-react.html">Chapter 10</a> has a test: happy path with sorting and tiles, the Spring <code>Page</code> shape, empty, and error-then-recovery. The recovery test is my favourite: start with a 503, see the alert, call <code>server.resetHandlers()</code> (the service "comes back up"), click "Try again", and watch the timeline appear while the alert disappears. It reads like a bug report and a fix in one.</p>
+
+<h3>Polling with fake timers</h3>
+<p>The page polls every 5 seconds. We don't want tests that literally wait 5 seconds, and we really don't want tests that sometimes catch the tick and sometimes don't. Fake timers let the test control the clock.</p>
+<figure class="code"><figcaption>frontend/react/src/Notifications.test.jsx (polling)</figcaption>
+<pre><code class="language-jsx">    describe('polling', () =&gt; {
+        beforeEach(() =&gt; {
+            // Fake ONLY the interval timers. Promises, setTimeout (used by RTL's
+            // waitFor, user-event and MSW) keep running for real.
+            vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        });
+        afterEach(() =&gt; {
+            vi.useRealTimers();
+        });
+
+        it('polls every 5 seconds and shows new events as they arrive', async () =&gt; {
+            let calls = 0;
+            let data = [notifications[0]];
+            server.use(http.get(URL, () =&gt; { calls++; return HttpResponse.json(data); }));
+
+            renderPage();
+            expect(await screen.findAllByTestId('notification-item')).toHaveLength(1);
+            expect(calls).toBe(1);
+
+            // a new event happens on the server...
+            data = [notifications[0], notifications[1]];
+
+            // ...nothing changes until the 5s tick
+            await act(() =&gt; vi.advanceTimersByTimeAsync(4999));
+            expect(calls).toBe(1);
+
+            await act(() =&gt; vi.advanceTimersByTimeAsync(1));
+            await waitFor(() =&gt; expect(screen.getAllByTestId('notification-item')).toHaveLength(2));
+            expect(calls).toBe(2);
+
+            // the freshly arrived event is flagged as new
+            const [newest] = screen.getAllByTestId('notification-item');
+            expect(within(newest).getByText('new')).toBeInTheDocument();
+
+            await act(() =&gt; vi.advanceTimersByTimeAsync(5000));
+            await waitFor(() =&gt; expect(calls).toBe(3));
+        });
+
+        it('stops polling when paused and when unmounted', async () =&gt; {
+            let calls = 0;
+            server.use(http.get(URL, () =&gt; { calls++; return HttpResponse.json(notifications); }));
+            const { user, unmount } = renderPage();
+            await screen.findAllByTestId('notification-item');
+
+            await user.click(screen.getByRole('button', { name: 'Pause live updates' }));
+            expect(screen.getByText('Paused')).toBeInTheDocument();
+
+            await act(() =&gt; vi.advanceTimersByTimeAsync(20_000));
+            expect(calls).toBe(1);
+
+            await user.click(screen.getByRole('button', { name: 'Resume live updates' }));
+            await act(() =&gt; vi.advanceTimersByTimeAsync(5000));
+            await waitFor(() =&gt; expect(calls).toBe(2));
+
+            unmount(); // the effect cleanup must clear the interval
+            await act(() =&gt; vi.advanceTimersByTimeAsync(20_000));
+            expect(calls).toBe(2);
+        });
+    });</code></pre></figure>
+<p>Look at the 4999 / 1 split in the first test. Advancing to 4999 ms and seeing <em>still one call</em> proves the interval isn't shorter than 5 s; advancing 1 more and seeing the second call proves it isn't longer. That's a boundary test, the frontend equivalent of testing <code>age = 15</code> and <code>age = 16</code>.</p>
+<p>The second test proves the effect cleanup from <a href="10-react.html">Chapter 10</a>. Pause and 20 seconds pass with no new requests. Resume and one tick brings a request. Unmount, and 20 more seconds bring nothing. If someone deletes <code>return () =&gt; clearInterval(id)</code>, the last assertion fails.</p>
+
+<div class="callout warn">
+  <p class="t">Gotcha: fake only what you need</p>
+  <p><code>vi.useFakeTimers()</code> with no options fakes <em>everything</em>: <code>setTimeout</code>, <code>setInterval</code>, <code>Date</code>, microtask helpers. But Testing Library's <code>waitFor</code> and <code>findBy</code> retry using <code>setTimeout</code>, user-event uses it for delays, and MSW resolves responses asynchronously. Freeze all of that and your test just hangs until it times out. The fix is <code>toFake: ['setInterval', 'clearInterval']</code>: only our polling clock is fake, everything else runs for real. Then <code>await act(() =&gt; vi.advanceTimersByTimeAsync(5000))</code> fires the interval <em>and</em> lets the resulting promises settle inside <code>act</code>.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim: prove the cleanup matters</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>Notifications.test</code>, <code>/describe('polling'</code>, and <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> on that line runs both polling tests</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>useNotifications</code>, <code>/clearInterval</code>, then <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> comments out <code>return () =&gt; clearInterval(id);</code>. <code>:w</code></li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> reruns: "stops polling when paused and when unmounted" goes red. <kbd>Space</kbd><kbd>t</kbd><kbd>O</kbd> opens the output panel with the full assertion</li>
+  <li><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> again, <code>:w</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd>: green. You just watched the effect cleanup earn its keep</li>
+</ul></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Your new test uses <code>vi.useFakeTimers()</code> with no options and hangs on <code>await screen.findByText('Paused')</code>. Why?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Fake timers disable React state updates</button>
+    <button data-k="b" type="button"><code>findBy</code> polls with <code>setTimeout</code>, which is now frozen, so it never retries or times out on its own</button>
+    <button data-k="c" type="button">MSW refuses to respond while fake timers are active</button>
+  </div>
+  <p class="explain">The retry loop behind <code>findBy</code>/<code>waitFor</code> is built on <code>setTimeout</code>. Fake it and the loop is frozen. Fake only <code>setInterval</code>/<code>clearInterval</code>, the clock your code actually uses for polling.</p>
+</div>
+
+<h2 id="run">Run it, and measure coverage</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: the whole Vitest suite</p>
+  <p>From <code>frontend/react</code>, with Node 24. Here's what I got:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ npm run test:run
+
+&gt; react@0.0.0 test:run
+&gt; vitest run
+
+ RUN  v5.1.2 /Users/.../full-stack-professional/frontend/react
+
+ Test Files  10 passed (10)
+      Tests  60 passed (60)</code></pre></figure>
+  <p>(On the finished repo you'll see <code>Test Files 12 passed (12)</code> and <code>Tests 71 passed (71)</code>: <a href="17-ai-assistant.html">Chapter 17</a> adds the Ask page and its client, with two more test files.) On a quiet machine the whole run takes a few seconds; mine was busy and took two minutes, mostly in jsdom setup and imports, not in the tests themselves. Want to see each test name? Run one file verbosely:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/Notifications.test.jsx --reporter=verbose
+
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; renders one timeline item per event, newest first, with type badges 196ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; sends the JWT from localStorage 43ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; handles a Spring Page response ({ content: [...] }) 35ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; shows an empty state when there is no activity 37ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; shows an error state and recovers with "Try again" 116ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; the Refresh button fetches again 65ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; polling &gt; polls every 5 seconds and shows new events as they arrive 51ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; polling &gt; stops polling when paused and when unmounted 73ms
+
+ Test Files  1 passed (1)
+      Tests  8 passed (8)</code></pre></figure>
+  <p>Note the polling tests: "5 seconds" of polling in 51 ms. That's fake timers earning their keep.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs every test file through neotest, and <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> shows the tree with a mark per test</li>
+  <li>For the CI-style run, <kbd>Ctrl</kbd>+<kbd>/</kbd>, <code>cd frontend/react &amp;&amp; npm run test:run</code>, then <kbd>Ctrl</kbd>+<kbd>/</kbd> to hide it until it is done</li>
+  <li>After <code>npm run coverage</code> in the same terminal, <kbd>Esc</kbd><kbd>Esc</kbd> and <code>/All files</code> jumps to the summary row</li>
+</ul></div>
+
+<p>Coverage uses V8's built-in coverage (the <code>@vitest/coverage-v8</code> provider): the JS engine itself records which bytes ran, so there's no code instrumentation step. Run <code>npm run coverage</code>; you get a text table in the terminal and an HTML report in <code>coverage/index.html</code>:</p>
+<figure class="code"><figcaption>Terminal (summary line)</figcaption>
+<pre><code class="language-bash">$ npm run coverage
+...
+File               | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s
+All files          |   85.61 |    84.82 |   82.56 |   84.94 |</code></pre></figure>
+<div class="tiles">
+  <div class="tile"><b>60</b><span>Vitest tests in 10 files</span></div>
+  <div class="tile"><b>85.6%</b><span>statements covered</span></div>
+  <div class="tile"><b>84.8%</b><span>branches covered</span></div>
+  <div class="tile"><b>4</b><span>Playwright specs (mocked)</span></div>
+</div>
+<div class="callout human">
+  <p class="t">On coverage numbers</p>
+  <p>Treat coverage as a flashlight, not a grade. Open the HTML report and look at the red lines: is that an error branch nobody tested? A state nobody designed? That's useful. Chasing 100% tends to produce tests that execute code without checking anything, which is coverage theatre. 85% with meaningful assertions beats 100% without them.</p>
+</div>
+
+<h2 id="jsdom-blob">The jsdom 31 Blob gotcha</h2>
+<p>When the project moved from jsdom 29 to 31, exactly one test broke: the profile picture upload in <code>client.test.js</code>. The error:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">TypeError: Vitest cannot read the bytes of a jsdom Blob. This is a Vitest bug, please report it with your jsdom version.</code></pre></figure>
+<p>Here's what was going on. In the jsdom environment, <code>File</code>, <code>Blob</code> and <code>FormData</code> are jsdom's classes. Our axios fetch adapter hands the <code>FormData</code> to <em>Node's</em> <code>fetch</code>, which doesn't understand jsdom objects, so Vitest has a little bridge that reaches into jsdom internals to pull out the bytes. jsdom 31 moved the internal helper that bridge depends on (<code>implForWrapper</code>) to a different file, and Vitest 5.1.2 only looks in the old places. A genuine incompatibility between two libraries, and it only affects tests that send a jsdom-created <code>Blob</code>/<code>File</code> over the network. The app in a real browser is fine.</p>
+<p>The workaround is local to that one test: build the payload from Node's own classes.</p>
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js (the upload test)</figcaption>
+<pre><code class="language-javascript">    it('uploadCustomerProfilePicture sends multipart form data', async () =&gt; {
+        let body, contentType;
+        server.use(
+            http.post(`${API}/api/v1/customers/:id/profile-image`, async ({ request }) =&gt; {
+                contentType = request.headers.get('Content-Type');
+                // read the raw multipart body (undici's request.formData() parser
+                // trips over jsdom's global File class inside the jsdom environment)
+                body = await request.text();
+                return new HttpResponse(null, { status: 200 });
+            })
+        );
+        // Workaround: Vitest 5.1.2 can't read the bytes of a *jsdom* Blob/File with jsdom 31
+        // ("Vitest cannot read the bytes of a jsdom Blob"). Use Node's native FormData/File here;
+        // Node's FormData is reachable through Node's Response (jsdom has no fetch API).
+        const NodeFormData = (await new Response(new URLSearchParams('x=1')).formData()).constructor;
+        const formData = new NodeFormData();
+        formData.append('file', new NodeFile(['img'], 'me.png', { type: 'image/png' }));
+
+        await uploadCustomerProfilePicture(1, formData);
+
+        expect(contentType).toMatch(/^multipart\/form-data; boundary=/);
+        expect(body).toContain('name="file"; filename="me.png"');
+        expect(body).toContain('Content-Type: image/png');
+        expect(body).toContain('img');
+    });
+
+    it('customerProfilePictureUrl builds the image URL', () =&gt; {
+        expect(customerProfilePictureUrl(5)).toBe(`${API}/api/v1/customers/5/profile-image`);
+    });</code></pre></figure>
+<p>The odd <code>new Response(...).formData()</code> line exists because jsdom shadows the global <code>FormData</code>; asking Node's <code>Response</code> to parse a form gives us an instance of Node's real <code>FormData</code>, whose constructor we borrow. Inside the handler we read the raw body with <code>request.text()</code>, because the <code>request.formData()</code> parser trips over jsdom's global <code>File</code> class.</p>
+<p>The test still checks what matters: the <code>Content-Type</code> starts with <code>multipart/form-data; boundary=</code>, which proves <a href="10-react.html">Chapter 10</a>'s "don't set it yourself" fix, and the file part is in the body. Drop the workaround once Vitest ships a fix (or pin jsdom to 30, which still has the old path).</p>
+<div class="callout tip">
+  <p class="t">How to read an error like that</p>
+  <p>"This is a Vitest bug, please report it with your jsdom version" is the library telling you exactly where to look. When one test breaks right after a dependency bump, diff the versions first and search the issue tracker for the exact message before rewriting your code.</p>
+</div>
+
+<h2 id="playwright">Playwright: a real browser, a fake backend</h2>
+<p>jsdom can't tell you whether the page actually lays out, whether CORS headers are right, whether client-side routing works with a real History API, or whether the bundle Vite serves even loads. For that you need a browser. <strong>Playwright</strong> drives Chromium (and Firefox and WebKit) from a Node test runner.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 980 330" role="img" aria-label="Playwright architecture: the Playwright test runner in Node starts the Vite dev server through webServer unless E2E_BASE_URL is set, and controls Chromium. Chromium loads the app from port 5173. The app's API calls to ports 8080 and 8081 are intercepted by page.route with mockBackend by default, or go to the real stack when E2E_FULLSTACK is 1.">
+  <defs>
+    <marker id="c11p-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c11p-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="40" width="220" height="110" rx="12"/>
+  <text class="ttl" x="36" y="66">Playwright test runner</text>
+  <text class="sm" x="36" y="86">Node · e2e/*.spec.js</text>
+  <text class="sm" x="36" y="104">playwright.config.js</text>
+  <text class="sm" x="36" y="122">traces, screenshots, report</text>
+  <rect class="box" x="20" y="200" width="220" height="80" rx="12"/>
+  <text class="ttl" x="36" y="226">webServer</text>
+  <text class="sm" x="36" y="246">npm run dev :5173</text>
+  <text class="sm" x="36" y="264">skipped if E2E_BASE_URL set</text>
+  <rect class="box sky" x="320" y="40" width="300" height="240" rx="14"/>
+  <text class="ttl" x="336" y="66">Chromium</text>
+  <rect class="box" x="340" y="84" width="260" height="70" rx="10"/>
+  <text class="lbl" x="356" y="110">React app from :5173</text>
+  <text class="sm" x="356" y="130">getByRole · click · expect</text>
+  <rect class="box hl" x="340" y="186" width="260" height="70" rx="10"/>
+  <text class="lbl acc" x="356" y="212">page.route(/\/api\/v1\//)</text>
+  <text class="sm" x="356" y="232">mockBackend: in-memory fake + CORS</text>
+  <rect class="box" x="720" y="186" width="240" height="70" rx="10" stroke-dasharray="5 4"/>
+  <text class="lbl" x="736" y="212">real stack :8080 · :8081</text>
+  <text class="sm" x="736" y="232">only with E2E_FULLSTACK=1</text>
+  <rect class="box" x="720" y="60" width="240" height="70" rx="10"/>
+  <text class="lbl" x="736" y="86">E2E_BASE_URL</text>
+  <text class="sm" x="736" y="106">e.g. compose frontend :3000</text>
+  <path class="ln" d="M240 95H316" marker-end="url(#c11p-a)"/><text class="sm" x="278" y="86" text-anchor="middle">drives</text>
+  <path class="ln" d="M130 150V196" marker-end="url(#c11p-a)"/><text class="sm" x="138" y="178">starts</text>
+  <path class="ln" d="M240 240C300 240 290 130 336 130" marker-end="url(#c11p-a)"/><text class="sm" x="262" y="226">serves</text>
+  <path class="ln acc" d="M470 154V182" marker-end="url(#c11p-b)"/><text class="sm" x="478" y="174">XHR</text>
+  <path class="ln dash" d="M600 221H716" marker-end="url(#c11p-a)"/><text class="sm" x="658" y="212" text-anchor="middle">or</text>
+  <path class="ln dash" d="M716 95H624" marker-end="url(#c11p-a)"/><text class="sm" x="670" y="86" text-anchor="middle">or app from</text>
+  <text class="sm" x="20" y="316">The same specs run against the Vite dev server with a mocked backend (default), or against a deployed frontend and real services.</text>
+</svg>
+<figcaption>By default nothing leaves the browser: page.route answers every API call. Two environment variables point the same specs at real things.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><h4>The config</h4>
+<figure class="code"><figcaption>frontend/react/playwright.config.js</figcaption>
+<pre><code class="language-javascript">// @ts-check
+import { defineConfig, devices } from '@playwright/test';
+
+/**
+ * Two ways to run the same specs:
+ *
+ *  1. Default (mocked):  npm run e2e
+ *     Starts the Vite dev server (webServer below) and every spec mocks the
+ *     backend with page.route() - no Spring Boot, Kafka or Postgres needed.
+ *
+ *  2. Full stack:        E2E_FULLSTACK=1 npm run e2e -- --grep @fullstack
+ *     Runs only specs tagged @fullstack against real services
+ *     (backend :8080, notification-service :8081). Point E2E_BASE_URL at an
+ *     already running frontend (e.g. the docker-compose one) to skip webServer.
+ */
+const PORT = Number(process.env.E2E_PORT ?? 5173);
+const baseURL = process.env.E2E_BASE_URL ?? `http://localhost:${PORT}`;
+const fullstack = process.env.E2E_FULLSTACK === '1';
+
+export default defineConfig({
+    testDir: './e2e',
+    fullyParallel: true,
+    forbidOnly: !!process.env.CI,
+    retries: process.env.CI ? 2 : 0,
+    reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : [['list'], ['html', { open: 'never' }]],
+    // @fullstack specs need real services: excluded unless E2E_FULLSTACK=1
+    grepInvert: fullstack ? undefined : /@fullstack/,
+    timeout: fullstack ? 90_000 : 30_000,
+    use: {
+        baseURL,
+        trace: 'on-first-retry',
+        screenshot: 'only-on-failure',
+    },
+    projects: [
+        { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    ],
+    // Only start Vite when we are NOT pointed at an existing deployment
+    webServer: process.env.E2E_BASE_URL
+        ? undefined
+        : {
+            command: `npm run dev -- --port ${PORT} --strictPort`,
+            url: baseURL,
+            reuseExistingServer: !process.env.CI,
+            timeout: 120_000,
+        },
+});</code></pre></figure>
+<p><code>webServer</code> tells Playwright to start Vite and wait for the URL to respond before running tests. Locally, <code>reuseExistingServer</code> means "if you already have <code>npm run dev</code> going, use that". In CI it always starts fresh. If you set <code>E2E_BASE_URL</code>, there's no <code>webServer</code> at all, so the same specs can hit the docker-compose frontend on <code>:3000</code> or a staging URL. <code>trace: 'on-first-retry'</code> records a trace only when a test failed once and is being retried, which is exactly when you need one.</p>
+</li>
+
+<li><h4>Mock the backend inside the browser with page.route</h4>
+<p><code>page.route</code> intercepts requests <em>inside</em> the browser, before they hit the network. Our <code>mockBackend</code> is a small in-memory fake of both services, so a sign-up really does show up in the customer list and in the Activity feed:</p>
+<figure class="code"><figcaption>frontend/react/e2e/support/mockBackend.js (trimmed: the CORS headers and the router)</figcaption>
+<pre><code class="language-javascript">// A tiny in-memory fake of backend (:8080) + notification-service (:8081),
+// installed with page.route(). Requests never leave the browser.
+
+const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    // NB: "*" does not cover Authorization - list it explicitly
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    // let JS read the JWT from the response header
+    'Access-Control-Expose-Headers': 'Authorization',
+};
+
+// ... fakeJwt(), state, json() and addNotification() helpers omitted ...
+
+    // Matches both http://localhost:8080/api/v1/... and http://localhost:8081/api/v1/...
+    await page.route(/\/api\/v1\//, async (route) =&gt; {
+        const request = route.request();
+        const method = request.method();
+        const { pathname } = new URL(request.url());
+
+        // CORS preflight (POST with JSON / requests with an Authorization header)
+        if (method === 'OPTIONS') {
+            return route.fulfill({ status: 204, headers: corsHeaders });
+        }
+
+        if (pathname === '/api/v1/auth/login' &amp;&amp; method === 'POST') {
+            const { username, password: pw } = request.postDataJSON();
+            const exists = state.customers.some(c =&gt; c.email === username);
+            if (!exists || pw !== password) {
+                return json(route, { message: 'Bad credentials' }, 401);
+            }
+            return json(route, { token: 'x' }, 200, { Authorization: fakeJwt(username) });
+        }
+
+        if (pathname === '/api/v1/customers' &amp;&amp; method === 'POST') {
+            const body = request.postDataJSON();
+            const customer = { id: state.nextId++, ...body };
+            delete customer.password;
+            state.customers.push(customer);
+            // notification-service's NotificationType: WELCOME / PROFILE_UPDATED / GOODBYE
+            // (contracts/notification-response.example.json), not the Kafka event type.
+            addNotification('WELCOME', customer, `Welcome to Amigoscode, ${customer.name}!`);
+            return json(route, undefined, 201, { Authorization: fakeJwt(customer.email) });
+        }
+
+        if (pathname === '/api/v1/customers' &amp;&amp; method === 'GET') {
+            return json(route, state.customers);
+        }
+
+        if (/^\/api\/v1\/customers\/\d+\/profile-image$/.test(pathname)) {
+            return route.fulfill({ status: 404, headers: corsHeaders });
+        }
+
+        if (pathname === '/api/v1/notifications' &amp;&amp; method === 'GET') {
+            return json(route, state.notifications);
+        }
+
+        return json(route, { message: `No mock for ${method} ${pathname}` }, 404);
+    });
+
+    return state;
+}</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: in a real browser, CORS is back</p>
+  <p>Remember how Vitest dodged CORS with the fetch adapter? Here there's no dodging: these are real cross-origin requests from <code>:5173</code> to <code>:8080</code>/<code>:8081</code>, and Chromium enforces the rules. So the mock has to answer the <code>OPTIONS</code> preflight and send CORS headers on every response. Two details bit us: <code>Access-Control-Allow-Headers: *</code> does <strong>not</strong> cover <code>Authorization</code> (the spec singles it out), so list it explicitly. And without <code>Access-Control-Expose-Headers: Authorization</code>, the browser hides that response header from JavaScript, so axios sees no JWT after login and the app behaves as if login silently failed.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>mockBackend</code> opens <code>e2e/support/mockBackend.js</code>; <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and pick <code>corsHeaders</code></li>
+  <li><kbd>Space</kbd><kbd>|</kbd> then <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>CorsConfig</code> puts the backend's real CORS setup beside the fake, to compare the allowed and exposed headers</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>setExposedHeaders</code> finds the real thing in both services: the API reads it from <code>cors.exposed-headers</code>, the notification-service exposes <code>Authorization</code></li>
+</ul></div>
+</li>
+
+<li><h4>Role-based locators and auto-waiting</h4>
+<figure class="code"><figcaption>frontend/react/e2e/smoke.spec.js (the long journey)</figcaption>
+<pre><code class="language-javascript">    test('signup -&gt; dashboard -&gt; sign out -&gt; login -&gt; customers &amp; activity', async ({ page }) =&gt; {
+        await mockBackend(page);
+
+        // 1. sign up
+        await page.goto('/');
+        await page.getByRole('link', { name: /signup now/i }).click();
+        await expect(page.getByRole('heading', { name: 'Register for an account' })).toBeVisible();
+
+        await page.getByLabel('Name').fill(jane.name);
+        await page.getByLabel('Email Address').fill(jane.email);
+        await page.getByLabel('Age').fill(jane.age);
+        await page.getByLabel('Password').fill(jane.password);
+        await page.getByLabel('Gender').selectOption(jane.gender);
+        await page.getByRole('button', { name: 'Submit' }).click();
+
+        // 2. we are logged in and on the dashboard
+        await expect(page).toHaveURL(/\/dashboard$/);
+        await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+        await expect(page.getByTestId('account-menu')).toContainText(jane.email);
+
+        // 3. sign out via the account menu
+        await page.getByTestId('account-menu').click();
+        await page.getByRole('menuitem', { name: 'Sign out' }).click();
+        await expect(page.getByRole('heading', { name: 'Sign in to your account' })).toBeVisible();
+
+        // 4. log back in
+        await page.getByLabel('Email').fill(jane.email);
+        await page.getByLabel('Password').fill(jane.password);
+        await page.getByRole('button', { name: 'Login' }).click();
+        await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+
+        // 5. the customer list (client-side navigation through the sidebar)
+        const nav = page.getByRole('navigation', { name: 'Main navigation' });
+        await nav.getByRole('link', { name: 'Customers' }).click();
+        const card = page.getByTestId('customer-card').filter({ hasText: jane.email });
+        await expect(card).toBeVisible();
+        await expect(card.getByRole('heading', { name: jane.name })).toBeVisible();
+
+        // 6. the activity feed shows the registration event
+        await nav.getByRole('link', { name: 'Activity' }).click();
+        await expect(page.getByRole('heading', { name: 'Activity', level: 1 })).toBeVisible();
+        const registered = page
+            .getByTestId('notification-item')
+            .and(page.locator('[data-type="WELCOME"]'))
+            .filter({ hasText: jane.email });
+        await expect(registered).toBeVisible();
+        await expect(registered.getByText('Registered', { exact: true })).toBeVisible();
+    });</code></pre></figure>
+<p>Same philosophy as Testing Library, same query style: <code>getByRole</code>, <code>getByLabel</code>, and a test id only for "the card that contains Jane's email". <code>.filter({ hasText })</code> and <code>.and(...)</code> narrow a locator down without index numbers.</p>
+<div class="callout theory">
+  <p class="t">Theory: locators are lazy, and actions auto-wait</p>
+  <p>A Playwright <strong>locator</strong> isn't an element. It's a <em>recipe</em> for finding one, re-run every time you use it. When you call <code>.click()</code>, Playwright repeatedly resolves the locator and waits until the element is attached, visible, stable (not animating), enabled and able to receive events, and only then clicks. <code>expect(locator).toBeVisible()</code> retries the same way until it passes or times out.</p>
+  <p>That's why there isn't a single <code>sleep</code> or <code>waitForTimeout</code> in our specs. The drawer animates in? <code>click</code> waits until it's stable. The customer list loads after an API call? <code>toBeVisible</code> retries. Hard-coded sleeps are either too short (flaky) or too long (slow), usually both on different machines. Selenium users in <a href="14-e2e-fullstack.html">Chapter 14</a> will see what life is like when you have to write those waits yourself.</p>
+</div>
+</li>
+
+<li><h4>The @fullstack spec</h4>
+<p>One spec is different. It talks to the <em>real</em> backend and checks the whole event chain from Chapters <a href="07-kafka-outbox.html">7</a> and <a href="08-notification-service.html">8</a>: sign up in the browser, the API writes the customer and an outbox row, the relay publishes to Kafka, the notification service consumes it, and the Activity page shows it.</p>
+<figure class="code"><figcaption>frontend/react/e2e/fullstack.spec.js</figcaption>
+<pre><code class="language-javascript">// Runs against the REAL stack: backend (:8080) -&gt; Kafka -&gt; notification-service (:8081).
+// Skipped unless E2E_FULLSTACK=1. Example:
+//   docker compose up -d
+//   E2E_FULLSTACK=1 npm run e2e -- --grep @fullstack
+//   E2E_FULLSTACK=1 E2E_BASE_URL=http://localhost:3000 npm run e2e -- --grep @fullstack
+import { expect, test } from '@playwright/test';
+
+test.skip(process.env.E2E_FULLSTACK !== '1', 'set E2E_FULLSTACK=1 to run against the real backend');
+
+test('register a real customer and see the WELCOME notification in Activity', { tag: '@fullstack' }, async ({ page }) =&gt; {
+    const unique = Date.now();
+    const customer = {
+        name: `E2E ${String(unique).slice(-6)}`,      // name max 15 chars
+        email: `e2e.${unique}@amigoscode.com`,
+        age: '30',
+        password: 'password',
+    };
+
+    // 1. register through the UI (POST /api/v1/customers on the real backend)
+    await page.goto('/signup');
+    await page.getByLabel('Name').fill(customer.name);
+    await page.getByLabel('Email Address').fill(customer.email);
+    await page.getByLabel('Age').fill(customer.age);
+    await page.getByLabel('Password').fill(customer.password);
+    await page.getByLabel('Gender').selectOption('MALE');
+    await page.getByRole('button', { name: 'Submit' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+
+    // 2. sign out and log in with the new credentials (real JWT from the backend)
+    await page.getByTestId('account-menu').click();
+    await page.getByRole('menuitem', { name: 'Sign out' }).click();
+    await page.getByLabel('Email').fill(customer.email);
+    await page.getByLabel('Password').fill(customer.password);
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page.getByRole('heading', { name: 'Dashboard', level: 1 })).toBeVisible();
+
+    // 3. the event travels backend -&gt; Kafka -&gt; notification-service; the page polls every 5s
+    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('link', { name: 'Activity' }).click();
+    const registered = page
+        .getByTestId('notification-item')
+        .and(page.locator('[data-type="WELCOME"]'))   // NotificationType from the REST API
+        .filter({ hasText: customer.email });
+    await expect(registered).toBeVisible({ timeout: 60_000 });
+    await expect(registered.getByText('Registered', { exact: true })).toBeVisible();
+});</code></pre></figure>
+<p>It's guarded twice: the config's <code>grepInvert</code> drops anything tagged <code>@fullstack</code> unless <code>E2E_FULLSTACK=1</code>, and the file itself calls <code>test.skip</code> as a belt-and-braces check. The timeout is 60 s for the last assertion because the event really does travel through the outbox, Kafka and a 5 s poll. Unique names per run (<code>Date.now()</code>) mean you can run it again and again against the same database.</p>
+<p>How does this relate to <a href="14-e2e-fullstack.html">Chapter 14</a>? This spec is the quick, JavaScript-side check against a stack <em>you</em> started (with compose, say). <a href="14-e2e-fullstack.html">Chapter 14</a>'s suite in <code>e2e-tests/</code> goes further: Java tests where Testcontainers starts the whole stack itself, then Playwright for Java and Selenium drive the same journey through page objects. Same idea, heavier machinery, fully self-contained. I haven't run this <code>@fullstack</code> spec for this chapter, so there's no output to show you; try it once your stack is up.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d
+E2E_FULLSTACK=1 npm run e2e -- --grep @fullstack            # or: npm run e2e:fullstack
+E2E_FULLSTACK=1 E2E_BASE_URL=http://localhost:3000 npx playwright test --grep @fullstack</code></pre></figure>
+</li>
+</ol>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: run the mocked suite</p>
+  <p>First time only: <code>npx playwright install chromium</code>. Then:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ npm run e2e
+
+&gt; react@0.0.0 e2e
+&gt; playwright test
+
+Running 4 tests using 4 workers
+
+  ✓  2 [chromium] › e2e/smoke.spec.js:26:5 › smoke (mocked backend) › protected pages redirect to login (1.4s)
+  ✓  1 [chromium] › e2e/smoke.spec.js:14:5 › smoke (mocked backend) › login page renders (1.4s)
+  ✓  3 [chromium] › e2e/smoke.spec.js:33:5 › smoke (mocked backend) › wrong password shows an error toast (1.6s)
+  ✓  4 [chromium] › e2e/smoke.spec.js:45:5 › smoke (mocked backend) › signup -&gt; dashboard -&gt; sign out -&gt; login -&gt; customers &amp; activity (2.5s)
+
+  4 passed (7.4s)</code></pre></figure>
+  <p>Four workers, so the tests run in parallel and finish in any order. The <code>@fullstack</code> spec isn't listed at all: <code>grepInvert</code> removed it.</p>
+</div>
+
+<h3>When a test fails: trace viewer and UI mode</h3>
+<p>A trace is a recording of a test: every action, a DOM snapshot before and after it, network requests, console logs. Our config records one on the first retry (CI retries twice). Locally you can force one and open it:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx playwright test --trace on                     # record traces for this run
+npx playwright show-report                         # HTML report; click a test, then its trace
+npx playwright show-trace test-results/&lt;test-folder&gt;/trace.zip</code></pre></figure>
+<p>In the trace viewer you scrub through the test like a video, click any step to see the page as it was, and inspect the DOM at that moment. "It clicked the wrong button" stops being a mystery.</p>
+<p>For writing tests, <strong>UI mode</strong> is even better: <code>npm run e2e:ui</code> opens a window with your test list, a watch mode, and the same timeline, so you can rerun one test on every save and pick locators by pointing at the page.</p>
+<div class="callout vim"><p class="t">In nvim: Playwright from the editor</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd>, <code>cd frontend/react &amp;&amp; npx playwright test --trace on</code>, then <kbd>Ctrl</kbd>+<kbd>/</kbd> to hide it while Chromium works</li>
+  <li>Back in the terminal, <code>npx playwright show-report</code> opens the HTML report in your browser. It keeps serving, so <kbd>Ctrl</kbd>+<kbd>c</kbd> before the next command</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> and open <code>frontend/react/test-results/</code> in neo-tree to see which folder holds the <code>trace.zip</code> for <code>show-trace</code></li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>smoke.spec</code>, <code>/getByTestId</code> takes you to the locator the trace pointed at</li>
+</ul></div>
+
+<div class="callout tip">
+  <p class="t">How CI runs all this</p>
+  <p><code>.github/workflows/frontend-react-ci.yml</code> has two jobs: build plus <code>npm run coverage</code> (uploading the coverage report), then the mocked Playwright suite in Chromium (uploading the HTML report). Both use <code>node-version-file: frontend/react/.nvmrc</code>, so CI runs the same Node 24 as you. <a href="20-cicd-next.html">Chapter 20</a> covers the workflows in detail.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">Mission 1: two Vitest tests you'd want in a real codebase</p>
+  <p><strong>Part A.</strong> The signup form rejects ages under 16 and over 100, but only the schema is tested for that. Write a rendered test that goes to <code>/signup</code> through the real routes, types an age, leaves the field, and checks the message the user sees. Cover both 15 and 101 with <code>it.each</code>.</p>
+  <p><strong>Part B.</strong> What does the customer list do when the API returns a 500? Override the handler with an MSW <code>500</code> carrying <code>{ message: 'Database is on fire' }</code>, render the <code>Customer</code> page as a logged-in user, and assert both the toast (title and description) and the "Ooops there was an error" text.</p>
+  <details><summary>Hint</summary><p>A: <code>renderWithProviders(null, { routes, route: '/signup' })</code>. The age input starts at <code>0</code>, so <code>user.clear</code> it first, and <code>user.tab()</code> to blur. <code>MyTextInput</code> renders <code>Field.ErrorText</code> with <code>role="alert"</code>, and only the touched field shows one. B: <code>loginAs()</code> before rendering; the toast has <code>data-testid="toast"</code>; the toast title is <code>err.code</code>, which axios sets to <code>ERR_BAD_RESPONSE</code> for 5xx responses.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen } from '../test/renderWithProviders.jsx';
+import { server } from '../test/server.js';
+import { API } from '../test/handlers.js';
+import { loginAs } from '../test/jwt.js';
+import { routes } from '../routes.jsx';
+import Customer from '../Customer.jsx';
+
+describe('&lt;Signup&gt; age validation', () =&gt; {
+    it.each([
+        ['15', 'Must be at least 16 years of age'],
+        ['101', 'Must be less than 100 years of age'],
+    ])('age %s shows "%s"', async (age, message) =&gt; {
+        const { user } = renderWithProviders(null, { routes, route: '/signup' });
+
+        const input = screen.getByLabelText('Age');
+        await user.clear(input);
+        await user.type(input, age);
+        await user.tab(); // blur -&gt; Formik marks the field as touched
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    });
+});
+
+describe('&lt;Customer&gt; when the API is down', () =&gt; {
+    it('shows an error toast and the error text', async () =&gt; {
+        loginAs();
+        server.use(
+            http.get(`${API}/api/v1/customers`, () =&gt;
+                HttpResponse.json({ message: 'Database is on fire' }, { status: 500 })
+            )
+        );
+
+        renderWithProviders(&lt;Customer /&gt;, { route: '/dashboard/customers' });
+
+        const toast = await screen.findByTestId('toast');
+        expect(toast).toHaveTextContent('Database is on fire');
+        expect(toast).toHaveTextContent('ERR_BAD_RESPONSE');
+        expect(screen.getByText('Ooops there was an error')).toBeInTheDocument();
+    });
+});</code></pre>
+  <p>The imports assume the file sits one folder below <code>src</code> (for example <code>src/missions/mission.test.jsx</code>); adjust the <code>../</code> paths if you put it elsewhere. I ran exactly this file against the repo: 3 tests, all green. Notice Part B needed zero changes to app code. The real axios error, the real <code>errorMessage</code> helper and the real toaster all ran.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: a Playwright test for the update drawer</p>
+  <p>Write <code>e2e/update.spec.js</code>: start logged in with one customer, Jane, open her card's Update drawer, change the name to "Janet", submit, and assert that the success toast appears and the card now shows "Janet". <code>mockBackend</code> has no <code>PUT</code> handler, and you shouldn't edit it for this. Add one in your test.</p>
+  <details><summary>Hint</summary><p>Routes registered <em>later</em> take priority in Playwright, so a <code>page.route</code> added after <code>mockBackend</code> gets first look. Handle only <code>PUT</code> and call <code>route.fallback()</code> for everything else (including the <code>OPTIONS</code> preflight, which <code>mockBackend</code> already answers). <code>mockBackend</code> returns its <code>state</code> object, so you can update the customer there and the list refresh will see it. To start logged in, <code>page.addInitScript</code> can put a <code>fakeJwt(...)</code> into localStorage before the app boots.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-javascript">import { expect, test } from '@playwright/test';
+import { fakeJwt, mockBackend } from './support/mockBackend.js';
+
+test('the update drawer saves a new name', async ({ page }) =&gt; {
+    const state = await mockBackend(page, {
+        customers: [{ id: 1, name: 'Jane', email: 'jane@amigoscode.com', age: 25, gender: 'FEMALE' }],
+    });
+
+    // Registered AFTER mockBackend, so Playwright tries it first.
+    await page.route(/\/api\/v1\/customers\/\d+$/, async (route) =&gt; {
+        const request = route.request();
+        if (request.method() !== 'PUT') return route.fallback(); // OPTIONS etc. -&gt; mockBackend
+        const id = Number(new URL(request.url()).pathname.split('/').pop());
+        Object.assign(state.customers.find(c =&gt; c.id === id), request.postDataJSON());
+        return route.fulfill({ status: 200, headers: { 'Access-Control-Allow-Origin': '*' } });
+    });
+
+    // Be logged in before the app boots
+    await page.addInitScript(
+        (token) =&gt; localStorage.setItem('access_token', token),
+        fakeJwt('jane@amigoscode.com')
+    );
+    await page.goto('/dashboard/customers');
+
+    const card = page.getByTestId('customer-card').filter({ hasText: 'jane@amigoscode.com' });
+    await card.getByRole('button', { name: 'Update' }).click();
+
+    const drawer = page.getByRole('dialog');
+    await expect(drawer.getByRole('heading', { name: 'Update customer' })).toBeVisible();
+    await drawer.getByLabel('Name').fill('Janet');
+    await drawer.getByRole('button', { name: 'Submit' }).click();
+
+    await expect(page.getByTestId('toast').filter({ hasText: 'Janet was successfully updated' })).toBeVisible();
+    await expect(card.getByRole('heading', { name: 'Janet' })).toBeVisible();
+});</code></pre>
+  <p>I ran this too: <code>1 passed</code>. Two things worth noticing. The <code>card</code> locator still works after the list re-renders (the page briefly swaps the cards for a spinner while it refetches), because locators are re-resolved on every use. And the Submit button is disabled until the form is dirty (<code>disabled={!(isValid &amp;&amp; dirty)}</code>), but you didn't have to wait for it: <code>click()</code> auto-waits until it's enabled.</p>
+  </details>
+</div>
+
+<p>That's the React side proven three ways: functions, components in jsdom, and a real browser. Next, we do the same journey in Angular. <a href="12-angular.html">On to Chapter 12</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

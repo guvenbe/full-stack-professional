@@ -1,1 +1,35 @@
-/* You can add global styles to this file, and also import other style files */
+/* Global styles. PrimeNG 22 injects its theme (Aura preset) at runtime via providePrimeNG(). */
+html,
+body {
+  margin: 0;
+  font-family: var(--p-font-family, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif);
+  color: var(--p-text-color);
+  background: var(--p-content-background);
+}
+
+/* primeflex 3 "field" helper spacing for labels */
+.field > label {
+  display: inline-block;
+  margin-bottom: 0.5rem;
+}
+
+/*
+ * primeflex 3 colour utilities (text-gray-600, border-gray-200, ...) read --gray-* variables
+ * that the old PrimeNG CSS themes used to define. The new styled-mode themes (@primeuix/themes)
+ * expose --p-surface-* instead, so we bridge them here.
+ */
+:root {
+  --gray-50: var(--p-surface-50);
+  --gray-100: var(--p-surface-100);
+  --gray-200: var(--p-surface-200);
+  --gray-300: var(--p-surface-300);
+  --gray-400: var(--p-surface-400);
+  --gray-500: var(--p-surface-500);
+  --gray-600: var(--p-surface-600);
+  --gray-700: var(--p-surface-700);
+  --gray-800: var(--p-surface-800);
+  --gray-900: var(--p-surface-900);
+  --primary-color: var(--p-primary-color);
+  --surface-border: var(--p-content-border-color);
+  --border-radius: var(--p-border-radius-md);
+}

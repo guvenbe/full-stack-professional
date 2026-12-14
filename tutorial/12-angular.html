@@ -1,0 +1,1242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 12: Angular 22 · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Upgrading the Angular frontend from Angular 15 to Angular 22 and PrimeNG 15 to 22: standalone components, bootstrapApplication, zoneless change detection, signals, new control flow, inject(), typed reactive forms, functional interceptors and guards, the esbuild application builder, the new PrimeNG theming and licence, and building the Activity page step by step.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 12</p>
+    <h1>Angular 22: no modules, no zones, just signals</h1>
+    <p class="lede">We drag the Angular app across seven major versions in one go. By the end you'll know why the screen updates when it does, what replaced NgModules, and you'll have built the Activity page that shows Kafka events on a timeline.</p>
+    <div class="meta"><span>~60 min</span><span>Angular 22.3</span><span>PrimeNG 22.1</span><span>signals</span><span>zoneless</span><span>Node 24</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="An HTTP response sets a signal; the signal notifies a computed value and the template that reads it; Angular re-renders only that view. Zone.js is crossed out.">
+      <defs>
+        <marker id="c12h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="c12h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="30" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="30" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="370" y="30" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="170" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="370" y="170" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="10" y="170" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <path d="M150 65H186" marker-end="url(#c12h-a)"/>
+        <path d="M330 65H366" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#c12h-b)"/>
+        <path d="M260 100V166" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#c12h-b)"/>
+        <path d="M330 205H366" marker-end="url(#c12h-a)"/>
+        <path d="M440 100V166" marker-end="url(#c12h-a)"/>
+        <path d="M20 180L140 230M140 180L20 230" stroke-width="2.2"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="80" y="62">HTTP reply</text>
+        <text x="260" y="62">signal()</text>
+        <text x="440" y="62">computed()</text>
+        <text x="260" y="202">template</text>
+        <text x="440" y="202">re-render</text>
+        <text x="80" y="202">zone.js</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="80" y="84">notifications</text>
+        <text x="260" y="84">.set(list)</text>
+        <text x="440" y="84">timeline, sorted</text>
+        <text x="260" y="222">reads timeline()</text>
+        <text x="440" y="222">only this view</text>
+        <text x="80" y="258">not needed any more</text>
+        <text x="168" y="56">next</text>
+        <text x="348" y="56">notify</text>
+        <text x="296" y="140">mark dirty</text>
+        <text x="260" y="300">No monkey-patching. The data says when it changed.</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Seven majors in one jump</h2>
+<p>The Angular app in this repo was generated with Angular 15 in early 2023. Back then a "modern" Angular app had an <code>AppModule</code> that declared every component, a <code>zone.js</code> polyfill that quietly patched the browser, Karma opening a real Chrome to run tests, and constructor injection everywhere.</p>
+<p>Angular 22 still runs that style of code (Angular is famously gentle about breaking changes), but almost every one of those choices now has a better default. Here's the short version of what moved between 15 and 22:</p>
+<ul>
+  <li><strong>Standalone components</strong> (default since v19): every component lists its own imports. NgModules become optional, and in our app they're gone.</li>
+  <li><strong>Signals</strong> (v16 onwards): reactive values that tell Angular exactly what changed.</li>
+  <li><strong>Zoneless change detection</strong> (default for new apps since v21): no more <code>zone.js</code>.</li>
+  <li><strong>Built-in control flow</strong> (v17): <code>@if</code>, <code>@for</code>, <code>@switch</code> instead of <code>*ngIf</code> and <code>*ngFor</code>.</li>
+  <li><strong>The esbuild <code>application</code> builder</strong> (default since v17): much faster builds, Vite-powered dev server.</li>
+  <li><strong>Vitest as the test runner</strong> (default since v21): that's all of <a href="13-angular-testing.html">Chapter 13</a>.</li>
+</ul>
+<p>PrimeNG, the component library, moved even more: 15 to 22 renamed components, replaced the whole theming system and added a licence check. We'll go through all of it.</p>
+
+<h3>What changed in package.json</h3>
+<p>This is the real before and after from <code>frontend/angular/package.json</code>. Bold "removed" lines are the ones worth thinking about: each one is a concept Angular no longer needs.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Package</th><th>Before</th><th>After</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>@angular/core</code>, common, compiler, forms, router, platform-browser</td><td>^15.1.0</td><td><b>^22.3.3</b></td><td>The upgrade itself</td></tr>
+    <tr><td><code>@angular/platform-browser-dynamic</code></td><td>^15.1.0</td><td><b>removed</b></td><td><code>bootstrapApplication</code> lives in platform-browser</td></tr>
+    <tr><td><code>@angular/animations</code></td><td>^15.1.0</td><td><b>removed</b></td><td>PrimeNG 22 animates with plain CSS</td></tr>
+    <tr><td><code>zone.js</code></td><td>~0.12.0</td><td><b>removed</b></td><td>The app is zoneless</td></tr>
+    <tr><td><code>@angular/cdk</code></td><td>none</td><td>^22.3.3</td><td>PrimeNG 22 peer dependency</td></tr>
+    <tr><td><code>@angular-devkit/build-angular</code></td><td>^15.1.5</td><td><b>removed</b> → <code>@angular/build</code> ^22.3.1</td><td>esbuild builder and the unit-test builder</td></tr>
+    <tr><td><code>@angular/cli</code> · <code>compiler-cli</code></td><td>~15.1.5 · ^15.1.0</td><td>^22.3.1 · ^22.3.3</td><td></td></tr>
+    <tr><td><code>typescript</code></td><td>~4.9.4</td><td>~6.0.3</td><td>Angular 22 wants <code>&gt;=6.0 &lt;6.1</code>. TS 7 is out but not supported yet</td></tr>
+    <tr><td><code>rxjs</code> · <code>tslib</code></td><td>~7.8.0 · ^2.3.0</td><td>~7.8.2 · ^2.9.1</td><td>Still RxJS 7: signals didn't replace it</td></tr>
+    <tr><td><code>primeng</code></td><td>^15.2.0</td><td><b>^22.1.6</b></td><td>See the PrimeNG section (and the licence part)</td></tr>
+    <tr><td><code>@primeuix/themes</code></td><td>none</td><td>^3.1.1</td><td>New design-token theming (Aura preset)</td></tr>
+    <tr><td><code>primeicons</code> · <code>primeflex</code></td><td>^6.0.1 · ^3.3.0</td><td>^8.1.0 · ^3.3.1</td><td>primeflex stays on v3 on purpose</td></tr>
+    <tr><td><code>@auth0/angular-jwt</code></td><td>^5.1.2</td><td><b>removed</b> → <code>jwt-decode</code> ^4.0.0</td><td>Its peer deps stop at old Angular; we only needed "is it expired?"</td></tr>
+    <tr><td>karma, karma-*, jasmine-core, @types/jasmine</td><td>various</td><td><b>removed</b> → <code>vitest</code> ^5.1.2, <code>jsdom</code> ^31.3.0</td><td><a href="13-angular-testing.html">Chapter 13</a></td></tr>
+    <tr><td><code>@playwright/test</code></td><td>none</td><td>^1.66.0</td><td>End-to-end tests, <a href="13-angular-testing.html">Chapter 13</a></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>First thing: Node 24</h3>
+<p>Angular 22 is strict about Node. The CLI needs <code>^22.22.3 || ^24.15.0 || &gt;=26</code>, and it means it. On Node 22.17 you get this and nothing else:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">The Angular CLI requires a minimum Node.js version of v22.22.3 or v24.15.0 or v26.0.0</code></pre></figure>
+<p>So the project now pins it in three places: an <code>.nvmrc</code> containing <code>24</code>, an <code>"engines"</code> field in <code>package.json</code>, and the CI workflow uses <code>node-version-file: frontend/angular/.nvmrc</code> so CI and your laptop can't drift apart.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd frontend/angular
+nvm install 24 &amp;&amp; nvm use   # reads .nvmrc
+node -v                     # v24.x
+npm ci
+npm start                   # http://localhost:4200</code></pre></figure>
+<div class="callout tip">
+  <p class="t">No nvm? No admin rights?</p>
+  <p>A trick we used while upgrading: <code>npm i node@24</code> in a scratch folder installs a real Node binary under <code>node_modules/node/bin</code>. Put that folder first on your <code>PATH</code> for the session and you're on 24 without touching the system install.</p>
+</div>
+
+<h2 id="strategy">How to upgrade: one major at a time, or one big jump?</h2>
+<p>There are two honest ways to get from 15 to 22, and I want you to know both, because the one we used here is not the one I'd pick at work.</p>
+
+<h3>Option A: <code>ng update</code>, one major at a time (the real-life answer)</h3>
+<p>Angular ships automated migrations ("schematics") with every release. <code>ng update</code> bumps the packages <em>and</em> rewrites your code for that one version's breaking changes. It only works one major at a time, so you walk the ladder:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">ng update @angular/core@16 @angular/cli@16
+npm test &amp;&amp; git commit -am "Angular 16"
+ng update @angular/core@17 @angular/cli@17
+# ... and so on up to 22. The guide at update.angular.dev lists the manual bits per step.
+
+# The modernisations are optional, separate schematics. Run them when you're ready:
+ng generate @angular/core:standalone          # NgModules -&gt; standalone (3 passes)
+ng generate @angular/core:control-flow        # *ngIf / *ngFor -&gt; @if / @for
+ng generate @angular/core:inject              # constructor injection -&gt; inject()
+ng generate @angular/core:signal-input-migration
+ng generate @angular/core:output-migration
+ng update @angular/cli --name use-application-builder</code></pre></figure>
+<p>Why this is the grown-up choice: every step is small, testable and revertable. If version 19 breaks a date pipe, you find out at version 19, not buried in a 6,000-line diff. On a codebase with 300 components, nobody should do it any other way. Notice the catch, though: <code>ng update</code> keeps your code <em>working</em>, not <em>modern</em>. Without those extra <code>ng generate</code> runs you'd land on Angular 22 still holding NgModules, constructor injection and <code>*ngIf</code>.</p>
+<div class="callout vim"><p class="t">In nvim: one major at a time, reviewed in lazygit</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd>, <code>cd frontend/angular &amp;&amp; ng update @angular/core@16 @angular/cli@16</code>, then <kbd>Ctrl</kbd>+<kbd>/</kbd> to hide it while it migrates</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit on what the schematics changed: <kbd>j</kbd>/<kbd>k</kbd> through files, <kbd>Enter</kbd> for the diff, <kbd>Space</kbd> stages a file, <kbd>c</kbd> commits, <kbd>q</kbd> quits</li>
+  <li>In any touched file, <kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd> jump between hunks and <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews the old version inline</li>
+</ul></div>
+
+<h3>Option B: bump straight to 22 and migrate by hand (what we did)</h3>
+<p>Our app is tiny: nine components and four services. So we rewrote <code>package.json</code>, <code>angular.json</code> and the tsconfigs to look like a freshly generated v22 project, then migrated the code by hand. It was faster than seven rounds of <code>ng update</code>, and every file came out idiomatic v22, which is exactly what a course wants to show you.</p>
+<div class="callout human">
+  <p class="t">How I think about it</p>
+  <p>Big-bang upgrades are fine when the app fits in your head and the test suite is your safety net. The moment either of those isn't true, walk the ladder. Here we also had a second safety net: we wrote 46 real unit tests and 6 end-to-end tests as part of the move (<a href="13-angular-testing.html">Chapter 13</a>), replacing the generated <code>should create</code> stubs that tested nothing.</p>
+</div>
+
+<h2 id="project-files">The project files: esbuild, public/ and TypeScript 6</h2>
+<p>Before touching a single component, the build itself changes. In <code>angular.json</code> the old webpack-based builder is replaced by the esbuild one:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>angular.json</th><th>Angular 15</th><th>Angular 22</th></tr></thead>
+  <tbody>
+    <tr><td>build builder</td><td><code>@angular-devkit/build-angular:browser</code></td><td><code>@angular/build:application</code></td></tr>
+    <tr><td>entry point</td><td><code>"main": "src/main.ts"</code></td><td><code>"browser": "src/main.ts"</code></td></tr>
+    <tr><td>polyfills</td><td><code>["zone.js"]</code></td><td>gone</td></tr>
+    <tr><td>serve option</td><td><code>browserTarget</code></td><td><code>buildTarget</code></td></tr>
+    <tr><td>static files</td><td><code>src/favicon.ico</code>, <code>src/assets</code></td><td>everything in <code>public/</code></td></tr>
+    <tr><td>PrimeNG theme</td><td>two CSS files in <code>styles</code></td><td>injected at runtime by <code>providePrimeNG()</code></td></tr>
+    <tr><td>test builder</td><td><code>@angular-devkit/build-angular:karma</code></td><td><code>@angular/build:unit-test</code> (Vitest)</td></tr>
+  </tbody>
+</table>
+</div>
+<figure class="code"><figcaption>frontend/angular/angular.json (trimmed: configurations omitted)</figcaption>
+<pre><code class="language-json">"build": {
+  "builder": "@angular/build:application",
+  "options": {
+    "outputPath": "dist/angular",
+    "index": "src/index.html",
+    "browser": "src/main.ts",
+    "tsConfig": "tsconfig.app.json",
+    "inlineStyleLanguage": "scss",
+    "assets": [{ "glob": "**/*", "input": "public" }],
+    "styles": [
+      "node_modules/primeicons/primeicons.css",
+      "node_modules/primeflex/primeflex.css",
+      "src/styles.scss"
+    ]
+  }
+}</code></pre></figure>
+<p>The <code>public/</code> folder is the v17+ convention: whatever is in it is copied to the root of the output as-is, so <code>public/favicon.ico</code> is served at <code>/favicon.ico</code>. No more <code>assets/</code> prefix to remember.</p>
+<p>TypeScript 6 also had opinions. It deprecates <code>baseUrl</code>, <code>moduleResolution: "node"</code> and <code>downlevelIteration</code>, so <code>tsconfig.json</code> now uses <code>"module": "preserve"</code>, <code>"moduleResolution": "bundler"</code>, <code>isolatedModules</code> and <code>skipLibCheck</code>. The old <code>experimentalDecorators</code> and <code>useDefineForClassFields: false</code> lines went too: Angular's compiler handles decorators itself.</p>
+
+<h2 id="standalone">Goodbye AppModule: standalone components and bootstrapApplication</h2>
+<p>Here's the old way to start the app. Two files, and the module is the interesting one.</p>
+<figure class="code"><figcaption>main branch: src/main.ts and src/app/app.module.ts (trimmed: 20 imports omitted)</figcaption>
+<pre><code class="language-typescript">platformBrowserDynamic().bootstrapModule(AppModule);
+
+@NgModule({
+  declarations: [
+    AppComponent, CustomerComponent, MenuBarComponent, MenuItemComponent, HeaderBarComponent,
+    ManageCustomerComponent, LoginComponent, CustomerCardComponent, RegisterComponent
+  ],
+  imports: [
+    BrowserModule, BrowserAnimationsModule, AppRoutingModule, FormsModule, InputTextModule,
+    AvatarModule, ButtonModule, RippleModule, MenuModule, SidebarModule, HttpClientModule,
+    MessageModule, CardModule, BadgeModule, ToastModule, ConfirmDialogModule
+  ],
+  providers: [
+    { provide: HTTP_INTERCEPTORS, useClass: HttpInterceptorService, multi: true },
+    MessageService,
+    ConfirmationService
+  ],
+  bootstrap: [AppComponent]
+})
+export class AppModule { }</code></pre></figure>
+<p>See the problem? The module is a big shared bag. <code>LoginComponent</code> can use <code>p-confirmDialog</code> just because <em>some other</em> component needed it. Nothing tells you which component needs what, and nothing can be split off and loaded lazily without a second module.</p>
+<p>Standalone flips that. Each component declares its own dependencies in <code>imports</code>, the way an ES module imports what it uses. The app is started from a component plus a config object:</p>
+<figure class="code"><figcaption>frontend/angular/src/main.ts</figcaption>
+<pre><code class="language-typescript">import { bootstrapApplication } from '@angular/platform-browser';
+import { appConfig } from './app/app.config';
+import { AppComponent } from './app/app.component';
+
+bootstrapApplication(AppComponent, appConfig)
+  .catch(err =&gt; console.error(err));</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/app.config.ts</figcaption>
+<pre><code class="language-typescript">import { ApplicationConfig, provideBrowserGlobalErrorListeners } from '@angular/core';
+import { provideRouter } from '@angular/router';
+import { provideHttpClient, withFetch, withInterceptors } from '@angular/common/http';
+import { providePrimeNG } from 'primeng/config';
+import { ConfirmationService, MessageService } from 'primeng/api';
+
+import { routes } from './app.routes';
+import { AppPreset } from './theme';
+import { authInterceptor } from './services/interceptor/auth.interceptor';
+import { environment } from '../environments/environment';
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideBrowserGlobalErrorListeners(),
+    provideRouter(routes),
+    provideHttpClient(withFetch(), withInterceptors([authInterceptor])),
+    providePrimeNG({
+      ripple: true,
+      theme: {
+        preset: AppPreset, // Aura + blue primary (see theme.ts)
+        options: { darkModeSelector: false }
+      },
+      ...(environment.primeNgLicenseKey ? { license: environment.primeNgLicenseKey } : {})
+    }),
+    MessageService,
+    ConfirmationService
+  ]
+};</code></pre></figure>
+<p>Read it top to bottom and you know everything the app is wired with. That's the point of the <code>provideXxx()</code> functions: each library hands you one function that registers its services, and options are passed as <code>withXxx()</code> features. <code>withFetch()</code> makes HttpClient use the browser's <code>fetch</code> instead of <code>XMLHttpRequest</code>. <code>provideBrowserGlobalErrorListeners()</code> catches uncaught errors and promise rejections on <code>window</code> and routes them to Angular's <code>ErrorHandler</code>, a job zone.js used to do as a side effect.</p>
+<div class="callout vim"><p class="t">In nvim: walk the providers</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>app.config</code> opens <code>src/app/app.config.ts</code> (or <kbd>g</kbd><kbd>d</kbd> on <code>appConfig</code> in <code>main.ts</code>)</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>authInterceptor</code> lands in <code>auth.interceptor.ts</code>, <kbd>g</kbd><kbd>d</kbd> on <code>AppPreset</code> in <code>theme.ts</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> after each</li>
+  <li><kbd>K</kbd> on <code>withFetch</code> shows its docs without leaving the file</li>
+  <li>Typed a <code>provideXxx()</code> that is red? <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> adds the missing import</li>
+</ul></div>
+<p>And the root component? It shrank to almost nothing:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/app.component.ts</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-root',
+  imports: [RouterOutlet],
+  template: `&lt;router-outlet /&gt;`
+})
+export class AppComponent {}</code></pre></figure>
+
+<h3>Routes, now lazy</h3>
+<p><code>app-routing.module.ts</code> became a plain array. Two upgrades happened at the same time: the guard is a function now (we'll get there), and every page is loaded with <code>loadComponent</code>, so the browser only downloads the Activity page's code when someone visits it.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/app.routes.ts</figcaption>
+<pre><code class="language-typescript">import { Routes } from '@angular/router';
+import { accessGuard } from './services/guard/access.guard';
+
+export const routes: Routes = [
+  { path: '', redirectTo: 'login', pathMatch: 'full' },
+  {
+    path: 'login',
+    loadComponent: () =&gt; import('./components/login/login.component').then(m =&gt; m.LoginComponent)
+  },
+  {
+    path: 'register',
+    loadComponent: () =&gt; import('./components/register/register.component').then(m =&gt; m.RegisterComponent)
+  },
+  {
+    path: 'customers',
+    canActivate: [accessGuard],
+    loadComponent: () =&gt; import('./components/customer/customer.component').then(m =&gt; m.CustomerComponent)
+  },
+  {
+    path: 'activity',
+    canActivate: [accessGuard],
+    loadComponent: () =&gt; import('./components/activity/activity.component').then(m =&gt; m.ActivityComponent)
+  },
+  { path: '**', redirectTo: 'login' }
+];</code></pre></figure>
+<p>Here's how all of that fits together when the page loads:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 400" role="img" aria-label="main.ts calls bootstrapApplication with AppComponent and appConfig. appConfig creates the root environment injector holding Router, HttpClient with authInterceptor, PrimeNG config, MessageService and ConfirmationService. Services marked providedIn root also live there. Each lazy route loads its component chunk on navigation; the guard runs first. Components get services with inject().">
+  <defs>
+    <marker id="c12d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c12d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="170" height="60" rx="10"/>
+  <text class="ttl" x="105" y="56" text-anchor="middle">main.ts</text>
+  <text class="sm" x="105" y="76" text-anchor="middle">bootstrapApplication()</text>
+
+  <rect class="box sky" x="250" y="20" width="350" height="190" rx="14"/>
+  <text class="ttl" x="270" y="46">Root environment injector</text>
+  <text class="sm" x="270" y="64">built from appConfig.providers</text>
+  <rect class="box" x="270" y="76" width="150" height="28" rx="6"/><text class="lbl" x="280" y="95">Router (routes)</text>
+  <rect class="box hl" x="430" y="76" width="155" height="28" rx="6"/><text class="lbl" x="440" y="95">HttpClient + interceptor</text>
+  <rect class="box" x="270" y="112" width="150" height="28" rx="6"/><text class="lbl" x="280" y="131">PrimeNG config</text>
+  <rect class="box" x="430" y="112" width="155" height="28" rx="6"/><text class="lbl" x="440" y="131">Message / Confirmation</text>
+  <text class="sm" x="270" y="164">plus every @Injectable({ providedIn: 'root' }):</text>
+  <text class="lbl" x="270" y="186">CustomerService · AuthenticationService · NotificationService</text>
+
+  <rect class="box" x="660" y="30" width="180" height="60" rx="10"/>
+  <text class="ttl" x="750" y="56" text-anchor="middle">AppComponent</text>
+  <text class="sm" x="750" y="76" text-anchor="middle">&lt;router-outlet /&gt;</text>
+
+  <path class="ln" d="M190 60H246" marker-end="url(#c12d1-a)"/>
+  <text class="sm" x="218" y="52" text-anchor="middle">config</text>
+  <path class="ln" d="M600 60H656" marker-end="url(#c12d1-a)"/>
+  <text class="sm" x="628" y="52" text-anchor="middle">hosts</text>
+
+  <text class="ttl" x="20" y="262">Navigate to /activity</text>
+  <rect class="box hl" x="20" y="280" width="170" height="54" rx="10"/>
+  <text class="lbl" x="105" y="303" text-anchor="middle">accessGuard()</text>
+  <text class="sm" x="105" y="322" text-anchor="middle">true or UrlTree(/login)</text>
+  <rect class="box" x="250" y="280" width="170" height="54" rx="10"/>
+  <text class="lbl" x="335" y="303" text-anchor="middle">loadComponent()</text>
+  <text class="sm" x="335" y="322" text-anchor="middle">fetch activity chunk</text>
+  <rect class="box" x="480" y="280" width="170" height="54" rx="10"/>
+  <text class="lbl" x="565" y="303" text-anchor="middle">ActivityComponent</text>
+  <text class="sm" x="565" y="322" text-anchor="middle">imports its own PrimeNG bits</text>
+  <rect class="box" x="700" y="280" width="140" height="54" rx="10"/>
+  <text class="lbl" x="770" y="303" text-anchor="middle">rendered in</text>
+  <text class="sm" x="770" y="322" text-anchor="middle">router-outlet</text>
+  <path class="ln acc" d="M190 307H246" marker-end="url(#c12d1-b)"/>
+  <text class="sm" x="218" y="298" text-anchor="middle">ok</text>
+  <path class="ln" d="M420 307H476" marker-end="url(#c12d1-a)"/>
+  <path class="ln" d="M650 307H696" marker-end="url(#c12d1-a)"/>
+  <path class="ln dash" d="M565 280V230H460V214" marker-end="url(#c12d1-a)"/>
+  <text class="sm" x="470" y="246">inject(NotificationService)</text>
+  <text class="sm" x="20" y="370">Rejected? The guard's UrlTree sends the router to /login and the chunk is never downloaded.</text>
+</svg>
+<figcaption>One root injector, built from <code>appConfig</code>. Lazy routes add their component chunk on demand, and components pull services out of the injector with <code>inject()</code>.</figcaption>
+</figure>
+
+<div class="callout theory">
+  <p class="t">Pattern: Dependency Injection with providers</p>
+  <p>A <em>provider</em> is a recipe: "when someone asks for token X, give them this". The <em>injector</em> holds the recipes and caches the results (one instance per injector, so services are singletons at the root). Components never <code>new</code> their collaborators; they ask. That's Inversion of Control, and it's what lets <a href="13-angular-testing.html">Chapter 13</a> swap <code>AuthenticationService</code> for a fake with one line: <code>{ provide: AuthenticationService, useValue: fake }</code>. Same idea as Spring's application context, different syntax.</p>
+</div>
+
+<p>Did lazy loading actually work? The build tells you. Each page is its own chunk:</p>
+<div class="checkpoint">
+  <p class="t">Checkpoint: build it</p>
+  <figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npm run build
+✔ Building...
+Initial chunk files | Names              |  Raw size | Estimated transfer size
+main-ITNKQZTA.js    | main               | 531.84 kB |               125.44 kB
+styles-JSVT7JKX.css | styles             | 352.06 kB |                19.69 kB
+                    | Initial total      | 883.90 kB |               145.13 kB
+
+Lazy chunk files    | Names              |  Raw size | Estimated transfer size
+chunk-BMOtXv-H.js   | customer-component | 121.20 kB |                22.68 kB
+chunk-CFKZEiHZ.js   | activity-component |  15.77 kB |                 4.07 kB
+chunk-Cw8IXK01.js   | register-component |   4.73 kB |                 1.89 kB
+chunk-D_6gf78X.js   | login-component    |   4.22 kB |                 1.74 kB
+...
+Application bundle generation complete. [4.376 seconds]</code></pre></figure>
+  <p>About four seconds for a production build on a warm machine, and the dev server is Vite under the hood (you'll see <code>[vite]</code> in its logs). Each <code>-component</code> chunk is a lazy route; the unnamed chunks are shared PrimeNG code that esbuild split out.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd>, <code>cd frontend/angular &amp;&amp; npm run build</code>; then <kbd>Esc</kbd><kbd>Esc</kbd> and <code>/activity-component</code> to find its lazy chunk</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>app.routes</code>, then <kbd>g</kbd><kbd>r</kbd> on <code>accessGuard</code>: the routes that use it, plus its spec</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>ActivityComponent</code> inside <code>.then(m =&gt; m.ActivityComponent)</code> jumps straight to the lazily loaded class</li>
+</ul></div>
+
+<h2 id="zoneless">Zoneless: who tells Angular to re-render?</h2>
+<p>This is the most important theory in the chapter, so let's slow down.</p>
+<p>Angular's job is to keep the DOM in sync with your component's data. The hard part isn't updating the DOM; it's knowing <em>when</em> to check. Your data can change in a click handler, a <code>setTimeout</code>, an HTTP callback, a WebSocket message. How does Angular find out?</p>
+
+<h3>The old answer: zone.js patched the world</h3>
+<p><code>zone.js</code> monkey-patched every async API in the browser: <code>setTimeout</code>, <code>Promise.then</code>, <code>addEventListener</code>, <code>XMLHttpRequest</code>, the lot. Every time any callback finished, the zone said "something async just happened, maybe data changed" and Angular ran change detection over the <em>whole component tree</em>, comparing every template binding with its previous value.</p>
+<p>It felt like magic: assign <code>this.customers = data</code> anywhere and the screen updated. The price was real, though: tens of kilobytes of polyfill, change detection runs for callbacks that changed nothing, confusing stack traces full of <code>zone.js</code> frames, and APIs it couldn't patch (native <code>async/await</code> targets) silently not updating the view.</p>
+
+<h3>The new answer: the data says when it changed</h3>
+<p>In a zoneless app, Angular schedules a check only when it gets an explicit notification. The things that notify it are:</p>
+<ul>
+  <li>a <strong>signal</strong> read by a template is <code>set()</code> or <code>update()</code>d;</li>
+  <li>a <strong>template event listener</strong> fires (<code>(click)</code>, <code>(onClick)</code>, <code>(ngSubmit)</code>…);</li>
+  <li><code>markForCheck()</code> is called (the <code>async</code> pipe does this for you);</li>
+  <li>an input is set with <code>componentRef.setInput()</code>, or a view is attached.</li>
+</ul>
+<p>Notice what's missing: "an HTTP response arrived". That's the gotcha.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 330" role="img" aria-label="Left: with zone.js, an HTTP callback assigns a plain field, the zone notices the callback ended and checks the whole tree. Right: zoneless, a plain field assignment in subscribe notifies nobody and the view stays stale; a signal set marks the reading view dirty and Angular schedules one render.">
+  <defs>
+    <marker id="c12d2-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c12d2-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="30">Angular 15 + zone.js</text>
+  <rect class="box" x="20" y="50" width="170" height="44" rx="8"/><text class="lbl" x="105" y="77" text-anchor="middle">HTTP callback</text>
+  <rect class="box" x="20" y="130" width="170" height="44" rx="8"/><text class="lbl" x="105" y="150" text-anchor="middle">this.customers = data</text><text class="sm" x="105" y="166" text-anchor="middle">plain field</text>
+  <rect class="box sky" x="20" y="210" width="170" height="44" rx="8"/><text class="lbl" x="105" y="237" text-anchor="middle">zone: "task done"</text>
+  <rect class="box" x="220" y="130" width="170" height="124" rx="8"/>
+  <text class="lbl" x="305" y="152" text-anchor="middle">check EVERY</text><text class="lbl" x="305" y="170" text-anchor="middle">component</text>
+  <rect class="box" x="245" y="186" width="40" height="22" rx="4"/><rect class="box" x="295" y="186" width="40" height="22" rx="4"/><rect class="box" x="345" y="186" width="30" height="22" rx="4"/>
+  <rect class="box" x="245" y="218" width="40" height="22" rx="4"/><rect class="box" x="295" y="218" width="40" height="22" rx="4"/><rect class="box" x="345" y="218" width="30" height="22" rx="4"/>
+  <path class="ln" d="M105 94V126" marker-end="url(#c12d2-a)"/>
+  <path class="ln" d="M105 174V206" marker-end="url(#c12d2-a)"/>
+  <path class="ln" d="M190 232H216" marker-end="url(#c12d2-a)"/>
+  <text class="sm" x="20" y="290">Works by accident: the zone noticed</text>
+  <text class="sm" x="20" y="306">the callback, not the data.</text>
+
+  <text class="ttl" x="460" y="30">Angular 22, zoneless</text>
+  <rect class="box" x="460" y="50" width="170" height="44" rx="8"/><text class="lbl" x="545" y="77" text-anchor="middle">HTTP callback</text>
+  <rect class="box" x="460" y="130" width="170" height="44" rx="8"/><text class="lbl" x="545" y="150" text-anchor="middle">this.customers = data</text><text class="sm" x="545" y="166" text-anchor="middle">plain field</text>
+  <rect class="box" x="460" y="210" width="170" height="44" rx="8"/><text class="lbl" x="545" y="237" text-anchor="middle">nobody is told</text>
+  <rect class="box hl" x="670" y="130" width="170" height="44" rx="8"/><text class="lbl acc" x="755" y="150" text-anchor="middle">customers.set(data)</text><text class="sm" x="755" y="166" text-anchor="middle">signal</text>
+  <rect class="box sky" x="670" y="210" width="170" height="44" rx="8"/><text class="lbl" x="755" y="230" text-anchor="middle">mark reading view</text><text class="sm" x="755" y="246" text-anchor="middle">dirty, schedule render</text>
+  <path class="ln" d="M545 94V126" marker-end="url(#c12d2-a)"/>
+  <path class="ln dash" d="M545 174V206" marker-end="url(#c12d2-a)"/>
+  <path class="ln acc" d="M630 72H755V126" marker-end="url(#c12d2-b)"/>
+  <path class="ln acc" d="M755 174V206" marker-end="url(#c12d2-b)"/>
+  <text class="sm" x="460" y="290">Left branch: the view stays stale.</text>
+  <text class="lbl acc" x="670" y="290">Right branch: exactly one render,</text>
+  <text class="lbl acc" x="670" y="306">only where the signal is read.</text>
+</svg>
+<figcaption>Zone.js re-checked everything after any async callback. Zoneless Angular re-renders only when a signal (or event, or <code>markForCheck</code>) says something changed.</figcaption>
+</figure>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "my list loads but the screen stays empty"</p>
+  <p>Port the old <code>CustomerComponent</code> as-is into a zoneless app and you get exactly this. <code>this.customers = data</code> inside <code>subscribe()</code> updates the field, but nothing schedules a render, so the cards may not appear until some unrelated click happens to trigger a check. The fix isn't a hack like calling <code>detectChanges()</code>. The fix is to make the state a signal (or use the <code>async</code> pipe). That's why every piece of component state in this app became a signal.</p>
+</div>
+<p>In our app, going zoneless was three deletions: <code>zone.js</code> from <code>package.json</code>, from <code>polyfills</code> in <code>angular.json</code>, and <code>zone.js/testing</code> from the test config. Since Angular 21, an app without zone.js is zoneless by default, so there's no extra provider to add.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">In our zoneless app, a component does <code>this.count = 5</code> (plain field) inside a <code>setTimeout</code>, and the template shows <code>{{ count }}</code>. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The view updates immediately, just like with zone.js</button>
+    <button data-k="b" type="button">Nothing schedules a render, so the view shows the old value until something else triggers a check</button>
+    <button data-k="c" type="button">Angular throws ExpressionChangedAfterItHasBeenCheckedError</button>
+  </div>
+  <p class="explain">Right. Without zone.js, <code>setTimeout</code> isn't patched, so nobody tells Angular. Make it <code>count = signal(0)</code> and <code>this.count.set(5)</code>, read it as <code>{{ count() }}</code>, and it updates.</p>
+</div>
+
+<h2 id="signals">Signals, with our real code</h2>
+<p>A signal is a box holding a value that knows who's reading it. Three primitives cover nearly everything:</p>
+<ul>
+  <li><code>signal(initial)</code>: a writable value. Read it by calling it, <code>count()</code>. Write with <code>.set(v)</code> or <code>.update(fn)</code>.</li>
+  <li><code>computed(() =&gt; …)</code>: a read-only value derived from other signals. It's lazy and memoised: it only recalculates when something it read has changed, and only when someone asks.</li>
+  <li><code>effect(() =&gt; …)</code>: runs a side effect whenever the signals it read change. Use it sparingly, for syncing with the non-signal world.</li>
+</ul>
+<p>The tracking is automatic: while a <code>computed</code>, an <code>effect</code> or a template runs, Angular records every signal it reads. That record is the dependency graph. You never list dependencies by hand, unlike React's <code>useEffect</code> array.</p>
+
+<h3>signal() for component state</h3>
+<p>Here's <code>CustomerComponent</code> after the upgrade. Compare it with the plain fields and constructor it used to have.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.ts (trimmed: save/delete omitted)</figcaption>
+<pre><code class="language-typescript">export class CustomerComponent implements OnInit {
+  private readonly customerService = inject(CustomerService);
+  private readonly messageService = inject(MessageService);
+  private readonly confirmationService = inject(ConfirmationService);
+
+  readonly display = signal(false);
+  readonly operation = signal&lt;'create' | 'update'&gt;('create');
+  readonly customers = signal&lt;CustomerDTO[]&gt;([]);
+  readonly customer = signal&lt;CustomerRegistrationRequest&gt;({});
+  readonly loading = signal(false);
+
+  ngOnInit(): void {
+    this.findAllCustomers();
+  }
+
+  private findAllCustomers(): void {
+    this.loading.set(true);
+    this.customerService.findAll().subscribe({
+      next: data =&gt; {
+        this.customers.set(data);
+        this.loading.set(false);
+      },
+      error: () =&gt; this.loading.set(false)
+    });
+  }
+
+  updateCustomer(customerDTO: CustomerDTO): void {
+    this.customer.set({ ...customerDTO });
+    this.operation.set('update');
+    this.display.set(true);
+  }
+  // ...
+}</code></pre></figure>
+<p>A nice detail: <code>this.customer.set({ ...customerDTO })</code> copies the object. The old code assigned the same object the card was showing, then edited it through <code>ngModel</code>, so typing in the drawer changed the card behind it before you pressed Submit. Copying fixes that, and signals compare by reference, so a new object is also what tells Angular "this changed".</p>
+<p>Two-way binding works straight on a signal. The PrimeNG drawer's <code>visible</code> is a model input, so <code>[(visible)]="display"</code> both reads the signal and calls <code>display.set(false)</code> when the user closes it:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.html (trimmed)</figcaption>
+<pre><code class="language-markup">&lt;p-drawer
+  [(visible)]="display"
+  position="right"
+  [style]="{ width: '32rem' }"
+  [header]="operation() === 'update' ? 'Update customer' : 'New customer'"
+&gt;
+  &lt;app-manage-customer
+    [customer]="customer()"
+    [operation]="operation()"
+    (save)="save($event)"
+    (cancelled)="cancel()"
+  /&gt;
+&lt;/p-drawer&gt;</code></pre></figure>
+
+<div class="callout vim"><p class="t">In nvim: hop between .ts and .html</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>customer.component</code> lists the <code>.ts</code>, <code>.html</code> and <code>.spec.ts</code> side by side in the picker; choose by suffix</li>
+  <li>In the <code>.ts</code>, <kbd>g</kbd><kbd>f</kbd> on the <code>templateUrl</code> path opens the template; <kbd>Ctrl</kbd>+<kbd>o</kbd> goes back</li>
+  <li>In the template, <kbd>g</kbd><kbd>d</kbd> on <code>display</code> (the Angular language server at work) lands on <code>readonly display = signal(false)</code></li>
+  <li>Once both are open, <kbd>Shift</kbd>+<kbd>h</kbd> / <kbd>Shift</kbd>+<kbd>l</kbd> flips between the two buffers</li>
+</ul></div>
+
+<h3>input(), output() and computed()</h3>
+<p>Decorated inputs became signal inputs. Here's the customer card, old then new:</p>
+<figure class="code"><figcaption>customer-card.component.ts: Angular 15 (main branch)</figcaption>
+<pre><code class="language-typescript">@Input() customer: CustomerDTO = {};
+@Input() customerIndex = 0;
+@Output() delete: EventEmitter&lt;CustomerDTO&gt; = new EventEmitter&lt;CustomerDTO&gt;();
+@Output() update: EventEmitter&lt;CustomerDTO&gt; = new EventEmitter&lt;CustomerDTO&gt;();
+
+get customerImage(): string {
+  const gender = this.customer.gender === 'MALE' ? 'men' : 'women';
+  return `https://randomuser.me/api/portraits/${gender}/${this.customerIndex}.jpg`;
+}</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer-card/customer-card.component.ts</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-customer-card',
+  imports: [CardModule, BadgeModule, ButtonModule],
+  templateUrl: './customer-card.component.html',
+  styleUrl: './customer-card.component.scss'
+})
+export class CustomerCardComponent {
+  readonly customer = input.required&lt;CustomerDTO&gt;();
+  readonly customerIndex = input(0);
+
+  readonly delete = output&lt;CustomerDTO&gt;();
+  readonly update = output&lt;CustomerDTO&gt;();
+
+  readonly customerImage = computed(() =&gt; {
+    const gender = this.customer().gender === 'MALE' ? 'men' : 'women';
+    return `https://randomuser.me/api/portraits/${gender}/${this.customerIndex()}.jpg`;
+  });
+}</code></pre></figure>
+<p>Three wins. <code>input.required</code> makes the compiler complain if a parent forgets <code>[customer]</code>, so no more <code>= {}</code> placeholder. The getter used to run on every change detection pass; the <code>computed</code> runs only when <code>customer</code> or <code>customerIndex</code> actually change. And <code>output()</code> is a tiny emitter, not an RxJS <code>Subject</code> in disguise like <code>EventEmitter</code>.</p>
+
+<h3>effect() and untracked(): resetting a form when inputs change</h3>
+<p><code>ManageCustomerComponent</code> is the one place we needed an effect. Whenever the parent hands it a different customer or switches create/update mode, the form must reset and change its validators.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/manage-customer/manage-customer.component.ts (trimmed: onSubmit omitted)</figcaption>
+<pre><code class="language-typescript">export class ManageCustomerComponent {
+  readonly customer = input&lt;CustomerRegistrationRequest&gt;({});
+  readonly operation = input&lt;'create' | 'update'&gt;('create');
+
+  readonly save = output&lt;CustomerRegistrationRequest&gt;();
+  readonly cancelled = output&lt;void&gt;();
+
+  readonly isCreate = computed(() =&gt; this.operation() === 'create');
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    name: ['', Validators.required],
+    email: ['', [Validators.required, Validators.email]],
+    age: [null as number | null, [Validators.required, Validators.min(1)]],
+    password: [''],
+    gender: [null as Gender | null]
+  });
+
+  constructor() {
+    // Whenever the parent hands us a different customer / operation, reset the form.
+    effect(() =&gt; {
+      const customer = this.customer();
+      const isCreate = this.isCreate();
+      // untracked(): only the two inputs above are dependencies of this effect.
+      untracked(() =&gt; {
+        const { password, gender } = this.form.controls;
+        password.setValidators(isCreate ? Validators.required : null);
+        gender.setValidators(isCreate ? Validators.required : null);
+        this.form.reset({
+          name: customer.name ?? '',
+          email: customer.email ?? '',
+          age: customer.age ?? null,
+          password: '',
+          gender: customer.gender ?? null
+        });
+      });
+    });
+  }
+}</code></pre></figure>
+<p>Why <code>untracked</code>? Remember that everything an effect reads becomes a dependency. <code>form.reset()</code> and <code>setValidators()</code> run code you don't own (value-change listeners, validators, PrimeNG's select). If anything in there happens to read a signal, the effect would silently start depending on it and re-run at odd times. Wrapping the "doing" part in <code>untracked()</code> says loudly: "react to these two inputs, and nothing I touch while reacting". It's a good habit that prevents effects from looping on their own writes.</p>
+<p>Also notice the outputs were renamed from <code>submit</code>/<code>cancel</code> to <code>save</code>/<code>cancelled</code>. An output called <code>submit</code> shares its name with the native DOM <code>submit</code> event, and on a component that contains a <code>&lt;form&gt;</code>, the bubbling native event could fire your handler with an <code>Event</code> instead of a customer.</p>
+<div class="callout vim"><p class="t">In nvim: rename an output safely</p><ul>
+  <li>In <code>manage-customer.component.ts</code>, <kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on <code>save</code> renames the output <em>and</em> the <code>(save)</code> binding in <code>customer.component.html</code></li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>cancelled</code> lists every place that uses the output, including the <code>(cancelled)</code> binding in the parent template</li>
+  <li><kbd>K</kbd> on <code>untracked</code> shows its docs; <kbd>%</kbd> on its opening <code>(</code> shows exactly which code runs untracked</li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Pattern: signals are the Observer pattern, with bookkeeping done for you</p>
+  <p>A signal is a <em>subject</em>; computeds, effects and templates are <em>observers</em>. The difference from a hand-rolled Observer (or an RxJS <code>BehaviorSubject</code>) is that subscription is implicit (reading subscribes) and so is clean-up (a view that's destroyed stops observing). RxJS is still the right tool for <em>events over time</em> (HTTP calls, debounced search, WebSockets). Signals are for <em>state at a point in time</em>. Our components use both: an Observable for the request, a signal for the result.</p>
+</div>
+
+<h2 id="control-flow">@if and @for: control flow built into templates</h2>
+<p>The structural directives <code>*ngIf</code> and <code>*ngFor</code> were replaced by a block syntax that's part of the template language itself. No <code>CommonModule</code> import needed, better type narrowing, and faster loops.</p>
+<figure class="code"><figcaption>Angular 15 (main branch)</figcaption>
+<pre><code class="language-markup">&lt;app-customer-card
+  *ngFor="let customer of customers; let index = index"
+  [customer]="customer"
+  [customerIndex]="index"
+  (delete)="deleteCustomer($event)"
+  (update)="updateCustomer($event)"
+&gt;&lt;/app-customer-card&gt;</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.html (trimmed)</figcaption>
+<pre><code class="language-markup">@if (loading() &amp;&amp; customers().length === 0) {
+  &lt;div class="flex justify-content-center mt-6"&gt;
+    &lt;p-progress-spinner ariaLabel="Loading customers" /&gt;
+  &lt;/div&gt;
+} @else {
+  &lt;div class="flex justify-content-center align-items-start flex-wrap gap-5 mt-4"&gt;
+    @for (customer of customers(); track customer.id; let index = $index) {
+      &lt;app-customer-card
+        [customer]="customer"
+        [customerIndex]="index"
+        (delete)="deleteCustomer($event)"
+        (update)="updateCustomer($event)"
+      /&gt;
+    } @empty {
+      &lt;p class="text-gray-600" data-testid="no-customers"&gt;No customers yet.&lt;/p&gt;
+    }
+  &lt;/div&gt;
+}</code></pre></figure>
+<p><code>track</code> is <strong>mandatory</strong>, and that's a feature. When the list changes, Angular uses the track expression to match old DOM nodes to new items. With <code>track customer.id</code>, reloading the customer list after an update keeps the other 49 cards' DOM nodes (and their loaded images) and only patches the changed one. Track by something unstable, or by the object itself after a reload creates new objects, and Angular tears down and rebuilds every card. In <code>*ngFor</code> this was the optional <code>trackBy</code> function that almost nobody wrote.</p>
+<p>Two more bits you'll see: <code>@empty</code> renders when the list is empty (no more separate <code>*ngIf="!list.length"</code>), and <code>@if (error(); as message)</code> in the Activity page captures the value so the block doesn't call <code>error()</code> again.</p>
+
+<div class="quiz" data-answer="a">
+  <p class="q">The customers list reloads after every save, and the server returns brand-new objects each time. Which <code>track</code> keeps unchanged cards' DOM in place?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>track customer.id</code></button>
+    <button data-k="b" type="button"><code>track customer</code></button>
+    <button data-k="c" type="button"><code>track $index</code>, it's always fastest</button>
+  </div>
+  <p class="explain"><code>track customer</code> compares object identity, and every reload creates new objects, so every card is rebuilt. <code>$index</code> keeps nodes but reuses them for <em>different</em> customers after a delete, which can mismatch per-card state. The id is stable and unique: that's what <code>track</code> wants.</p>
+</div>
+
+<h2 id="inject-forms">inject() and typed reactive forms</h2>
+<p>Constructor injection still works, but the codebase moved to <code>inject()</code>:</p>
+<figure class="code"><figcaption>Before → after</figcaption>
+<pre><code class="language-typescript">// before
+constructor(private http: HttpClient) {}
+
+// after
+private readonly http = inject(HttpClient);</code></pre></figure>
+<p>Why bother? <code>inject()</code> works in field initialisers, so dependencies sit next to the state that uses them. It works in plain functions too, which is exactly what makes functional guards and interceptors possible (next section). And it plays nicely with TypeScript's standard class fields semantics, which is why we could drop <code>useDefineForClassFields: false</code>. The one rule: you can only call it in an <em>injection context</em>, meaning during construction or inside something Angular runs for you (a guard, an interceptor, <code>runInInjectionContext</code>).</p>
+
+<h3>From ngModel to typed reactive forms</h3>
+<p>The login, register and manage-customer forms used <code>[(ngModel)]</code> on a loosely typed object, plus a hand-written <code>isCustomerValid</code> getter. They're now reactive forms built with <code>NonNullableFormBuilder</code>, and they're fully typed:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.ts (trimmed: imports omitted)</figcaption>
+<pre><code class="language-typescript">export class LoginComponent {
+  private readonly authenticationService = inject(AuthenticationService);
+  private readonly router = inject(Router);
+
+  readonly errorMsg = signal('');
+  readonly submitting = signal(false);
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    username: ['', [Validators.required, Validators.email]],
+    password: ['', Validators.required]
+  });
+
+  login(): void {
+    if (this.form.invalid) {
+      this.form.markAllAsTouched();
+      return;
+    }
+    this.errorMsg.set('');
+    this.submitting.set(true);
+    this.authenticationService.login(this.form.getRawValue()).subscribe({
+      next: authenticationResponse =&gt; {
+        storeAuthenticatedUser(authenticationResponse);
+        this.submitting.set(false);
+        this.router.navigate(['customers']);
+      },
+      error: (err: HttpErrorResponse) =&gt; {
+        this.submitting.set(false);
+        const unauthorized = err.status === 401 || err.error?.statusCode === 401;
+        this.errorMsg.set(unauthorized
+          ? 'Login and / or password is incorrect'
+          : 'Something went wrong, please try again later');
+      }
+    });
+  }
+}</code></pre></figure>
+<p>Hover <code>this.form.getRawValue()</code> in your editor: it's <code>{ username: string; password: string }</code>. "Non-nullable" means <code>reset()</code> goes back to <code>''</code>, not <code>null</code>, so the type never lies. Typos like <code>form.controls.usrname</code> are compile errors.</p>
+<p>Also note the error handling. The old code only checked <code>err.error.statusCode === 401</code>. That throws a <code>TypeError</code> when the error response has no body (<code>err.error</code> is <code>null</code>), and it showed nothing at all for a 500 or a network failure. Now it checks the HTTP status first and shows a generic message for anything else.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>login.component.ts</code>, cursor on <code>getRawValue</code>, <kbd>K</kbd>: the hover shows <code>{ username: string; password: string }</code></li>
+  <li>In <code>login.component.html</code>, <kbd>g</kbd><kbd>d</kbd> on <code>form</code> in <code>[formGroup]="form"</code> lands on the typed group in the <code>.ts</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> back</li>
+  <li>Try the typo there: <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> on <code>username</code> in <code>form.controls.username</code>, type <code>usrname</code>, <kbd>Esc</kbd>. <kbd>]</kbd><kbd>d</kbd> jumps to the error, <kbd>Space</kbd><kbd>c</kbd><kbd>d</kbd> reads it, <kbd>u</kbd> undoes</li>
+</ul></div>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.html (trimmed: layout omitted)</figcaption>
+<pre><code class="language-markup">@if (errorMsg()) {
+  &lt;p-message severity="error" class="mb-2 block" data-testid="login-error"&gt;{{ errorMsg() }}&lt;/p-message&gt;
+}
+&lt;form [formGroup]="form" (ngSubmit)="login()" novalidate&gt;
+  &lt;div class="field"&gt;
+    &lt;label for="email"&gt;Email&lt;/label&gt;
+    &lt;input formControlName="username" id="email" pInputText placeholder="Jane@amigoscode.com"
+           type="email" autocomplete="username" class="w-full"&gt;
+    @if (form.controls.username.touched &amp;&amp; form.controls.username.invalid) {
+      &lt;small class="p-error block mt-1" data-testid="email-error"&gt;A valid email is required&lt;/small&gt;
+    }
+  &lt;/div&gt;
+  &lt;!-- password field omitted --&gt;
+  &lt;p-button type="submit" label="Login" [fluid]="true" [disabled]="form.invalid" [loading]="submitting()" /&gt;
+&lt;/form&gt;</code></pre></figure>
+<p>A real <code>&lt;form&gt;</code> with a submit button means pressing Enter works, which it didn't before. And the <code>&lt;label for="email"&gt;</code> wiring is what lets the tests in <a href="13-angular-testing.html">Chapter 13</a> say <code>getByLabel('Email')</code>.</p>
+
+<h2 id="interceptor-guard">The functional interceptor and guard</h2>
+<h3>The interceptor, and the bug it fixed</h3>
+<p>Here's the old class-based interceptor. Look closely at the <code>clone</code> call.</p>
+<figure class="code"><figcaption>main branch: services/interceptor/http-interceptor.service.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">intercept(req: HttpRequest&lt;any&gt;, next: HttpHandler): Observable&lt;HttpEvent&lt;any&gt;&gt; {
+  const storedUser = localStorage.getItem('user');
+  if (storedUser) {
+    const authResponse: AuthenticationResponse = JSON.parse(storedUser);
+    const token = authResponse.token;
+    if (token) {
+      const authReq = req.clone({
+        headers: new HttpHeaders({
+          Authorization: 'Bearer ' + token
+        })
+      });
+      return next.handle(authReq);
+    }
+  }
+  return next.handle(req);
+}</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: <code>headers: new HttpHeaders(...)</code> throws away every other header</p>
+  <p><code>clone({ headers })</code> <em>replaces</em> the header set. So any request that set its own headers (a <code>Content-Type</code>, an <code>X-Trace</code> id, an <code>Accept</code>) lost them the moment you were logged in. It never bit this app because Angular adds <code>Content-Type: application/json</code> later, when it serialises the body, but it's a landmine. <code>setHeaders</code> merges instead.</p>
+</div>
+<figure class="code"><figcaption>frontend/angular/src/app/services/interceptor/auth.interceptor.ts</figcaption>
+<pre><code class="language-typescript">import { HttpInterceptorFn } from '@angular/common/http';
+import { getStoredToken } from '../auth-storage';
+
+/**
+ * Functional interceptor: attaches `Authorization: Bearer &lt;token&gt;` to every outgoing
+ * request (customer API on :8080 and notification API on :8081) when a token is stored.
+ */
+export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  if (!token) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre></figure>
+<p>It's a function, registered with <code>provideHttpClient(withInterceptors([authInterceptor]))</code>. No class, no <code>HTTP_INTERCEPTORS</code> multi-provider token, and the order in the array is the order they run. The localStorage parsing moved into a small shared helper, so the guard and the header bar read the user the same way:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/auth-storage.ts</figcaption>
+<pre><code class="language-typescript">/** localStorage key the whole AuthenticationResponse ({ token, customerDTO }) is stored under. */
+export const USER_STORAGE_KEY = 'user';
+
+export function storeAuthenticatedUser(response: AuthenticationResponse): void {
+  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(response));
+}
+
+export function getStoredUser(): AuthenticationResponse | null {
+  const stored = localStorage.getItem(USER_STORAGE_KEY);
+  if (!stored) {
+    return null;
+  }
+  try {
+    return JSON.parse(stored) as AuthenticationResponse;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredToken(): string | undefined {
+  return getStoredUser()?.token;
+}</code></pre></figure>
+<p>The storage format didn't change (the whole response JSON under the key <code>user</code>), so people already logged in on the old version stay logged in. The <code>try/catch</code> means a corrupted value logs you out instead of crashing every request.</p>
+
+<div class="callout theory">
+  <p class="t">Pattern: interceptors are a Chain of Responsibility</p>
+  <p>Each interceptor gets the request and a <code>next</code> handler. It can change the request, short-circuit with its own response, or pass it on, and it sees the response on the way back. Stack several (auth, logging, retry, error toasts) and each one does one job without knowing about the others. It's the same pattern as Spring Security's filter chain from the backend chapters, and as our own <code>JWTAuthenticationFilter</code>. The one interesting consequence: our interceptor attaches the token to <em>every</em> request, including the one to the notification service on :8081, which is exactly what the Activity page needs.</p>
+</div>
+
+<h3>The guard, without @auth0/angular-jwt</h3>
+<p>The old guard was a class implementing <code>CanActivate</code> that used <code>JwtHelperService</code> from <code>@auth0/angular-jwt</code>, called <code>router.navigate(['login'])</code> itself and returned <code>false</code>. The library's peer dependencies stop at old Angular versions, and we only used one method of it, so it went.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/guard/access.guard.ts</figcaption>
+<pre><code class="language-typescript">import { inject } from '@angular/core';
+import { CanActivateFn, Router } from '@angular/router';
+import { jwtDecode } from 'jwt-decode';
+import { getStoredToken } from '../auth-storage';
+
+/** True when the JWT cannot be decoded or its `exp` claim (seconds since epoch) is in the past. */
+export function isTokenExpired(token: string, now: number = Date.now()): boolean {
+  try {
+    const { exp } = jwtDecode(token);
+    // Same semantics as @auth0/angular-jwt: a token without `exp` never expires.
+    return exp !== undefined &amp;&amp; exp * 1000 &lt;= now;
+  } catch {
+    return true;
+  }
+}
+
+/** Functional guard: lets the user in with a valid, non-expired token; otherwise redirects to /login. */
+export const accessGuard: CanActivateFn = () =&gt; {
+  const router = inject(Router);
+  const token = getStoredToken();
+  if (token &amp;&amp; !isTokenExpired(token)) {
+    return true;
+  }
+  return router.createUrlTree(['login']);
+};</code></pre></figure>
+<p>Three details worth stealing for your own code:</p>
+<ol>
+  <li><strong>Return a <code>UrlTree</code>, don't navigate.</strong> Returning <code>router.createUrlTree(['login'])</code> tells the router "cancel this navigation and go there instead" as one atomic decision. Calling <code>navigate()</code> inside a guard starts a <em>second</em> navigation while the first is still being decided, which is how you get flicker and double history entries.</li>
+  <li><strong>Inject the clock.</strong> <code>isTokenExpired(token, now = Date.now())</code> takes the time as a parameter with a default. Production code never passes it; tests pass a fixed instant and never need fake timers.</li>
+  <li><strong>Keep the old semantics on purpose.</strong> <code>exp * 1000</code> because JWT <code>exp</code> is in <em>seconds</em> and <code>Date.now()</code> is milliseconds (forget that and every token looks like it expired in 1970). And "no exp means never expires" matches what <code>angular-jwt</code> did, so behaviour didn't change under our feet.</li>
+</ol>
+<div class="callout theory">
+  <p class="t">Theory: a client-side guard is UX, not security</p>
+  <p><code>jwt-decode</code> only base64-decodes the payload. It doesn't verify the signature, and it can't: the secret lives on the server. Anyone can hand-craft a token that passes this guard. That's fine, because the guard's job is to avoid showing a broken page to someone whose session expired. The <em>security</em> boundary is the backend's <code>JWTAuthenticationFilter</code>, which verifies the signature on every request. That split is the Guard pattern as used in front ends: a cheap check at the door, the real lock on the vault.</p>
+</div>
+
+<h2 id="primeng">PrimeNG 15 → 22: renames, theming and a licence</h2>
+<p>PrimeNG changed more than Angular did. Most of our template diff is here.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>PrimeNG 15</th><th>PrimeNG 22</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td><code>SidebarModule</code>, <code>&lt;p-sidebar styleClass="p-sidebar-lg"&gt;</code></td><td><code>DrawerModule</code>, <code>&lt;p-drawer [style]="{ width: '32rem' }" header="…"&gt;</code></td><td>Renamed in v18; size classes are gone</td></tr>
+    <tr><td>native <code>&lt;select class="p-dropdown"&gt;</code></td><td><code>SelectModule</code>, <code>&lt;p-select [options] optionLabel optionValue inputId&gt;</code></td><td>Dropdown became Select in v18</td></tr>
+    <tr><td><code>&lt;button pButton label="Login" icon="pi pi-plus" class="p-button-success p-button-outlined"&gt;</code></td><td><code>&lt;p-button label="Login" icon="pi pi-plus" severity="success" [outlined]="true" (onClick)="…"&gt;</code></td><td>In v22 the <code>pButton</code> directive has no <code>label</code>/<code>icon</code> inputs. Modifier classes became inputs: <code>severity</code>, <code>outlined</code>, <code>rounded</code>, <code>text</code>, <code>link</code>, <code>fluid</code></td></tr>
+    <tr><td><code>&lt;p-message [text]="errorMsg"&gt;</code></td><td><code>&lt;p-message severity="error"&gt;{{ errorMsg() }}&lt;/p-message&gt;</code></td><td>Content projection instead of a text input</td></tr>
+    <tr><td><code>&lt;ng-template pTemplate="header"&gt;</code></td><td><code>&lt;ng-template #header&gt;</code></td><td>Template reference names. Card: <code>#header #title #subtitle #content #footer</code>. Timeline: <code>#content #opposite #marker</code></td></tr>
+    <tr><td><code>&lt;p-confirmDialog&gt;</code>, <code>&lt;p-progressSpinner&gt;</code></td><td><code>&lt;p-confirm-dialog&gt;</code>, <code>&lt;p-progress-spinner&gt;</code></td><td>Kebab-case selectors</td></tr>
+    <tr><td><code>styleClass="mr-2"</code></td><td><code>class="mr-2"</code> on the host</td><td><code>styleClass</code> was removed from many components</td></tr>
+    <tr><td>theme CSS files in <code>angular.json</code></td><td><code>providePrimeNG({ theme: { preset } })</code></td><td>Styled mode: <code>--p-*</code> CSS variables injected at runtime</td></tr>
+    <tr><td><code>BrowserAnimationsModule</code>, <code>PrimeNGConfig</code></td><td>not needed, <code>providePrimeNG()</code></td><td>Animations are CSS now</td></tr>
+  </tbody>
+</table>
+</div>
+<div class="callout warn">
+  <p class="t">Gotcha: pButton compiles, then renders an empty button</p>
+  <p>If you keep <code>&lt;button pButton label="Login"&gt;</code> in v22, it compiles happily: a static <code>label</code> attribute is just an HTML attribute now that the directive has no input by that name. But nothing renders it, so you get an empty button. If you want a native <code>&lt;button&gt;</code>, put the text inside it (or use <code>pButtonLabel</code>/<code>pButtonIcon</code> children). We switched to <code>&lt;p-button&gt;</code> everywhere and wired clicks with <code>(onClick)</code>.</p>
+</div>
+
+<h3>Theming with design tokens: the Aura preset</h3>
+<p>The old setup shipped a giant precompiled CSS file per theme (<code>lara-light-blue/theme.css</code>). PrimeNG 22 uses design tokens: a preset is a JavaScript object of named values (<code>primary.500</code>, <code>surface.200</code>, <code>border.radius.md</code>), and PrimeNG turns them into CSS variables at runtime. Aura is the default preset, but its primary colour is emerald, and our UI was blue. So we derive a preset that points the primary palette at the blue scale:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/theme.ts</figcaption>
+<pre><code class="language-typescript">import { definePreset } from '@primeuix/themes';
+import Aura from '@primeuix/themes/aura';
+
+/**
+ * Aura ships with an emerald primary colour. The course UI used the blue "lara-light-blue"
+ * theme, so we derive a preset that swaps the primary palette to blue via design tokens.
+ */
+export const AppPreset = definePreset(Aura, {
+  semantic: {
+    primary: {
+      50: '{blue.50}',
+      100: '{blue.100}',
+      200: '{blue.200}',
+      300: '{blue.300}',
+      400: '{blue.400}',
+      500: '{blue.500}',
+      600: '{blue.600}',
+      700: '{blue.700}',
+      800: '{blue.800}',
+      900: '{blue.900}',
+      950: '{blue.950}'
+    }
+  }
+});</code></pre></figure>
+<p>The token layers are <em>primitive</em> (the raw palette: <code>blue.500</code>), <em>semantic</em> (meaning: <code>primary</code>, <code>surface</code>) and <em>component</em> (per-component overrides). We changed one semantic mapping, and every button, focus ring and badge followed. That's the power of tokens.</p>
+
+<h3>The primeflex variable trick</h3>
+<p>We kept primeflex 3 for layout utilities (<code>flex</code>, <code>gap-5</code>, <code>col-2</code>), because v4 removed most of them. After the upgrade, though, the side menu's border suddenly turned black. Why? primeflex 3's colour classes like <code>border-gray-200</code> read CSS variables called <code>--gray-200</code>. The old PrimeNG theme files defined those. The new token themes define <code>--p-surface-200</code> instead. So <code>var(--gray-200)</code> was undefined, and the border fell back to <code>currentColor</code>. The fix is a tiny bridge:</p>
+<figure class="code"><figcaption>frontend/angular/src/styles.scss (trimmed)</figcaption>
+<pre><code class="language-scss">/*
+ * primeflex 3 colour utilities (text-gray-600, border-gray-200, ...) read --gray-* variables
+ * that the old PrimeNG CSS themes used to define. The new styled-mode themes (@primeuix/themes)
+ * expose --p-surface-* instead, so we bridge them here.
+ */
+:root {
+  --gray-50: var(--p-surface-50);
+  --gray-100: var(--p-surface-100);
+  --gray-200: var(--p-surface-200);
+  /* ... 300 to 800 ... */
+  --gray-900: var(--p-surface-900);
+  --primary-color: var(--p-primary-color);
+  --surface-border: var(--p-content-border-color);
+  --border-radius: var(--p-border-radius-md);
+}</code></pre></figure>
+<p>A bonus: since the bridge points at tokens, if you ever turn on dark mode (we set <code>darkModeSelector: false</code> to keep the original light design), the grey utilities follow automatically. The longer-term route PrimeTek recommends is Tailwind with <code>tailwindcss-primeui</code>, but that's a much bigger change than this upgrade needed.</p>
+
+<h3>The "Invalid PrimeUI License" badge: what's going on</h3>
+<p>Run the app and you'll see a small red <strong>Invalid PrimeUI License</strong> badge in the bottom-right corner, and this in the console:</p>
+<figure class="code"><figcaption>Browser console (also printed by Playwright's web server)</figcaption>
+<pre><code class="language-bash">[PrimeUI] PrimeUI license is not configured.</code></pre></figure>
+<p>Let me be straight about it, because it surprised us too. Starting with v22, PrimeNG depends on <code>@primeui/license-manager</code> and is published under the <em>PrimeUI License</em>. When we upgraded, its LICENSE.md described a free <strong>Community License</strong> for individuals, students, non-profits and small organisations (under $1M revenue and fewer than five developers), and a paid Commercial License for everyone else. Licence terms change, so read the current ones at primeui.dev/licenses before you rely on my summary.</p>
+<p>What the badge does and doesn't do: it has <code>pointer-events: none</code>, so it never blocks a click, and the app works fully without a key. Our tests pass with it on screen. If you have a key (the Community one is free for this course's audience), paste it into the environment file and <code>app.config.ts</code> passes it on:</p>
+<figure class="code"><figcaption>frontend/angular/src/environments/environment.ts (and environment.development.ts)</figcaption>
+<pre><code class="language-typescript">export const environment = {
+  api: {
+    baseUrl: 'http://localhost:8080',
+    authUrl: 'api/v1/auth/login',
+    customerUrl: 'api/v1/customers'
+  },
+  notificationApiUrl: 'http://localhost:8081',
+  // PrimeNG 22+ is licensed (free Community License for individuals/students/small orgs).
+  // Paste your key here to hide the "Invalid PrimeUI License" banner. See https://primeui.dev/licenses
+  primeNgLicenseKey: ''
+};</code></pre></figure>
+<div class="callout human">
+  <p class="t">The alternative I'd seriously consider at work</p>
+  <p>PrimeNG 21 has no licence manager, but it only supports Angular 21. Angular 21 + PrimeNG 21 is a perfectly modern stack: standalone, signals, zoneless, Vitest, all of it. Angular 21 also runs on older Node (<code>^20.19 || ^22.12 || &gt;=24</code>). Everything in this chapter applies to it almost word for word. We stayed on 22 because the brief was "latest everything". If your company can't take on a commercial licence, pin 21 and plan the next step consciously, rather than discovering the badge in a demo.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">After the upgrade, <code>class="border-right-1 border-gray-200"</code> draws a black border instead of a light grey one. What's the cause?</p>
+  <div class="opts">
+    <button data-k="a" type="button">primeflex 3 isn't compatible with Angular 22</button>
+    <button data-k="b" type="button">The Aura preset overrides all borders to black</button>
+    <button data-k="c" type="button">primeflex reads <code>--gray-200</code>, which the old theme CSS defined and the new token themes don't</button>
+  </div>
+  <p class="explain">Exactly. The utility class is fine; the variable it reads is undefined, so the colour falls back to the text colour. Mapping <code>--gray-*</code> to <code>--p-surface-*</code> in <code>styles.scss</code> fixes it.</p>
+</div>
+
+<h2 id="activity">Build it: the Activity page, step by step</h2>
+<p>Time to build something new. In Chapters <a href="07-kafka-outbox.html">7</a> and <a href="08-notification-service.html">8</a> the notification-service started consuming <code>customer.events</code> from Kafka and storing a notification for each one. It exposes them at <code>GET /api/v1/notifications</code> on port 8081, protected by the same JWT. The Activity page shows them on a timeline, newest first. If you did <a href="10-react.html">Chapter 10</a>, you built the same page in React; it's a fun comparison.</p>
+
+<ol class="steps">
+<li><h4>Point the app at the notification service</h4>
+<p>Add <code>notificationApiUrl: 'http://localhost:8081'</code> to the environment files (you saw it above). The production file has a placeholder, <code>https://notification-api.amigoscode.dev</code>, which you'll replace with wherever you deploy the service.</p></li>
+
+<li><h4>Model the response</h4>
+<p>Spring Data endpoints often return a <code>Page</code>, and some return a plain array. We type both:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/models/notification.ts</figcaption>
+<pre><code class="language-typescript">/**
+ * Values of notification-service's NotificationType enum - what GET /api/v1/notifications
+ * returns in `type` (see contracts/notification-response.example.json). These are NOT the
+ * Kafka event types (CUSTOMER_REGISTERED/...); the service translates those.
+ */
+export type NotificationType = 'WELCOME' | 'PROFILE_UPDATED' | 'GOODBYE';
+
+export interface Notification {
+  id: number;
+  eventId: string;
+  customerId: number;
+  recipientEmail: string;
+  recipientName: string;
+  type: NotificationType;
+  subject: string;
+  message: string;
+  sentAt: string;
+}
+
+/** Minimal shape of a Spring Data `Page&lt;T&gt;` response. */
+export interface Page&lt;T&gt; {
+  content: T[];
+  totalElements?: number;
+  number?: number;
+  size?: number;
+}</code></pre></figure></li>
+
+<li><h4>Write a service that hides the HTTP details</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/services/notification/notification.service.ts</figcaption>
+<pre><code class="language-typescript">import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable, map } from 'rxjs';
+import { Notification, Page } from '../../models/notification';
+import { environment } from '../../../environments/environment';
+
+@Injectable({ providedIn: 'root' })
+export class NotificationService {
+  private readonly http = inject(HttpClient);
+  private readonly url = `${environment.notificationApiUrl}/api/v1/notifications`;
+
+  /** Accepts either a plain JSON array or a Spring `Page` ({ content: [...] }). */
+  findAll(): Observable&lt;Notification[]&gt; {
+    return this.http
+      .get&lt;Notification[] | Page&lt;Notification&gt;&gt;(this.url)
+      .pipe(map(body =&gt; (Array.isArray(body) ? body : body?.content ?? [])));
+  }
+}</code></pre></figure>
+<p>This is a <strong>Facade</strong>: the component calls <code>findAll()</code> and gets <code>Notification[]</code>. It doesn't know the URL, the port, the response shape, or that there's a token involved (the interceptor adds it). If the backend switches from an array to a <code>Page</code>, one line changes here and no component notices. <code>CustomerService</code> and <code>AuthenticationService</code> are facades in the same way.</p></li>
+
+<li><h4>Add a guarded, lazy route and a menu entry</h4>
+<p>You saw the route already: <code>path: 'activity'</code>, <code>canActivate: [accessGuard]</code>, <code>loadComponent</code>. The menu gets an entry:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-bar/menu-bar.component.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">readonly menu: MenuItem[] = [
+  { label: 'Home', icon: 'pi pi-home' },
+  { label: 'Customers', icon: 'pi pi-users', routerLink: '/customers' },
+  { label: 'Activity', icon: 'pi pi-bell', routerLink: '/activity' },
+  { label: 'Settings', icon: 'pi pi-cog' }
+];</code></pre></figure>
+<p>The menu item template renders a real <code>&lt;a [routerLink] routerLinkActive="active"&gt;</code> for entries with a link (the old one used clickable divs). Real links mean middle-click works, screen readers announce them as links, and Playwright can find them with <code>getByRole('link', { name: 'Activity' })</code>. Home and Settings are still placeholders, as they were in the original app.</p></li>
+
+<li><h4>Extract the page shell</h4>
+<p>Customers and Activity both need the side menu and header. Rather than copy that markup, a small layout component projects the page content into the middle:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/page-layout/page-layout.component.ts (trimmed: styles omitted)</figcaption>
+<pre><code class="language-typescript">/** Shared dashboard shell (side menu + header) used by every authenticated page. */
+@Component({
+  selector: 'app-page-layout',
+  imports: [MenuBarComponent, HeaderBarComponent],
+  template: `
+    &lt;div class="flex align-items-stretch" style="min-height: 100vh;"&gt;
+      &lt;nav class="flex flex-column align-items-stretch border-right-1 col-2 border-gray-200"&gt;
+        &lt;app-menu-bar /&gt;
+      &lt;/nav&gt;
+      &lt;div class="flex flex-column flex-grow-1"&gt;
+        &lt;app-header-bar /&gt;
+        &lt;main class="main-container p-3 flex-grow-1"&gt;
+          &lt;ng-content /&gt;
+        &lt;/main&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+  `
+})
+export class PageLayoutComponent {}</code></pre></figure></li>
+
+<li><h4>The component: three signals and a computed</h4>
+<p>Every async screen has the same states: loading, error, empty, data. Model them explicitly and the template almost writes itself.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.ts (trimmed: imports omitted)</figcaption>
+<pre><code class="language-typescript">interface TypeMeta {
+  label: string;
+  icon: string;
+  color: string;
+  severity: 'success' | 'info' | 'danger';
+}
+
+// Keyed by the notification-service's NotificationType (the REST contract), not the Kafka event type.
+export const TYPE_META: Record&lt;NotificationType, TypeMeta&gt; = {
+  WELCOME: { label: 'Registered', icon: 'pi pi-user-plus', color: '#22c55e', severity: 'success' },
+  PROFILE_UPDATED: { label: 'Updated', icon: 'pi pi-pencil', color: '#3b82f6', severity: 'info' },
+  GOODBYE: { label: 'Deleted', icon: 'pi pi-trash', color: '#ef4444', severity: 'danger' }
+};
+
+@Component({
+  selector: 'app-activity',
+  imports: [
+    DatePipe, TimelineModule, CardModule, TagModule, ButtonModule, MessageModule, ProgressSpinnerModule,
+    PageLayoutComponent
+  ],
+  templateUrl: './activity.component.html',
+  styleUrl: './activity.component.scss'
+})
+export class ActivityComponent implements OnInit {
+  private readonly notificationService = inject(NotificationService);
+
+  readonly notifications = signal&lt;Notification[]&gt;([]);
+  readonly loading = signal(false);
+  readonly error = signal&lt;string | null&gt;(null);
+
+  /** Newest first. */
+  readonly timeline = computed(() =&gt;
+    [...this.notifications()].sort((a, b) =&gt; Date.parse(b.sentAt) - Date.parse(a.sentAt))
+  );
+
+  ngOnInit(): void {
+    this.load();
+  }
+
+  load(): void {
+    this.loading.set(true);
+    this.error.set(null);
+    this.notificationService.findAll().subscribe({
+      next: notifications =&gt; {
+        this.notifications.set(notifications);
+        this.loading.set(false);
+      },
+      error: (err: HttpErrorResponse) =&gt; {
+        this.loading.set(false);
+        this.error.set(`Could not load activity (${err.status || 'network error'})`);
+      }
+    });
+  }
+
+  meta(type: NotificationType): TypeMeta {
+    return TYPE_META[type] ?? { label: type, icon: 'pi pi-envelope', color: '#64748b', severity: 'info' };
+  }
+}</code></pre></figure>
+<p>Two small things. <code>[...this.notifications()].sort(...)</code> copies before sorting, because <code>sort</code> mutates, and mutating a signal's value in place means the signal never sees a "new" value. And <code>Record&lt;NotificationType, TypeMeta&gt;</code> makes TypeScript complain if someone adds a fourth notification type and forgets its colour; the <code>??</code> fallback covers types the backend adds before the frontend catches up. <code>err.status || 'network error'</code> handles status 0, which is what you get when the service is down or CORS blocks the call.</p>
+<div class="callout warn">
+  <p class="t">The bug the E2E suite caught</p>
+  <p><code>Record&lt;NotificationType, TypeMeta&gt;</code> only protects you if <code>NotificationType</code> is right. The first version said <code>'CUSTOMER_REGISTERED' | 'CUSTOMER_UPDATED' | 'CUSTOMER_DELETED'</code>: the <em>Kafka event</em> types. But <code>GET /api/v1/notifications</code> returns the notification-service's own enum, <code>WELCOME</code> / <code>PROFILE_UPDATED</code> / <code>GOODBYE</code>. TypeScript can't see across HTTP, so it compiled fine, and every item fell back to the grey envelope with the raw type as its label.</p>
+  <p>The specs mocked the API with the same wrong values, the React tests did too, and the notification-service tests asserted <code>WELCOME</code>. The mocks on each side agreed with themselves but not with each other. The full-stack suite (<a href="14-e2e-fullstack.html">chapter 14</a>) ran the real services together and caught it. The fix: the frontends adapt to the API, and the Angular and React unit tests now share one fixture, <code>contracts/notification-response.example.json</code>, written from <code>NotificationResponse</code> and the enum. The next step is a consumer-driven contract test (Pact, Spring Cloud Contract) that checks that fixture against the real service.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>activity.component.ts</code>; <kbd>g</kbd><kbd>d</kbd> on <code>findAll</code> opens <code>notification.service.ts</code>, and <kbd>g</kbd><kbd>d</kbd> on <code>Notification</code> there opens <code>models/notification.ts</code></li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> on <code>GOODBYE</code> in <code>TYPE_META</code>: both frontends, the contract fixture and the backend enum, in one list</li>
+  <li><kbd>K</kbd> on <code>timeline</code> shows its type, a <code>Signal&lt;Notification[]&gt;</code> computed from <code>notifications</code></li>
+  <li><kbd>Ctrl</kbd>+<kbd>o</kbd> / <kbd>Ctrl</kbd>+<kbd>i</kbd> walk back and forward along the jumps you just made</li>
+</ul></div>
+</li>
+
+<li><h4>The template: four states and a PrimeNG Timeline</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.html</figcaption>
+<pre><code class="language-markup">&lt;app-page-layout&gt;
+  &lt;div class="flex align-items-center justify-content-between mb-3"&gt;
+    &lt;h2 class="m-0"&gt;Activity&lt;/h2&gt;
+    &lt;p-button icon="pi pi-refresh" label="Refresh" severity="secondary" [outlined]="true"
+              [loading]="loading()" (onClick)="load()" /&gt;
+  &lt;/div&gt;
+
+  @if (error(); as message) {
+    &lt;p-message severity="error" class="mb-3 block" data-testid="activity-error"&gt;{{ message }}&lt;/p-message&gt;
+  }
+
+  @if (loading() &amp;&amp; timeline().length === 0) {
+    &lt;div class="flex justify-content-center mt-6"&gt;
+      &lt;p-progress-spinner ariaLabel="Loading activity" /&gt;
+    &lt;/div&gt;
+  } @else if (!error() &amp;&amp; timeline().length === 0) {
+    &lt;p class="text-gray-600" data-testid="activity-empty"&gt;No activity yet.&lt;/p&gt;
+  } @else {
+    &lt;p-timeline [value]="timeline()" align="alternate" class="activity-timeline"&gt;
+      &lt;ng-template #marker let-event&gt;
+        &lt;span class="marker" [style.background-color]="meta(event.type).color"&gt;
+          &lt;i [class]="meta(event.type).icon"&gt;&lt;/i&gt;
+        &lt;/span&gt;
+      &lt;/ng-template&gt;
+      &lt;ng-template #opposite let-event&gt;
+        &lt;small class="text-gray-600"&gt;{{ event.sentAt | date: 'medium' }}&lt;/small&gt;
+      &lt;/ng-template&gt;
+      &lt;ng-template #content let-event&gt;
+        &lt;p-card class="mb-4 block" data-testid="notification-item" [attr.data-type]="event.type"&gt;
+          &lt;div class="notification-body"&gt;
+          &lt;div class="flex align-items-center gap-2 mb-2"&gt;
+            &lt;p-tag [value]="meta(event.type).label" [severity]="meta(event.type).severity" /&gt;
+            &lt;strong&gt;{{ event.subject }}&lt;/strong&gt;
+          &lt;/div&gt;
+          &lt;p class="mt-0 mb-2"&gt;{{ event.message }}&lt;/p&gt;
+          &lt;small class="text-gray-600"&gt;To {{ event.recipientName }} &amp;lt;{{ event.recipientEmail }}&amp;gt;&lt;/small&gt;
+          &lt;/div&gt;
+        &lt;/p-card&gt;
+      &lt;/ng-template&gt;
+    &lt;/p-timeline&gt;
+  }
+&lt;/app-page-layout&gt;</code></pre></figure>
+<p>Walk through the states. The spinner only shows while loading <em>and</em> empty, so pressing Refresh on a full timeline doesn't blank it out (the button shows its own spinner via <code>[loading]</code>). The empty message only shows if there's no error. The Timeline gets three templates by reference name: <code>#marker</code> for the coloured dot, <code>#opposite</code> for the date on the other side, <code>#content</code> for the card. <code>let-event</code> binds each item. The <code>data-testid</code> attributes are for <a href="13-angular-testing.html">Chapter 13</a>, where no accessible role fits ("a notification card" isn't a role).</p>
+<div class="callout warn">
+  <p class="t">Gotcha: alternate timelines right-align your cards</p>
+  <p><code>align="alternate"</code> puts every other item on the right and right-aligns its text, which looks odd inside a card. The <code>.notification-body { text-align: left; }</code> rule in <code>activity.component.scss</code> keeps the card content readable.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>activity.component.ts</code>, <kbd>Space</kbd><kbd>-</kbd> then <kbd>g</kbd><kbd>f</kbd> on the <code>templateUrl</code> path: <code>.ts</code> on top, <code>.html</code> below, <kbd>Ctrl</kbd>+<kbd>j</kbd> / <kbd>Ctrl</kbd>+<kbd>k</kbd> between them</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>meta</code> in <code>meta(event.type)</code> jumps to the method in the component</li>
+  <li><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> on the <code>&lt;p-message&gt;</code> line wraps it in <code>&lt;!-- --&gt;</code>; <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> again restores it</li>
+  <li>For the checkpoint below: <kbd>Space</kbd><kbd>|</kbd>, <code>:term</code>, <code>cd frontend/angular &amp;&amp; npm start</code>, and <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> between code and server</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: see it with real events</p>
+  <p>Start the stack (<a href="01-setup.html">Chapter 1</a> has the one-command version: Postgres, Kafka, the API on 8080, the notification-service on 8081), then the Angular app with <code>npm start</code>. Log in, register a customer in another tab or update one on the Customers page, then open Activity and press Refresh. You should see a green "Registered" or blue "Updated" card at the top with a timestamp opposite it. Stop the notification-service and press Refresh again: the red message should say <code>Could not load activity (network error)</code>, and the old items stay on screen.</p>
+</div>
+
+<div class="mission">
+  <p class="t">Filter the timeline by type</p>
+  <p>Add a row of buttons above the timeline: <strong>All</strong>, <strong>Registered</strong>, <strong>Updated</strong>, <strong>Deleted</strong>. Clicking one shows only that type; the active button is filled, the others outlined. Do it with one new <code>signal</code> and one new <code>computed</code>, no subscriptions. Then add a unit test (peek at <a href="13-angular-testing.html">Chapter 13</a> for the shape of <code>activity.component.spec.ts</code>).</p>
+  <details><summary>Hint</summary>
+    <p>Keep <code>timeline</code> as it is and add <code>filter = signal&lt;NotificationType | null&gt;(null)</code>. A second computed, <code>visible</code>, reads both <code>filter()</code> and <code>timeline()</code>. Bind the Timeline to <code>visible()</code>. You can loop over <code>Object.keys(TYPE_META)</code> to build the buttons and reuse <code>meta(type)</code> for labels and colours. A <code>(onClick)="filter.set(type)"</code> is all the wiring you need.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-typescript">// activity.component.ts: add inside the class
+/** null = show everything. */
+readonly filter = signal&lt;NotificationType | null&gt;(null);
+readonly types = Object.keys(TYPE_META) as NotificationType[];
+
+/** Derived from two signals: re-computes when either the data or the filter changes. */
+readonly visible = computed(() =&gt; {
+  const type = this.filter();
+  return type ? this.timeline().filter(n =&gt; n.type === type) : this.timeline();
+});</code></pre>
+<pre><code class="language-markup">&lt;!-- activity.component.html: above the error message --&gt;
+&lt;div class="flex gap-2 mb-3" role="group" aria-label="Filter by type"&gt;
+  &lt;p-button label="All" size="small" [outlined]="filter() !== null" (onClick)="filter.set(null)" /&gt;
+  @for (type of types; track type) {
+    &lt;p-button [label]="meta(type).label" size="small" [severity]="meta(type).severity"
+              [outlined]="filter() !== type" (onClick)="filter.set(type)" /&gt;
+  }
+&lt;/div&gt;
+
+&lt;!-- and on the timeline: --&gt;
+&lt;p-timeline [value]="visible()" align="alternate" class="activity-timeline"&gt;</code></pre>
+<pre><code class="language-typescript">// activity.component.spec.ts: a new describe block (reuses URL and notifications from the file)
+describe('ActivityComponent filter (mission)', () =&gt; {
+  it('shows only the chosen type and back to all', async () =&gt; {
+    TestBed.configureTestingModule({
+      imports: [ActivityComponent],
+      providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()]
+    });
+    const httpMock = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(ActivityComponent);
+    const el: HTMLElement = fixture.nativeElement;
+    await fixture.whenStable();
+    httpMock.expectOne(URL).flush(notifications);
+    await fixture.whenStable();
+
+    const button = (label: string) =&gt;
+      [...el.querySelectorAll('button')].find(b =&gt; b.textContent?.trim() === label)!;
+    const items = () =&gt; el.querySelectorAll('[data-testid="notification-item"]');
+
+    button('Updated').click();
+    await fixture.whenStable();
+    expect(items().length).toBe(1);
+    expect(items()[0].textContent).toContain('Profile updated');
+
+    button('All').click();
+    await fixture.whenStable();
+    expect(items().length).toBe(2);
+  });
+});</code></pre>
+    <p>I ran this solution against a copy of the project: the full suite went from 46 to 47 passing tests. Note the <code>trim() === label</code>: the cards also contain the word "Updated" (in their tags), so matching buttons exactly avoids clicking the wrong thing.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Angular 22 needs Node <code>^22.22.3 || ^24.15.0 || &gt;=26</code>. Pin it with <code>.nvmrc</code>, <code>engines</code> and CI.</li>
+  <li>In real projects, walk <code>ng update</code> one major at a time and run the optional modernisation schematics. We jumped directly because the app is small and we wrote tests as we went.</li>
+  <li><code>bootstrapApplication</code> + <code>app.config.ts</code> + <code>app.routes.ts</code> replace <code>AppModule</code>. Components import what they use; routes lazy-load with <code>loadComponent</code>.</li>
+  <li>Zoneless means Angular renders when signals, template events or <code>markForCheck</code> tell it to. A plain field set in <code>subscribe()</code> doesn't count.</li>
+  <li><code>signal</code> for state, <code>computed</code> for derived values, <code>effect</code> (with <code>untracked</code>) for syncing, <code>input()</code>/<code>output()</code> for component APIs.</li>
+  <li><code>@for</code> requires <code>track</code>: use a stable id.</li>
+  <li>Functional interceptor with <code>setHeaders</code> (merge, don't replace). Functional guard returning a <code>UrlTree</code>, with <code>jwt-decode</code> replacing <code>@auth0/angular-jwt</code>.</li>
+  <li>PrimeNG 22: Drawer, Select, <code>&lt;p-button&gt;</code>, <code>#header</code> templates, Aura tokens, a <code>--gray-*</code> bridge for primeflex, and a licence you should read.</li>
+</ul>
+<p>Next chapter, we prove all of this works, in jsdom with Vitest and in a real browser with Playwright.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

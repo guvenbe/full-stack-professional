@@ -1,46 +1,22 @@
-import React from 'react'
-import ReactDOM from 'react-dom/client'
-import Customer from './Customer.jsx'
-import {ChakraProvider, Text} from '@chakra-ui/react'
-import { createStandaloneToast } from '@chakra-ui/toast'
-import { createBrowserRouter, RouterProvider } from "react-router-dom";
-import Login from "./components/login/Login.jsx";
-import Signup from "./components/signup/Signup";
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+// react-router v8: RouterProvider comes from "react-router/dom" (it wires up react-dom's flushSync),
+// everything else from "react-router". The react-router-dom package no longer exists.
+import { createBrowserRouter } from "react-router";
+import { RouterProvider } from "react-router/dom";
+import { Provider } from "./components/ui/provider.jsx";
 import AuthProvider from "./components/context/AuthContext.jsx";
-import ProtectedRoute from "./components/shared/ProtectedRoute.jsx";
+import { routes } from "./routes.jsx";
 import './index.css'
-import Home from "./Home.jsx";
 
-const { ToastContainer } = createStandaloneToast();
+const router = createBrowserRouter(routes);
 
-const router = createBrowserRouter([
-    {
-        path: "/",
-        element: <Login />
-    },
-    {
-        path: "/signup",
-        element: <Signup />
-    },
-    {
-        path: "dashboard",
-        element: <ProtectedRoute><Home/></ProtectedRoute>
-    },
-    {
-        path: "dashboard/customers",
-        element: <ProtectedRoute><Customer /></ProtectedRoute>
-    }
-])
-
-ReactDOM
-    .createRoot(document.getElementById('root'))
-    .render(
-        <React.StrictMode>
-            <ChakraProvider>
-                <AuthProvider>
-                    <RouterProvider router={router} />
-                </AuthProvider>
-                <ToastContainer />
-            </ChakraProvider>
-        </React.StrictMode>,
-    )
+createRoot(document.getElementById('root')).render(
+    <StrictMode>
+        <Provider>
+            <AuthProvider>
+                <RouterProvider router={router} />
+            </AuthProvider>
+        </Provider>
+    </StrictMode>,
+)

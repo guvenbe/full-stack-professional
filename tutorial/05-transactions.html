@@ -1,0 +1,990 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 5: Transactions, for real · Full Stack Professional 2026</title>
+<meta name="claude:search" content="How database transactions really work in our customer API: ACID, isolation levels and their anomalies, PostgreSQL MVCC, and Spring's @Transactional proxy with rollback rules, propagation, readOnly and TransactionTemplate. Optimistic locking with a version column and HTTP 409, pessimistic locking with SELECT FOR UPDATE SKIP LOCKED, each proven by an integration test.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 5</p>
+    <h1>Transactions, for real</h1>
+    <p class="lede">By the end you'll know exactly what <code>@Transactional</code> does, what Postgres promises at each isolation level, and how our API keeps two people from silently overwriting each other. And you'll have a test that proves every one of those claims.</p>
+    <div class="meta"><span>~75 min</span><span>ACID</span><span>isolation</span><span>MVCC</span><span>@Transactional</span><span>optimistic locking</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A sign-up request enters the Spring transaction proxy, which opens transaction A. Inside it CustomerService inserts the customer row and the outbox row; both commit together. The audit row is written by AuditLogService in its own transaction B, which commits even if A rolls back.">
+      <defs><marker id="h5a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      <marker id="h5b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="40" width="90" height="60" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="140" y="14" width="250" height="210" rx="14" fill="rgb(255 255 255 / .2)" stroke-dasharray="7 5"/>
+        <rect x="160" y="62" width="210" height="44" rx="9" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="118" width="210" height="44" rx="9" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="160" y="250" width="210" height="60" rx="9" fill="rgb(255 255 255 / .35)"/>
+        <rect x="420" y="80" width="90" height="100" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M100 70H136" marker-end="url(#h5a)"/>
+        <path d="M265 224V246" stroke-dasharray="4 4" marker-end="url(#h5a)"/>
+        <path d="M390 120H416" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#h5b)"/>
+        <path d="M370 280C420 280 465 250 465 184" marker-end="url(#h5a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="55" y="66">POST</text><text x="55" y="86" font-size="12" font-weight="400" font-family="Inter,sans-serif">sign-up</text>
+        <text x="265" y="36">proxy: BEGIN … COMMIT (tx A)</text>
+        <text x="265" y="89">INSERT customer</text>
+        <text x="265" y="145">INSERT outbox_event</text>
+        <text x="265" y="274">AuditLogService</text>
+        <text x="265" y="294" font-size="12" font-weight="400" font-family="Inter,sans-serif">REQUIRES_NEW · tx B</text>
+        <text x="465" y="122">Postgres</text>
+        <text x="465" y="142" font-size="12" font-weight="400" font-family="Inter,sans-serif">all or</text>
+        <text x="465" y="158" font-size="12" font-weight="400" font-family="Inter,sans-serif">nothing</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+        <text x="265" y="196" text-anchor="middle">both rows commit, or neither does</text>
+        <text x="275" y="240">suspends A</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why a sign-up needs a transaction</h2>
+<p>Let's go back to Jamila signing up. In the story on the welcome page, one HTTP request ends up writing to three tables: <code>customer</code> gets her row, <code>outbox_event</code> gets a <code>CUSTOMER_REGISTERED</code> event for Kafka, and <code>audit_log</code> notes that somebody tried to register with her email.</p>
+<p>Now imagine there's no transaction. The customer <code>INSERT</code> succeeds, and then the outbox <code>INSERT</code> fails. Maybe the JSON was broken, maybe the connection dropped. Jamila has an account, but no event was ever stored. No welcome notification, no downstream system ever hears about her, and nothing in the logs tells you why. Flip it around and you get an event for a customer who doesn't exist. Both are the kind of bug you find three months later in a spreadsheet someone from finance sends you.</p>
+<p>A transaction is the database's promise that a group of statements is one thing: it either happens completely or not at all, and nobody sees it half-done. That promise has fine print, though, and the fine print is what this chapter is about. We'll go through it in three passes:</p>
+<ol>
+  <li><strong>The database side.</strong> ACID, isolation levels, the anomalies each level allows, and how Postgres actually implements all that (MVCC).</li>
+  <li><strong>The Spring side.</strong> What <code>@Transactional</code> really is (a proxy), when it rolls back, how propagation lets one method join or escape another's transaction, and when to drop down to a <code>TransactionTemplate</code>.</li>
+  <li><strong>Concurrency control.</strong> Two people edit the same customer at the same time. Optimistic locking with a version column, pessimistic locking with <code>SELECT … FOR UPDATE</code>, and the HTTP 409 the client sees.</li>
+</ol>
+<p>Every claim gets a test from <code>CustomerTransactionsIT</code> (or a sibling test) as proof. The integration tests run against a real Postgres 19 in Testcontainers, so these are Postgres's real rules, not something an in-memory database made up.</p>
+
+<div class="callout human">
+  <p class="t">How I think about transactions</p>
+  <p>I picture a transaction as a draft. You write as much as you like into the draft. Nobody else can read it. At the end you either publish the whole draft (COMMIT) or tear it up (ROLLBACK). Isolation levels are just the rules for what you're allowed to see of <em>other people's</em> published drafts while you're still writing yours.</p>
+</div>
+
+<h2 id="acid">ACID, explained with our sign-up</h2>
+<p>ACID is an acronym from 1983, and it still holds up. Here it is, with each letter tied to what happens when Jamila hits "Sign up".</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Letter</th><th>The promise</th><th>In our sign-up</th><th>Who keeps it</th></tr></thead>
+  <tbody>
+    <tr><td><b>A</b>tomicity</td><td>All statements in the transaction take effect, or none do.</td><td>The <code>customer</code> row and the <code>outbox_event</code> row commit together. If the outbox insert throws, the customer insert is undone too.</td><td>Postgres (rollback), triggered by Spring when an exception escapes <code>addCustomer</code></td></tr>
+    <tr><td><b>C</b>onsistency</td><td>A transaction takes the database from one valid state to another. Constraints are never violated at commit.</td><td><code>name TEXT NOT NULL</code>, the primary keys, the unique <code>profile_image_id</code>. A sign-up that breaks one of them is rejected as a whole.</td><td>Postgres constraints, plus <em>your</em> code for rules the schema can't express (like "email is unique", which we check in Java)</td></tr>
+    <tr><td><b>I</b>solation</td><td>Concurrent transactions don't see each other's uncommitted work, and (depending on the level) don't trip over each other's committed work either.</td><td>While Jamila's transaction is open, the relay can't see her outbox row. It shows up only after COMMIT, so the relay never ships an event for a sign-up that later rolls back.</td><td>Postgres MVCC (below)</td></tr>
+    <tr><td><b>D</b>urability</td><td>Once COMMIT returns, the data survives a crash.</td><td>When the API answers 201, the event is safely on disk, even if the app dies one millisecond later. The relay will find it after a restart.</td><td>Postgres write-ahead log (WAL), flushed before COMMIT returns</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Notice that the "C" is partly on you. Postgres enforces what's in the schema. Our <code>customer</code> table has no unique constraint on <code>email</code> (the original course never added one), so "email is unique" is only as strong as the <code>existsCustomerWithEmail</code> check in <code>CustomerService</code>. Two simultaneous sign-ups with the same email can both pass that check. That's a classic race, and it's your first mission idea for later: a <code>UNIQUE</code> constraint would close it for good.</p>
+
+<h2 id="isolation">Isolation levels and the anomalies they allow</h2>
+<p>Perfect isolation would mean every transaction behaves as if it ran alone, one after the other. That's called <em>serializable</em>, and it's expensive. So the SQL standard defines weaker levels, each described by which <em>anomalies</em> it still lets through. An anomaly is a weird result that couldn't happen if the transactions had really run one at a time.</p>
+<p>Learning these by name pays off: once you can say "that's a lost update", you know which tool fixes it. Here are the five you need, each as a timeline. Time flows left to right; T1 and T2 are two transactions running at the same time. I ran every one of these against the Postgres 19 playground from <a href="06-sql-workout.html">Chapter 6</a>, so the outcomes below are real.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Want to replay these timelines yourself? Each anomaly needs two live sessions, so open two terminals side by side: <code>:term</code>, then <kbd>Space</kbd><kbd>|</kbd> and <code>:term</code> again</li>
+  <li>Run <code>psql postgres://postgres:password@localhost:5444/gym</code> in each (the <a href="06-sql-workout.html">Chapter 6</a> playground); the left one is T1, the right one T2</li>
+  <li><kbd>Esc</kbd><kbd>Esc</kbd> drops you out of terminal-insert, <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> hops between T1 and T2, <kbd>i</kbd> to type again</li>
+  <li>Keep these two windows open: you'll want them for the lost update and write skew below</li>
+</ul></div>
+
+<h3>1. Dirty read</h3>
+<p>T1 reads data that T2 has written but not committed. If T2 then rolls back, T1 has acted on a value that never officially existed.</p>
+<figure class="diagram">
+<svg viewBox="0 0 660 190" role="img" aria-label="Dirty read timeline. T2 updates Lena's age to 80 without committing. T1 reads the row. T2 rolls back. Under a dirty read T1 would have seen 80, a value that never existed; Postgres shows T1 the committed 79.">
+  <defs><marker id="m5dr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">T1</text><text class="ttl" x="14" y="132">T2</text>
+  <path class="ln dash" d="M50 57H640"/><path class="ln dash" d="M50 127H640"/>
+  <rect class="box" x="70" y="110" width="150" height="34" rx="8"/><text class="lbl" x="145" y="132" text-anchor="middle">UPDATE age = 80</text>
+  <rect class="box hl" x="250" y="40" width="160" height="34" rx="8"/><text class="lbl" x="330" y="62" text-anchor="middle">SELECT age → 80 ?</text>
+  <rect class="box" x="440" y="110" width="120" height="34" rx="8"/><text class="lbl" x="500" y="132" text-anchor="middle">ROLLBACK</text>
+  <text class="sm" x="440" y="62">T1 used a value that never existed</text>
+  <path class="ln" d="M50 172H640" marker-end="url(#m5dr)"/><text class="sm" x="600" y="165">time</text>
+</svg>
+<figcaption>Postgres never allows this, at any level. Even if you ask for READ UNCOMMITTED, you get READ COMMITTED. In the playground, T1 read "Lena Tanaka" while T2 held an uncommitted rename.</figcaption>
+</figure>
+
+<h3>2. Non-repeatable read</h3>
+<p>T1 reads a row, T2 changes it and commits, T1 reads the same row again and gets a different answer. Same query, same transaction, two results.</p>
+<figure class="diagram">
+<svg viewBox="0 0 660 190" role="img" aria-label="Non-repeatable read timeline. T1 reads age 79. T2 updates the age to 80 and commits. T1 reads again and gets 80.">
+  <defs><marker id="m5nr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">T1</text><text class="ttl" x="14" y="132">T2</text>
+  <path class="ln dash" d="M50 57H640"/><path class="ln dash" d="M50 127H640"/>
+  <rect class="box" x="70" y="40" width="150" height="34" rx="8"/><text class="lbl" x="145" y="62" text-anchor="middle">SELECT age → 79</text>
+  <rect class="box" x="250" y="110" width="170" height="34" rx="8"/><text class="lbl" x="335" y="132" text-anchor="middle">UPDATE age+1, COMMIT</text>
+  <rect class="box hl" x="450" y="40" width="150" height="34" rx="8"/><text class="lbl" x="525" y="62" text-anchor="middle">SELECT age → 80</text>
+  <path class="ln" d="M50 172H640" marker-end="url(#m5nr)"/><text class="sm" x="600" y="165">time</text>
+</svg>
+<figcaption>Real run: under READ COMMITTED, T1's two reads returned 79 and then 80. Under REPEATABLE READ, both reads returned the same value, because T1 keeps looking at the snapshot it took at its first query.</figcaption>
+</figure>
+
+<h3>3. Phantom read</h3>
+<p>Like a non-repeatable read, but for a whole <em>set</em> of rows. T1 runs a query with a <code>WHERE</code> clause, T2 inserts a new row that matches and commits, T1 runs the query again and a "phantom" row has appeared.</p>
+<figure class="diagram">
+<svg viewBox="0 0 660 190" role="img" aria-label="Phantom read timeline. T1 counts unpublished outbox rows and gets 40. T2 inserts a new outbox row and commits. T1 counts again and gets 41.">
+  <defs><marker id="m5ph" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">T1</text><text class="ttl" x="14" y="132">T2</text>
+  <path class="ln dash" d="M50 57H640"/><path class="ln dash" d="M50 127H640"/>
+  <rect class="box" x="70" y="40" width="170" height="34" rx="8"/><text class="lbl" x="155" y="62" text-anchor="middle">count unpublished → 40</text>
+  <rect class="box" x="260" y="110" width="170" height="34" rx="8"/><text class="lbl" x="345" y="132" text-anchor="middle">INSERT outbox, COMMIT</text>
+  <rect class="box hl" x="450" y="40" width="170" height="34" rx="8"/><text class="lbl" x="535" y="62" text-anchor="middle">count unpublished → 41</text>
+  <path class="ln" d="M50 172H640" marker-end="url(#m5ph)"/><text class="sm" x="600" y="165">time</text>
+</svg>
+<figcaption>Real run under READ COMMITTED: 40, then 41. The SQL standard allows phantoms at REPEATABLE READ, but Postgres's REPEATABLE READ uses a snapshot, so it doesn't show them either: rerun at that level, both counts were 40.</figcaption>
+</figure>
+
+<h3>4. Lost update</h3>
+<p>This is the one that bites web apps. Both transactions read the same value, both compute a new value from it, both write. The second write silently overwrites the first, as if it never happened.</p>
+<figure class="diagram">
+<svg viewBox="0 0 660 190" role="img" aria-label="Lost update timeline. T1 reads age 40. T2 reads age 40. T2 writes 41 and commits. T1 writes 41 and commits. The final age is 41 although two increments happened.">
+  <defs><marker id="m5lu" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">T1</text><text class="ttl" x="14" y="132">T2</text>
+  <path class="ln dash" d="M50 57H640"/><path class="ln dash" d="M50 127H640"/>
+  <rect class="box" x="60" y="40" width="120" height="34" rx="8"/><text class="lbl" x="120" y="62" text-anchor="middle">read age → 40</text>
+  <rect class="box" x="195" y="110" width="120" height="34" rx="8"/><text class="lbl" x="255" y="132" text-anchor="middle">read age → 40</text>
+  <rect class="box" x="330" y="110" width="140" height="34" rx="8"/><text class="lbl" x="400" y="132" text-anchor="middle">write 41, COMMIT</text>
+  <rect class="box hl" x="485" y="40" width="140" height="34" rx="8"/><text class="lbl" x="555" y="62" text-anchor="middle">write 41, COMMIT</text>
+  <text class="sm" x="485" y="94">two +1s, final age 41</text>
+  <path class="ln" d="M50 172H640" marker-end="url(#m5lu)"/><text class="sm" x="600" y="165">time</text>
+</svg>
+<figcaption>Real run under READ COMMITTED with "read, add one in the app, write back": both transactions said UPDATE 1, the final age was 41. Under REPEATABLE READ, T1's write failed with <code>could not serialize access due to concurrent update</code>. With our version column it got <code>UPDATE 0</code> instead.</figcaption>
+</figure>
+<p>Our <code>PUT /api/v1/customers/{id}</code> is exactly that shape: load the customer, change some fields in Java, write it back. Two admins editing the same customer would lose one edit. Hold that thought until the <a href="#optimistic">optimistic locking</a> section.</p>
+
+<h3>5. Write skew</h3>
+<p>The sneakiest one. T1 and T2 each read a set of rows, check a rule, and then write <em>different</em> rows. Neither overwrites the other, so row locks don't help. But together they break a rule that each one checked.</p>
+<figure class="diagram">
+<svg viewBox="0 0 660 190" role="img" aria-label="Write skew timeline. A launch promo allows 3 claims. T1 counts 2 claims. T2 counts 2 claims. T2 inserts claim 20 and commits. T1 inserts claim 10 and commits. Now there are 4 claims.">
+  <defs><marker id="m5ws" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">T1</text><text class="ttl" x="14" y="132">T2</text>
+  <path class="ln dash" d="M50 57H640"/><path class="ln dash" d="M50 127H640"/>
+  <rect class="box" x="60" y="40" width="125" height="34" rx="8"/><text class="lbl" x="122" y="62" text-anchor="middle">count claims → 2</text>
+  <rect class="box" x="195" y="110" width="125" height="34" rx="8"/><text class="lbl" x="257" y="132" text-anchor="middle">count claims → 2</text>
+  <rect class="box" x="330" y="110" width="145" height="34" rx="8"/><text class="lbl" x="402" y="132" text-anchor="middle">insert #20, COMMIT</text>
+  <rect class="box hl" x="485" y="40" width="145" height="34" rx="8"/><text class="lbl" x="557" y="62" text-anchor="middle">insert #10, COMMIT</text>
+  <text class="sm" x="485" y="94">rule "max 3" broken: 4 claims</text>
+  <path class="ln" d="M50 172H640" marker-end="url(#m5ws)"/><text class="sm" x="600" y="165">time</text>
+</svg>
+<figcaption>Real run with a <code>launch_promo</code> table and the rule "only 3 slots". Under REPEATABLE READ both commits succeeded and we ended up with 4. Under SERIALIZABLE, T1's insert failed with <code>could not serialize access due to read/write dependencies among transactions</code> and we stayed at 3.</figcaption>
+</figure>
+
+<h2 id="mvcc">How Postgres does it: MVCC in plain words</h2>
+<p>Postgres doesn't isolate transactions by making readers wait for writers. It uses <strong>Multi-Version Concurrency Control</strong>. The idea fits in three sentences:</p>
+<ol>
+  <li>An <code>UPDATE</code> never changes a row in place. It writes a <em>new version</em> of the row and marks the old one as "deleted by transaction X".</li>
+  <li>Every row version carries two hidden stamps: <code>xmin</code> (the transaction that created it) and <code>xmax</code> (the transaction that deleted or replaced it, 0 if none).</li>
+  <li>Every query runs against a <em>snapshot</em>: a list of which transactions had committed when the snapshot was taken. A row version is visible to you if its creator committed before your snapshot and its deleter didn't.</li>
+</ol>
+<p>You can actually see it. Here's customer 4 before and after an update in the playground:</p>
+<figure class="code"><figcaption>psql · sql-gym</figcaption>
+<pre><code class="language-sql">SELECT xmin, xmax, ctid, age, version FROM customer WHERE id = 4;
+UPDATE customer SET age = age + 1, version = version + 1 WHERE id = 4;
+SELECT xmin, xmax, ctid, age, version FROM customer WHERE id = 4;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> xmin | xmax |   ctid   | age | version
+------+------+----------+-----+---------
+  788 |    0 | (327,10) |  41 |       1
+
+ xmin | xmax |   ctid   | age | version
+------+------+----------+-----+---------
+  798 |    0 | (327,12) |  42 |       2
+</code></pre></figure>
+<p>Same customer, different physical row: <code>ctid</code> (page 327, slot 10) moved to slot 12, and <code>xmin</code> is now the updating transaction. The old version is still on disk as a "dead tuple" until <code>VACUUM</code> cleans it up. (<code>pg_stat_user_tables</code> showed 11 dead tuples on <code>customer</code> at that point, from my earlier experiments.)</p>
+<p>This is why <strong>readers never block writers and writers never block readers</strong> in Postgres. A reader simply looks at the version its snapshot says is visible. The only thing that blocks is two writers touching the <em>same row</em>: the second one waits for the first to commit or roll back. Keep that in mind, because our optimistic locking relies on it.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>D</kbd> opens the vim-dadbod UI (from the <code>lang.sql</code> extra); pick your <code>gym</code> connection and open a new query buffer</li>
+  <li>Paste the three <code>xmin, xmax, ctid</code> statements and press <kbd>Space</kbd><kbd>S</kbd> in normal mode: dadbod runs the buffer and shows the result sets in a split (LazyVim turns off run-on-save, so <code>:w</code> only saves)</li>
+  <li>Press <kbd>Space</kbd><kbd>S</kbd> again and watch <code>ctid</code> and <code>xmin</code> move: every run is a brand-new UPDATE and a brand-new row version</li>
+  <li>Dadbod opens a fresh connection per run, so it's great for one-shot queries but can't hold a transaction open; that's what the two <code>:term</code> psql windows are for</li>
+</ul></div>
+
+<h2 id="postgres-levels">What each isolation level means in Postgres specifically</h2>
+<p>The SQL standard says what each level must <em>prevent</em>. Postgres often prevents more. With MVCC in your head, the levels become easy to describe: they differ in <em>when the snapshot is taken</em> and <em>what happens when you try to change a row someone else changed</em>.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Level</th><th>Snapshot</th><th>Write conflict on the same row</th><th>Dirty</th><th>Non-repeatable</th><th>Phantom</th><th>Lost update</th><th>Write skew</th></tr></thead>
+  <tbody>
+    <tr><td>READ UNCOMMITTED</td><td colspan="7">Accepted as syntax, behaves exactly like READ COMMITTED.</td></tr>
+    <tr><td><b>READ COMMITTED</b> (default)</td><td>New snapshot for <em>every statement</em></td><td>Waits for the other tx, then re-checks the <code>WHERE</code> on the newest committed version and carries on</td><td>no</td><td>yes</td><td>yes</td><td>yes (read-modify-write in the app)</td><td>yes</td></tr>
+    <tr><td><b>REPEATABLE READ</b></td><td>One snapshot at the transaction's first query</td><td>Waits, then fails with <code>could not serialize access due to concurrent update</code> (SQLSTATE 40001)</td><td>no</td><td>no</td><td>no (stricter than the standard)</td><td>no</td><td>yes</td></tr>
+    <tr><td><b>SERIALIZABLE</b></td><td>Like REPEATABLE READ, plus tracking of read/write dependencies (SSI)</td><td>Same as REPEATABLE READ, and also fails on dangerous dependency cycles</td><td>no</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Two things to take away:</p>
+<ul>
+  <li><strong>Higher levels don't wait more, they fail more.</strong> Postgres REPEATABLE READ and SERIALIZABLE are optimistic: they let you run and abort you at the end if things went wrong. Your code must be ready to <em>retry</em> on SQLSTATE 40001. Spring translates it into a subclass of <code>ConcurrencyFailureException</code>. The exact subclass has shifted between Spring versions, so if you write a retry loop, catch the parent <code>TransientDataAccessException</code>.</li>
+  <li><strong>READ COMMITTED re-checks the WHERE after waiting.</strong> That one sentence is the reason our version-column check works without raising the isolation level. You'll see it in action shortly.</li>
+</ul>
+<p>We stay on READ COMMITTED everywhere, and the <code>OutboxRelay</code> even says so explicitly. You'll see why that's enough for us once we get to locking.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Two admins load customer 7 (version 3), both change the name, both press Save. Our API runs at READ COMMITTED. Without the version column, what happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Postgres blocks the second save forever, because the first one holds a lock</button>
+    <button data-k="b" type="button">Both saves succeed and the second one silently overwrites the first: a lost update</button>
+    <button data-k="c" type="button">Postgres raises a serialization failure for the second save</button>
+  </div>
+  <p class="explain">Right. At READ COMMITTED the second <code>UPDATE</code> waits only until the first commits, then re-checks <code>WHERE id = 7</code>, which still matches. It writes its values over the first admin's. That's the lost update. A serialization failure (c) would happen at REPEATABLE READ or above, not at READ COMMITTED.</p>
+</div>
+
+<h2 id="spring-proxy">How @Transactional actually works: it's a proxy</h2>
+<p>Time to switch from Postgres to Spring. Here's our sign-up method, the real one from the repo:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (trimmed)</figcaption>
+<pre><code class="language-java">@Service
+public class CustomerService {
+    // ... fields and constructor omitted
+
+    @Transactional
+    public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
+        String email = customerRegistrationRequest.email();
+        // REQUIRES_NEW: committed immediately, survives a rollback of this method
+        auditLogService.record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email);
+
+        // check if email exists
+        if (customerDao.existsCustomerWithEmail(email)) {
+            throw new DuplicateResourceException(
+                    "email already taken"
+            );
+        }
+
+        // add
+        Customer customer = new Customer(
+                customerRegistrationRequest.name(),
+                customerRegistrationRequest.email(),
+                passwordEncoder.encode(customerRegistrationRequest.password()),
+                customerRegistrationRequest.age(),
+                customerRegistrationRequest.gender());
+
+        Integer id = customerDao.insertCustomer(customer);
+        // same transaction as the INSERT above → both commit or neither does
+        customerEventOutbox.append(CustomerEvent.of(
+                CustomerEventType.CUSTOMER_REGISTERED, id, customer.getName(), customer.getEmail()));
+    }
+}
+</code></pre></figure>
+<p>There's no <code>BEGIN</code> or <code>COMMIT</code> anywhere. So who opens the transaction? When Spring creates the <code>CustomerService</code> bean, it sees <code>@Transactional</code> and doesn't hand out your object directly. It wraps it in a <strong>proxy</strong>: a generated subclass (via CGLIB) that overrides every public method. The controller gets the proxy injected. When the controller calls <code>addCustomer</code>, it's really calling the proxy, which does roughly this:</p>
+<figure class="code"><figcaption>What the proxy does (pseudocode)</figcaption>
+<pre><code class="language-java">public void addCustomer(CustomerRegistrationRequest r) {
+    TransactionStatus tx = transactionManager.getTransaction(definitionFrom(@Transactional));
+    try {
+        target.addCustomer(r);                 // your real method
+    } catch (RuntimeException | Error e) {
+        transactionManager.rollback(tx);       // rollback rules decide this
+        throw e;
+    }
+    transactionManager.commit(tx);
+}
+</code></pre></figure>
+<p>The transaction manager grabs a connection from the pool, runs <code>setAutoCommit(false)</code>, and binds the connection to the current thread. Every <code>JdbcTemplate</code>, <code>JdbcClient</code> and JPA call on that thread then reuses that same connection. That's how <code>customerDao.insertCustomer</code> and <code>outboxRepository.insert</code> end up in one transaction without passing anything around.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 330" role="img" aria-label="The controller calls the CustomerService proxy. The proxy's transaction interceptor begins transaction A and calls the real CustomerService. That calls the AuditLogService proxy, whose interceptor suspends A and runs record in transaction B. A call written as this.record inside AuditLogService would bypass the proxy and the annotation would be ignored.">
+  <defs><marker id="m5px" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  <marker id="m5pxo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+  <rect class="box" x="20" y="60" width="140" height="60" rx="10"/><text class="ttl" x="90" y="88" text-anchor="middle">Controller</text><text class="sm" x="90" y="106" text-anchor="middle">holds the proxy</text>
+  <rect class="box hl" x="210" y="30" width="300" height="130" rx="14"/>
+  <text class="ttl" x="226" y="54">CustomerService proxy (CGLIB)</text>
+  <text class="sm" x="226" y="72">TransactionInterceptor: BEGIN tx A</text>
+  <rect class="box sky" x="240" y="84" width="240" height="56" rx="10"/><text class="lbl" x="360" y="108" text-anchor="middle">real CustomerService</text><text class="sm" x="360" y="126" text-anchor="middle">addCustomer(...)</text>
+  <rect class="box hl" x="570" y="30" width="300" height="130" rx="14"/>
+  <text class="ttl" x="586" y="54">AuditLogService proxy</text>
+  <text class="sm" x="586" y="72">REQUIRES_NEW: suspend A, BEGIN tx B</text>
+  <rect class="box sky" x="600" y="84" width="240" height="56" rx="10"/><text class="lbl" x="720" y="108" text-anchor="middle">real AuditLogService</text><text class="sm" x="720" y="126" text-anchor="middle">record(...)</text>
+  <path class="ln" d="M160 90H206" marker-end="url(#m5px)"/>
+  <path class="ln" d="M480 112H566" marker-end="url(#m5px)"/><text class="sm" x="523" y="104" text-anchor="middle">bean call</text>
+  <rect class="box" x="240" y="220" width="240" height="56" rx="10"/><text class="lbl" x="360" y="244" text-anchor="middle">customerDao + outbox</text><text class="sm" x="360" y="262" text-anchor="middle">same thread, same connection → tx A</text>
+  <path class="ln" d="M360 140V216" marker-end="url(#m5px)"/>
+  <rect class="box" x="600" y="220" width="240" height="56" rx="10"/><text class="lbl" x="720" y="244" text-anchor="middle">INSERT audit_log</text><text class="sm" x="720" y="262" text-anchor="middle">second connection → tx B, COMMIT</text>
+  <path class="ln" d="M720 140V216" marker-end="url(#m5px)"/>
+  <path class="ln acc" d="M500 300C540 318 560 318 600 300" marker-end="url(#m5pxo)"/>
+  <text class="lbl acc" x="440" y="320">this.record(...) from inside the class never reaches the proxy</text>
+</svg>
+<figcaption>Every <code>@Transactional</code> bean is wrapped. The annotation only does something when the call goes <em>through</em> the wrapper, which means from another bean.</figcaption>
+</figure>
+
+<p>This is the <strong>Proxy pattern</strong> (Gang of Four): an object with the same interface as the real one, standing in front of it to add behaviour. Spring AOP uses it for transactions, <code>@Async</code>, <code>@Cacheable</code>, security annotations and more.</p>
+
+<h3>The self-invocation pitfall</h3>
+<p>Since the proxy only sees calls that come in from outside, a call from one method to another <em>inside the same class</em> skips it. <code>this.record(...)</code> is a plain Java call on the real object. The annotation is silently ignored. No error, no warning, just a transaction that isn't there.</p>
+<figure class="code"><figcaption>Don't do this</figcaption>
+<pre><code class="language-java">@Service
+public class CustomerService {
+
+    @Transactional
+    public void addCustomer(CustomerRegistrationRequest r) {
+        recordAttempt(r.email());   // this.recordAttempt(...): no proxy involved
+        // ...
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)   // ignored!
+    public void recordAttempt(String email) {
+        // runs inside addCustomer's transaction and is rolled back with it
+    }
+}
+</code></pre></figure>
+<p>That's exactly why our audit write lives in its own bean, <code>AuditLogService</code>, and the class's own Javadoc says so:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/audit/AuditLogService.java</figcaption>
+<pre><code class="language-java">/**
+ * Propagation example. REQUIRES_NEW suspends the caller's transaction and runs
+ * record() in its own, separately committed transaction (on a second pooled
+ * connection). So the audit row is kept even when the caller later rolls back:
+ * "someone tried to register X" stays on record although the registration failed.
+ * &lt;p&gt;
+ * Note: this only works because the call goes through the Spring proxy, i.e. from
+ * another bean. A this.record(...) call from inside this class would ignore the annotation.
+ */
+@Service
+public class AuditLogService {
+
+    private final JdbcClient jdbcClient;
+
+    public AuditLogService(JdbcClient jdbcClient) {
+        this.jdbcClient = jdbcClient;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void record(String action, String details) {
+        // JdbcClient (Spring 6.1+): fluent alternative to JdbcTemplate
+        jdbcClient.sql("INSERT INTO audit_log (action, details) VALUES (:action, :details)")
+                .param("action", action)
+                .param("details", details)
+                .update();
+    }
+}
+</code></pre></figure>
+<p>Two more proxy rules worth knowing: the method must be <code>public</code> (well, non-private and overridable; private and final methods can't be intercepted by a CGLIB subclass), and the transaction only exists on the thread that called the proxy. If you hand work to another thread or a <code>CompletableFuture</code>, that work is outside the transaction.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>CustomerService</code>, then <kbd>/</kbd><code>auditLogService.record</code> and <kbd>g</kbd><kbd>d</kbd> to land in <code>AuditLogService.record</code></li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>record</code>: every caller should be a <em>different</em> bean. A hit inside <code>AuditLogService</code> itself would be the self-invocation bug</li>
+  <li><kbd>K</kbd> on <code>REQUIRES_NEW</code> shows Spring's Javadoc for the propagation without leaving the file</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> on <code>@Transactional</code> greps every place it appears, so you can see which beans get proxied</li>
+</ul></div>
+
+<div class="callout warn">
+  <p class="t">Gotcha we hit: spying on a proxied bean</p>
+  <p>The first version of <code>CustomerTransactionsIT</code> used <code>@MockitoSpyBean OutboxRepository</code> and stubbed it with <code>doThrow(...).when(outboxRepository).insert(any())</code>. But <code>OutboxRepository</code> is <code>@Transactional</code>, so it's a CGLIB proxy. <code>when(...)</code> handed back the proxy, and <code>.insert(any())</code> ran the transaction interceptor first, which found no transaction and threw <code>IllegalTransactionStateException: No existing transaction found for propagation 'mandatory'</code>. Worse, Mockito was left with an unfinished stubbing, and a later test had its next real <code>insert</code> swallowed as the stubbing call. So no outbox row got written there, and that test failed for no visible reason.</p>
+  <p>The fix: spy a bean that isn't proxied (<code>CustomerEventOutbox</code>, a plain <code>@Component</code>) and stub <code>append(...)</code>. If you really must stub a proxied bean, stub <code>AopTestUtils.getUltimateTargetObject(proxy)</code>.</p>
+</div>
+
+<h2 id="rollback">Rollback rules: which exceptions undo your work</h2>
+<p>The proxy pseudocode above had a comment, "rollback rules decide this". Here's the rule, and it surprises most people the first time:</p>
+<ul>
+  <li><strong>Unchecked exceptions</strong> (<code>RuntimeException</code> and its subclasses) and <code>Error</code>s roll back.</li>
+  <li><strong>Checked exceptions</strong> (anything else extending <code>Exception</code>, like <code>IOException</code>) <strong>commit</strong>. Spring copied this default from EJB, on the theory that a checked exception is an expected business outcome.</li>
+  <li>You can override either way: <code>@Transactional(rollbackFor = IOException.class)</code> or <code>noRollbackFor = SomeRuntimeException.class</code>.</li>
+</ul>
+<p>Our code makes this easy on purpose. <code>DuplicateResourceException</code>, <code>ResourceNotFoundException</code> and <code>RequestValidationException</code> all extend <code>RuntimeException</code>. Spring's <code>DataAccessException</code> family is unchecked too. Even Jackson 3's <code>JacksonException</code> is now unchecked, which is why <code>CustomerEventOutbox.append</code> can call <code>jsonMapper.writeValueAsString(event)</code> without a <code>try</code>. And the one place that deals with a checked <code>IOException</code> (<code>uploadCustomerProfileImage</code>) wraps it in a <code>RuntimeException</code>.</p>
+<div class="callout warn">
+  <p class="t">Catching it yourself means no rollback</p>
+  <p>Rollback happens when an exception <em>leaves</em> the proxied method. If you catch it inside and carry on, the proxy sees a normal return and commits whatever made it to the database. If you need to swallow an exception but still roll back, call <code>TransactionAspectSupport.currentTransactionStatus().setRollbackOnly()</code>, or better, rethrow.</p>
+</div>
+
+<h3>Proof: atomicity, both directions</h3>
+<p>Here's the test that proves the customer insert is undone when the outbox insert fails, and that the audit row survives. It spies <code>CustomerEventOutbox</code> to make <code>append</code> throw:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerTransactionsIT.java</figcaption>
+<pre><code class="language-java">@Test
+void whenOutboxInsertFails_customerInsertIsRolledBack_butAuditRowSurvives() {
+    // Given: writing the outbox row will blow up
+    doThrow(new DataIntegrityViolationException("simulated outbox failure"))
+            .when(customerEventOutbox).append(any());
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest(
+            "Rolled Back", "rollback-" + UUID.randomUUID() + "@amigoscode.com",
+            "password", 30, Gender.MALE);
+
+    // When
+    assertThatThrownBy(() -&gt; customerService.addCustomer(request))
+            .isInstanceOf(DataIntegrityViolationException.class);
+
+    // Then: the customer INSERT, which had already succeeded, was rolled back too
+    assertThat(countCustomersWithEmail(request.email())).isZero();
+
+    // ...while the audit row, written with REQUIRES_NEW, was committed on its own
+    assertThat(jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM audit_log WHERE action = 'CUSTOMER_REGISTRATION_ATTEMPT' AND details = ?",
+            Integer.class, "email=" + request.email()))
+            .isEqualTo(1);
+}
+</code></pre></figure>
+<p>And the mirror image: the outbox row is written first, then the customer insert breaks a <code>NOT NULL</code> constraint. The outbox row must disappear too. This one uses a <code>TransactionTemplate</code> to control the order exactly:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerTransactionsIT.java</figcaption>
+<pre><code class="language-java">@Test
+void whenCustomerInsertFails_outboxRowWrittenEarlierInTheSameTransactionIsRolledBack() {
+    // Programmatic transaction (TransactionTemplate) to control the order:
+    // first the outbox row, THEN a customer insert that violates NOT NULL.
+    TransactionTemplate tx = new TransactionTemplate(transactionManager);
+    CustomerEvent event = CustomerEvent.of(CustomerEventType.CUSTOMER_REGISTERED, -1, "x", "x@x.com");
+
+    assertThatThrownBy(() -&gt; tx.executeWithoutResult(status -&gt; {
+        customerEventOutbox.append(event);                                 // succeeds...
+        customerDao.insertCustomer(new Customer(null, "no-name@x.com",     // ...fails: name is NOT NULL
+                "password", 20, Gender.FEMALE));
+    })).isInstanceOf(DataAccessException.class);
+
+    // the outbox row did not survive
+    assertThat(jdbcTemplate.queryForObject(
+            "SELECT count(*) FROM outbox_event WHERE id = ?", Integer.class, event.eventId()))
+            .isZero();
+}
+</code></pre></figure>
+<p>There's also <code>successfulRegistrationCommitsCustomerAndOutboxRowTogether</code>, the happy path: after <code>addCustomer</code>, the customer exists and <code>outbox_event</code> has exactly one row with <code>payload-&gt;&gt;'type' = 'CUSTOMER_REGISTERED'</code> for that customer's id.</p>
+
+<h2 id="propagation">Propagation: joining, escaping and insisting on a transaction</h2>
+<p>When a transactional method calls another transactional method (through a proxy, as we now know), Spring has to decide: does the inner one join the outer transaction, start its own, or complain? That's <strong>propagation</strong>. There are seven options; four matter in practice.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 960 300" role="img" aria-label="Four propagation modes side by side. REQUIRED: the inner method joins the caller's transaction A. REQUIRES_NEW: A is suspended and the inner method runs in a new transaction B that commits on its own. MANDATORY: the inner method joins A if there is one, and throws IllegalTransactionStateException if there is none. NESTED: the inner method runs inside A after a savepoint; on failure only the work since the savepoint is rolled back.">
+  <defs><marker id="m5pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <!-- REQUIRED -->
+  <text class="ttl" x="20" y="30">REQUIRED (default)</text>
+  <rect class="box sky" x="20" y="50" width="210" height="150" rx="10"/><text class="sm" x="30" y="68">tx A (caller)</text>
+  <rect class="box hl" x="45" y="90" width="160" height="50" rx="8"/><text class="lbl" x="125" y="112" text-anchor="middle">inner method</text><text class="sm" x="125" y="128" text-anchor="middle">joins A</text>
+  <text class="sm" x="30" y="190">one COMMIT / ROLLBACK for both</text>
+  <text class="sm" x="20" y="230">used by: CustomerService writes</text>
+  <!-- REQUIRES_NEW -->
+  <text class="ttl" x="260" y="30">REQUIRES_NEW</text>
+  <rect class="box sky" x="260" y="50" width="210" height="40" rx="10"/><text class="sm" x="270" y="74">tx A … suspended</text>
+  <rect class="box hl" x="285" y="100" width="160" height="50" rx="8"/><text class="lbl" x="365" y="122" text-anchor="middle">inner: tx B</text><text class="sm" x="365" y="138" text-anchor="middle">own connection, COMMIT</text>
+  <rect class="box sky" x="260" y="160" width="210" height="40" rx="10"/><text class="sm" x="270" y="184">tx A resumes (may roll back)</text>
+  <text class="sm" x="260" y="230">used by: AuditLogService.record</text>
+  <!-- MANDATORY -->
+  <text class="ttl" x="500" y="30">MANDATORY</text>
+  <rect class="box sky" x="500" y="50" width="210" height="80" rx="10"/><text class="sm" x="510" y="68">tx A exists</text>
+  <rect class="box hl" x="525" y="78" width="160" height="40" rx="8"/><text class="lbl" x="605" y="103" text-anchor="middle">inner joins A</text>
+  <rect class="box" x="500" y="145" width="210" height="55" rx="10"/><text class="sm" x="510" y="163">no transaction</text>
+  <text class="lbl acc" x="605" y="188" text-anchor="middle">IllegalTransactionState</text>
+  <text class="sm" x="500" y="230">used by: OutboxRepository.insert,</text>
+  <text class="sm" x="500" y="246">lockUnpublishedBatch</text>
+  <!-- NESTED -->
+  <text class="ttl" x="740" y="30">NESTED</text>
+  <rect class="box sky" x="740" y="50" width="210" height="150" rx="10"/><text class="sm" x="750" y="68">tx A</text>
+  <path class="ln dash" d="M750 84H940"/><text class="sm" x="755" y="98">SAVEPOINT</text>
+  <rect class="box hl" x="765" y="106" width="160" height="44" rx="8"/><text class="lbl" x="845" y="132" text-anchor="middle">inner method</text>
+  <text class="sm" x="750" y="170">fails → ROLLBACK TO SAVEPOINT</text>
+  <text class="sm" x="750" y="188">A carries on</text>
+  <text class="sm" x="740" y="230">not used here (JDBC savepoints)</text>
+  <path class="ln" d="M20 272H950" marker-end="url(#m5pg)"/><text class="sm" x="900" y="265">time</text>
+</svg>
+<figcaption>What happens to the inner method's work when the caller already has a transaction (and, for MANDATORY, when it doesn't).</figcaption>
+</figure>
+
+<ul>
+  <li><strong>REQUIRED</strong> (the default): join the caller's transaction if there is one, otherwise start one. All our <code>CustomerService</code> write methods use it. Because the inner call <em>joins</em>, a <code>RuntimeException</code> thrown inside it marks the whole shared transaction rollback-only, even if the caller catches the exception. (You'd get <code>UnexpectedRollbackException</code> at commit time. Spring wants you to know your "catch and continue" didn't work.)</li>
+  <li><strong>REQUIRES_NEW</strong>: suspend the caller's transaction, start a fresh one on a <em>second connection</em>, commit it, resume the caller. Perfect for audit trails: "someone tried to register X" stays on record even though the registration failed. The price: it holds two pool connections at once. With a pool of 10 and 10 concurrent sign-ups, every request holds one connection and waits for a second one that never frees up. Use it sparingly.</li>
+  <li><strong>MANDATORY</strong>: join the caller's transaction, and throw if there isn't one. This one is underrated. <code>OutboxRepository.insert</code> uses it because an outbox row written <em>outside</em> the business transaction would defeat the whole pattern. Rather than silently auto-committing, it fails loudly.</li>
+  <li><strong>NESTED</strong>: stay in the same transaction but set a JDBC <code>SAVEPOINT</code> first. If the inner method fails, roll back to the savepoint and let the outer transaction continue. It needs savepoint support from the transaction manager and only covers what reached the database (Hibernate's in-memory state isn't rolled back), so we don't use it. You'll play with raw savepoints in <a href="06-sql-workout.html">Chapter 6</a>.</li>
+</ul>
+<p>The rest (<code>SUPPORTS</code>, <code>NOT_SUPPORTED</code>, <code>NEVER</code>) exist, but you'll rarely need them.</p>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRepository.java (trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * MANDATORY: an outbox row written outside the business transaction would
+ * defeat the whole pattern, so fail loudly if there is no transaction.
+ */
+@Transactional(propagation = Propagation.MANDATORY)
+public void insert(OutboxMessage message) {
+    jdbcTemplate.update("""
+                    INSERT INTO outbox_event (id, aggregate_type, aggregate_id, event_type, payload)
+                    VALUES (?, ?, ?, ?, ?::jsonb)
+                    """,
+            message.id(),
+            message.aggregateType(),
+            message.aggregateId(),
+            message.eventType(),
+            message.payload());
+}
+</code></pre></figure>
+<h3>Proof: MANDATORY fails fast</h3>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerTransactionsIT.java</figcaption>
+<pre><code class="language-java">@Test
+void outboxInsertRequiresAnExistingTransaction() {
+    // Propagation.MANDATORY: calling it outside a transaction is a bug, so it fails fast
+    CustomerEvent event = CustomerEvent.of(CustomerEventType.CUSTOMER_UPDATED, 1, "a", "a@a.com");
+
+    assertThatThrownBy(() -&gt; customerEventOutbox.append(event))
+            .isInstanceOf(IllegalTransactionStateException.class);
+}
+</code></pre></figure>
+<p>The REQUIRES_NEW proof is the second half of the atomicity test you already saw: the customer is gone, the audit row is there.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>CustomerTransactionsIT</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and type <code>outboxInsert</code> to jump straight to <code>outboxInsertRequiresAnExistingTransaction</code></li>
+  <li>Follow the chain: <kbd>g</kbd><kbd>d</kbd> on <code>append</code> opens <code>CustomerEventOutbox</code>, <kbd>g</kbd><kbd>d</kbd> on <code>insert</code> opens <code>OutboxRepository</code> with its <code>MANDATORY</code> annotation</li>
+  <li><kbd>Ctrl</kbd>+<kbd>o</kbd> twice walks you back to the test; <kbd>Ctrl</kbd>+<kbd>i</kbd> goes forward again</li>
+</ul></div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You move <code>record(...)</code> from <code>AuditLogService</code> into <code>CustomerService</code> as a private helper, keeping <code>@Transactional(propagation = REQUIRES_NEW)</code> on it, and call it from <code>addCustomer</code>. The outbox insert then fails. What's in <code>audit_log</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The audit row, committed in its own transaction as before</button>
+    <button data-k="b" type="button">Spring refuses to start because REQUIRES_NEW on a private method is invalid</button>
+    <button data-k="c" type="button">Nothing: the call bypasses the proxy, the audit insert joins addCustomer's transaction and is rolled back with it</button>
+  </div>
+  <p class="explain">Exactly. Self-invocation never goes through the proxy (and a private method can't be intercepted anyway), so the annotation is silently ignored. The insert runs on the outer transaction's connection and disappears in the rollback. Spring doesn't complain at startup, which is what makes this bug so sneaky.</p>
+</div>
+
+<h2 id="readonly">readOnly: a hint with real teeth</h2>
+<p>The query methods in <code>CustomerService</code> are marked <code>@Transactional(readOnly = true)</code>. People often think it's decoration. It isn't:</p>
+<ul>
+  <li>Spring calls <code>Connection.setReadOnly(true)</code>, and the Postgres JDBC driver turns that into a read-only transaction. Postgres then <em>refuses</em> any write.</li>
+  <li>With JPA, Hibernate switches the session to manual flush and skips dirty checking, so loading 500 entities doesn't mean comparing 500 snapshots at the end.</li>
+  <li>A routing data source can send read-only transactions to a replica. We don't do that, but the annotation makes it possible later without touching the service.</li>
+</ul>
+<h3>Proof: Postgres rejects the write</h3>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerTransactionsIT.java</figcaption>
+<pre><code class="language-java">@Test
+void readOnlyTransactionRejectsWrites() {
+    // readOnly=true is passed down to the JDBC connection; PostgreSQL then refuses writes
+    TransactionTemplate readOnly = new TransactionTemplate(transactionManager);
+    readOnly.setReadOnly(true);
+
+    assertThatThrownBy(() -&gt; readOnly.executeWithoutResult(status -&gt;
+            jdbcTemplate.update("INSERT INTO audit_log (action) VALUES ('should fail')")))
+            .isInstanceOf(DataAccessException.class)
+            .hasMessageContaining("read-only transaction");
+}
+</code></pre></figure>
+<p>The full Postgres message is <code>cannot execute INSERT in a read-only transaction</code>.</p>
+
+<h2 id="programmatic">Declarative vs programmatic: TransactionTemplate in the relay</h2>
+<p><code>@Transactional</code> is <em>declarative</em>: you state what you want, the proxy does it. Sometimes you want the boundary right there in the code instead. That's <em>programmatic</em> transaction management, and Spring's tool for it is <code>TransactionTemplate</code>. The outbox relay uses one:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRelay.java (trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Uses a programmatic {@link TransactionTemplate} instead of {@code @Transactional}:
+ * the transaction boundary is visible right here, and there is no proxy /
+ * self-invocation pitfall with the {@code @Scheduled} method.
+ */
+@Component
+@ConditionalOnBooleanProperty(name = "app.outbox.relay.enabled", matchIfMissing = true)
+public class OutboxRelay {
+
+    public OutboxRelay(OutboxRepository outboxRepository,
+                       KafkaTemplate&lt;String, String&gt; kafkaTemplate,
+                       PlatformTransactionManager transactionManager,
+                       OutboxProperties properties,
+                       @Value("${app.kafka.topic.customer-events:customer.events}") String topic) {
+        this.outboxRepository = outboxRepository;
+        this.kafkaTemplate = kafkaTemplate;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
+        // READ COMMITTED (PostgreSQL's default) is enough: row locks + SKIP LOCKED
+        // give us the mutual exclusion we need between relay instances.
+        this.transactionTemplate.setIsolationLevel(TransactionTemplate.ISOLATION_READ_COMMITTED);
+        this.properties = properties;
+        this.topic = topic;
+    }
+
+    /** fixedDelay: the next run starts poll-interval after the previous one finished. */
+    @Scheduled(fixedDelayString = "${app.outbox.poll-interval:500ms}")
+    public void relay() {
+        Integer sent = transactionTemplate.execute(status -&gt; {
+            // at most ONE row per customer: the oldest unpublished one, and only once it is due
+            List&lt;OutboxMessage&gt; batch = outboxRepository.lockUnpublishedBatch(properties.batchSize());
+            int count = 0;
+            for (OutboxMessage message : batch) {
+                if (!publish(message)) {
+                    // Stop at the first failure (Kafka is probably down; Chapter 7 explains)
+                    break;
+                }
+                count++;
+            }
+            return count;
+        });
+        // ... debug log omitted
+    }
+}
+</code></pre></figure>
+<p>Why programmatic here? Three reasons. You can see exactly where the transaction starts and ends, which matters because the row locks it takes are held until the end. The <code>@Scheduled</code> method is called by Spring's scheduler, and it's easy to accidentally split such code into a private transactional helper that self-invokes. And the isolation level sits right next to a comment that explains it. <code>TransactionTemplate</code> is the <strong>Template Method</strong> pattern (or "callback" style, if you prefer): the template owns the begin/commit/rollback skeleton, you plug in the middle as a lambda.</p>
+<p>Notice what <code>publish</code> does on failure: it catches the Kafka exception, bumps <code>attempts</code>, sets <code>next_attempt_at</code> a little into the future (the retry backoff), and returns <code>false</code>. Because the exception is caught, the transaction <em>commits</em>, so the attempt counter and the backoff are saved. That's the "catching means no rollback" rule, used on purpose.</p>
+
+<h3>Proof: the relay loop, without a database</h3>
+<p><code>TransactionTemplate</code> works with any <code>PlatformTransactionManager</code>, even a Mockito mock. That makes the relay unit-testable in milliseconds:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java (trimmed)</figcaption>
+<pre><code class="language-java">@BeforeEach
+void setUp() {
+    // TransactionTemplate works with any PlatformTransactionManager, even a mock
+    when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+    underTest = new OutboxRelay(outboxRepository, kafkaTemplate, transactionManager,
+            new OutboxProperties(100, Duration.ofSeconds(1), Duration.ofDays(7),
+                    new OutboxProperties.Relay(true, Duration.ofMillis(500), Duration.ofSeconds(60))), TOPIC);
+}
+
+@Test
+void sendsEachRowKeyedByAggregateIdAndMarksItPublished() {
+    when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+    when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(ack(first));
+    when(kafkaTemplate.send(TOPIC, "2", second.payload())).thenReturn(ack(second));
+
+    underTest.relay();
+
+    InOrder inOrder = inOrder(kafkaTemplate, outboxRepository, transactionManager);
+    inOrder.verify(kafkaTemplate).send(TOPIC, "1", first.payload());
+    inOrder.verify(outboxRepository).markPublished(first.id());
+    inOrder.verify(kafkaTemplate).send(TOPIC, "2", second.payload());
+    inOrder.verify(outboxRepository).markPublished(second.id());
+    inOrder.verify(transactionManager).commit(any());
+}
+</code></pre></figure>
+<p>The last line is the transactional point: <code>commit</code> happens <em>after</em> every send and mark, never before. A sibling test, <code>failedSendSchedulesARetryWithBackoffAndStopsTheBatch</code>, checks that a failed send schedules a retry and leaves the second row alone. <a href="07-kafka-outbox.html">Chapter 7</a> covers the Kafka side.</p>
+
+<h2 id="optimistic">Optimistic locking: the version column</h2>
+<p>Back to the lost update. Two admins, one customer, both press Save. There are two families of fixes:</p>
+<ul>
+  <li><strong>Pessimistic</strong>: lock the row when you read it, so the second person has to wait. Safe, but you can't hold a database lock while a human stares at a form for five minutes.</li>
+  <li><strong>Optimistic</strong>: don't lock anything. Remember which <em>version</em> you read, and when you write, only succeed if it's still that version. If someone else got there first, fail and let the user reload.</li>
+</ul>
+<p>For edits that span an HTTP round trip, optimistic is the only sane choice. Martin Fowler calls it <strong>Optimistic Offline Lock</strong> in <em>Patterns of Enterprise Application Architecture</em>: "offline" because the lock spans more than one database transaction.</p>
+
+<h3>Step by step, in our code</h3>
+<ol class="steps">
+  <li><h4>Add the column</h4>
+  <p>A plain integer that starts at 0. Flyway migration V5:</p>
+  <figure class="code"><figcaption>backend/src/main/resources/db/migration/V5__Add_Customer_Version.sql</figcaption>
+<pre><code class="language-sql">-- Optimistic locking: every UPDATE bumps the version and checks the old one.
+ALTER TABLE customer
+    ADD COLUMN version INT NOT NULL DEFAULT 0;
+</code></pre></figure></li>
+  <li><h4>Read it with the row</h4>
+  <p><code>CustomerRowMapper</code> now does <code>customer.setVersion(rs.getInt("version"))</code>, and the JDBC DAO's select list includes <code>version</code>. So when <code>CustomerService.updateCustomer</code> loads the customer, it knows the version it saw.</p></li>
+  <li><h4>Check it in the WHERE, bump it in the SET</h4>
+  <p>The JDBC DAO (the one <code>CustomerService</code> actually uses, via <code>@Qualifier("jdbc")</code>) does it by hand in one statement:</p>
+  <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (excerpt)</figcaption>
+<pre><code class="language-java">@Override
+public void updateCustomer(Customer update) {
+    Objects.requireNonNull(update.getVersion(),
+            "optimistic locking needs the version that was read");
+    var sql = """
+            UPDATE customer
+            SET name    = COALESCE(?, name),
+                email   = COALESCE(?, email),
+                age     = COALESCE(?, age),
+                version = version + 1
+            WHERE id = ? AND version = ?
+            """;
+    int updated = jdbcTemplate.update(
+            sql,
+            update.getName(),
+            update.getEmail(),
+            update.getAge(),
+            update.getId(),
+            update.getVersion()
+    );
+    if (updated == 0) {
+        throw new OptimisticLockingFailureException(
+                "customer [%s] was updated or deleted by another transaction (expected version %s)"
+                        .formatted(update.getId(), update.getVersion()));
+    }
+    update.setVersion(update.getVersion() + 1);
+}
+</code></pre></figure>
+  <p>The whole trick is <code>WHERE id = ? AND version = ?</code>. If someone else updated the row, its version is no longer the one we read, the <code>WHERE</code> matches nothing, and <code>update</code> returns 0. Zero rows means "you lost the race" (or the row was deleted), so we throw Spring's standard <code>OptimisticLockingFailureException</code>.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>V5__Add</code> opens the migration; <kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> later brings it back from recent files</li>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>updateCustomer</code> in <code>CustomerDao</code> lists the implementations: compare the hand-written JDBC version with the JPA one</li>
+  <li>In <code>CustomerJDBCDataAccessService</code>, put the cursor on <code>version = version + 1</code> and press <kbd>*</kbd> to find the other uses of <code>version</code>, <kbd>n</kbd> / <kbd>N</kbd> to step through</li>
+</ul></div></li>
+  <li><h4>Or let JPA do it: @Version</h4>
+  <p>The same <code>Customer</code> class is also a JPA entity (the JPA DAO is used for login). One annotation gives you the same behaviour, generated by Hibernate:</p>
+  <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (excerpt)</figcaption>
+<pre><code class="language-java">/**
+ * Optimistic locking. JPA increments it and adds "WHERE version = ?" on every
+ * update; the JDBC DAO does the same by hand. Deliberately NOT part of
+ * equals/hashCode: two snapshots of the same customer data are still equal.
+ */
+@Version
+@Column(nullable = false)
+private Integer version;
+</code></pre></figure>
+  <p>Hibernate throws its own exception on 0 rows, and Spring wraps it as <code>ObjectOptimisticLockingFailureException</code>, a subclass of the same <code>OptimisticLockingFailureException</code>. One handler covers both DAOs.</p></li>
+  <li><h4>Tell the client: HTTP 409</h4>
+  <p>A stale write isn't a server error, and it isn't the client's fault in the 400 sense either. It's a <strong>conflict</strong> with the current state of the resource. That's what 409 is for:</p>
+  <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (excerpt)</figcaption>
+<pre><code class="language-java">@ExceptionHandler({OptimisticLockingFailureException.class, DuplicateResourceException.class})
+public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
+                                               HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e instanceof OptimisticLockingFailureException
+                    ? "customer was modified concurrently, please reload and retry"
+                    : e.getMessage(),
+            HttpStatus.CONFLICT.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
+}
+</code></pre></figure>
+  <p>The frontend can show "Someone else changed this customer. Reload?" instead of a scary red 500.</p></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Gotcha: the catch-all handler swallowed our 409</p>
+  <p><code>DuplicateResourceException</code> used to carry <code>@ResponseStatus(CONFLICT)</code>, but the API still answered 500. The <code>@ExceptionHandler(Exception.class)</code> catch-all in the same advice won over the annotation. Listing the exception explicitly in a 409 handler fixed it, and an IT (<code>registeringTheSameEmailTwiceIsAConflict</code>) now guards it.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit; select <code>DefaultExceptionHandler.java</code> to see the new 409 handler in its diff (on this upgrade branch it is still an uncommitted change)</li>
+  <li>Back in the file, <kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd> jumps between changed hunks and <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews what each one replaced</li>
+  <li><kbd>Space</kbd><kbd>/</kbd> and search <code>registeringTheSameEmailTwiceIsAConflict</code> to find the IT that guards it</li>
+</ul></div>
+
+<div class="callout theory">
+  <p class="t">Theory: why this works at READ COMMITTED</p>
+  <p>Both transactions read version 0. Alice's <code>UPDATE … WHERE version = 0</code> runs first and takes a row lock. Bob's identical <code>UPDATE</code> hits the locked row and <em>waits</em>. Alice commits; the row's newest version now has <code>version = 1</code>. At READ COMMITTED, Postgres doesn't give up on Bob. It re-evaluates his <code>WHERE</code> against the newly committed version. <code>version = 0</code> no longer matches, so Bob's update affects 0 rows. No serialization error, no higher isolation level, just a clean 0 that our DAO turns into an exception.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 880 380" role="img" aria-label="Sequence diagram of the concurrent update test. Alice and Bob each select customer at version 0 and wait at a barrier. Alice runs UPDATE where version equals 0, gets the row lock and updates one row. Bob runs the same UPDATE and blocks on the lock. Alice commits. Bob's WHERE is re-checked against version 1 and matches zero rows, so Bob gets an OptimisticLockingFailureException and rolls back.">
+  <defs><marker id="m5sq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  <marker id="m5sqo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+  <rect class="box sky" x="60" y="14" width="140" height="36" rx="8"/><text class="ttl" x="130" y="38" text-anchor="middle">Alice (tx 1)</text>
+  <rect class="box" x="370" y="14" width="140" height="36" rx="8"/><text class="ttl" x="440" y="38" text-anchor="middle">Postgres</text>
+  <rect class="box sky" x="680" y="14" width="140" height="36" rx="8"/><text class="ttl" x="750" y="38" text-anchor="middle">Bob (tx 2)</text>
+  <path class="ln dash" d="M130 50V370"/><path class="ln dash" d="M440 50V370"/><path class="ln dash" d="M750 50V370"/>
+  <path class="ln" d="M130 80H436" marker-end="url(#m5sq)"/><text class="sm" x="140" y="74">SELECT … → version 0</text>
+  <path class="ln" d="M750 100H444" marker-end="url(#m5sq)"/><text class="sm" x="560" y="94">SELECT … → version 0</text>
+  <path class="ln dash" d="M60 125H820"/><text class="sm" x="380" y="120">CyclicBarrier: both have read</text>
+  <path class="ln acc" d="M130 155H436" marker-end="url(#m5sqo)"/><text class="lbl acc" x="140" y="149">UPDATE … WHERE version = 0</text>
+  <text class="sm" x="450" y="170">row lock → Alice, 1 row</text>
+  <path class="ln" d="M750 195H444" marker-end="url(#m5sq)"/><text class="sm" x="520" y="189">UPDATE … WHERE version = 0</text>
+  <rect class="box hl" x="446" y="205" width="210" height="34" rx="6"/><text class="lbl" x="551" y="227" text-anchor="middle">Bob waits for the row lock</text>
+  <path class="ln" d="M130 260H436" marker-end="url(#m5sq)"/><text class="sm" x="140" y="254">COMMIT (version is now 1)</text>
+  <text class="sm" x="450" y="290">re-check WHERE on version 1 → 0 rows</text>
+  <path class="ln acc" d="M444 315H746" marker-end="url(#m5sqo)"/><text class="lbl acc" x="470" y="309">UPDATE 0 → OptimisticLockingFailure</text>
+  <path class="ln" d="M750 350H444" marker-end="url(#m5sq)"/><text class="sm" x="560" y="344">ROLLBACK</text>
+</svg>
+<figcaption>Who's Alice and who's Bob depends on thread scheduling. The test only asserts that exactly one of them fails.</figcaption>
+</figure>
+
+<h3>Proof: two real threads, one winner</h3>
+<p>This is my favourite test in the project. Two threads, each in its own transaction, both read version 0, wait for each other at a <code>CyclicBarrier</code>, and then both try to write:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerTransactionsIT.java</figcaption>
+<pre><code class="language-java">@Test
+void concurrentUpdatesOfTheSameCustomer_oneWins_oneGetsOptimisticLockingFailure() throws Exception {
+    // Given
+    Integer id = customerDao.insertCustomer(new Customer(
+            "Original", "concurrent-" + UUID.randomUUID() + "@amigoscode.com", "password", 40, Gender.MALE));
+    TransactionTemplate tx = new TransactionTemplate(transactionManager);
+    // both threads must have READ the row before either one WRITES it
+    CyclicBarrier bothHaveRead = new CyclicBarrier(2);
+
+    // When: two transactions read version 0 and then both try to update
+    CompletableFuture&lt;Void&gt; alice = CompletableFuture.runAsync(() -&gt; tx.executeWithoutResult(s -&gt; {
+        Customer c = customerDao.selectCustomerById(id).orElseThrow();
+        await(bothHaveRead);
+        c.setName("Alice was here");
+        customerDao.updateCustomer(c);
+    }));
+    CompletableFuture&lt;Void&gt; bob = CompletableFuture.runAsync(() -&gt; tx.executeWithoutResult(s -&gt; {
+        Customer c = customerDao.selectCustomerById(id).orElseThrow();
+        await(bothHaveRead);
+        c.setName("Bob was here");
+        customerDao.updateCustomer(c);
+    }));
+
+    // Then exactly one of them fails. (Under READ COMMITTED, the second UPDATE
+    // waits for the first one's row lock, then re-checks "version = 0", which
+    // no longer matches → 0 rows updated → OptimisticLockingFailureException.)
+    List&lt;Throwable&gt; failures = java.util.stream.Stream.of(alice, bob)
+            .map(f -&gt; {
+                try {
+                    f.get(10, TimeUnit.SECONDS);
+                    return null;
+                } catch (Exception e) {
+                    return e.getCause();
+                }
+            })
+            .filter(java.util.Objects::nonNull)
+            .toList();
+
+    assertThat(failures)
+            .singleElement()
+            .isInstanceOf(OptimisticLockingFailureException.class);
+
+    Customer after = customerDao.selectCustomerById(id).orElseThrow();
+    assertThat(after.getVersion()).isEqualTo(1);
+    assertThat(after.getName()).isIn("Alice was here", "Bob was here");
+}
+</code></pre></figure>
+<p>Notice how the transactions are on <em>different threads</em>. That's fine here because each lambda opens its own transaction on its own thread via the shared <code>TransactionTemplate</code>. A <code>@Transactional</code> on the test method wouldn't reach into those threads at all.</p>
+<p>The same idea is covered at two more levels: <code>CustomerJDBCDataAccessServiceTest.updateWithStaleVersionThrowsOptimisticLockingFailure</code> (sequential, DAO only, also checks that A's change wasn't overwritten) and <code>CustomerRepositoryTest.jpaVersionAttributeDetectsConcurrentUpdates</code> (the JPA <code>@Version</code> path). And <code>CustomerControllerTest.concurrentModificationIsMappedTo409</code> checks the HTTP mapping:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">void concurrentModificationIsMappedTo409() {
+    doThrow(new OptimisticLockingFailureException("stale version"))
+            .when(customerService).updateCustomer(eq(1), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"New name"}
+                    """))
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.statusCode").isEqualTo(409);
+}
+</code></pre></figure>
+
+<div class="callout tip">
+  <p class="t">Where the version should really come from</p>
+  <p>Our <code>updateCustomer</code> reads the version at the start of the same request, which protects against two <em>requests</em> racing. To protect against "I loaded the form five minutes ago", the client has to send back the version it loaded, typically as an <code>ETag</code> / <code>If-Match</code> header or a <code>version</code> field in the update DTO. Our DTOs don't carry it yet. That would be a nice graduation mission.</p>
+</div>
+
+<h2 id="pessimistic">Pessimistic locking: SELECT … FOR UPDATE and SKIP LOCKED</h2>
+<p>Optimistic locking is great when conflicts are rare and humans are involved. Sometimes conflicts are the <em>normal</em> case, though. The outbox relay is one: if you run three instances of the API, all three relays wake up every 500 ms and go for the same unpublished rows. Retry-on-conflict would mean constant collisions. Here we want to <em>lock</em> the rows we're working on.</p>
+<p><code>SELECT … FOR UPDATE</code> locks every row it returns until the transaction ends. Another transaction trying to lock (or update) the same rows waits. That's correct but slow for a work queue: relay 2 would sit and wait for relay 1 to finish its batch. Adding <code>SKIP LOCKED</code> turns waiting into skipping: "give me the oldest unpublished rows <em>that nobody else is holding</em>". Each relay gets a different batch. No waiting, no duplicates.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRepository.java (excerpt)</figcaption>
+<pre><code class="language-java">/**
+ * (Javadoc trimmed to the locking part; Chapter 7 explains the WHERE clause.)
+ * FOR UPDATE SKIP LOCKED lets several app instances run the relay concurrently: each
+ * one skips rows another instance has already locked instead of waiting for them.
+ * READ COMMITTED (PostgreSQL's default) is enough. Must be called inside a transaction
+ * (the locks are held until it ends).
+ */
+@Transactional(propagation = Propagation.MANDATORY)
+public List&lt;OutboxMessage&gt; lockUnpublishedBatch(int limit) {
+    return jdbcTemplate.query("""
+                    SELECT o.id, o.aggregate_type, o.aggregate_id, o.event_type,
+                           o.payload::text AS payload, o.trace_parent, o.attempts
+                    FROM outbox_event o
+                    WHERE o.published_at IS NULL
+                      AND o.next_attempt_at &lt;= now()
+                      AND NOT EXISTS (SELECT 1
+                                      FROM outbox_event earlier
+                                      WHERE earlier.aggregate_id = o.aggregate_id
+                                        AND earlier.published_at IS NULL
+                                        AND earlier.created_at &lt; o.created_at)
+                    ORDER BY o.created_at
+                    LIMIT ?
+                    FOR UPDATE SKIP LOCKED
+                    """,
+            ROW_MAPPER, limit);
+}
+</code></pre></figure>
+<p>Look at the propagation: <code>MANDATORY</code> again. Locks only live as long as a transaction, so calling this without one would lock the rows and release them immediately, which is pointless and dangerous. The relay's <code>TransactionTemplate</code> provides the transaction, and the locks are held until every row in the batch is sent and marked.</p>
+<p>So why is READ COMMITTED enough here? Because the safety comes from <strong>row locks</strong>, not snapshots. Two relays can never hold the same row lock, so they can never send the same row at the same time. A higher isolation level would add serialization failures and buy us nothing.</p>
+<div class="callout warn">
+  <p class="t">The price of holding a lock across a network call</p>
+  <p>The relay keeps its row locks while it waits for Kafka to acknowledge each send. The code says so honestly: "Holding the row lock during this network call is the price of simplicity; keep batch-size and send-timeout small." With <code>batch-size</code> 100 and a 1-second send timeout that's fine. With 10,000 and 30 seconds, you'd have long transactions holding locks and keeping old row versions alive for <code>VACUUM</code>.</p>
+</div>
+<p><a href="06-sql-workout.html">Chapter 6</a> runs this exact query in two psql sessions side by side, so you can watch the second session skip the rows the first one holds. <code>CustomerOutboxKafkaIT</code> proves the whole path end to end with a real Kafka.</p>
+
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th></th><th>Optimistic (version column)</th><th>Pessimistic (FOR UPDATE)</th></tr></thead>
+  <tbody>
+    <tr><td>Locks held</td><td>None between read and write</td><td>Row locks until COMMIT</td></tr>
+    <tr><td>On conflict</td><td>Second writer fails, must reload/retry</td><td>Second writer waits (or skips, with SKIP LOCKED; or fails, with NOWAIT)</td></tr>
+    <tr><td>Spans HTTP requests?</td><td>Yes, that's what it's for</td><td>Never hold a DB lock across user think-time</td></tr>
+    <tr><td>Best when</td><td>Conflicts are rare, humans involved</td><td>Conflicts are normal, short machine work (queues, counters)</td></tr>
+    <tr><td>In our code</td><td><code>CustomerJDBCDataAccessService.updateCustomer</code>, <code>@Version</code></td><td><code>OutboxRepository.lockUnpublishedBatch</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">You deploy three API instances. Each relay runs <code>lockUnpublishedBatch</code> every 500 ms. There are 40 unpublished rows and the batch size is 100. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The first relay to run locks all 40; the other two get empty batches until new rows arrive</button>
+    <button data-k="b" type="button">Each relay sends all 40 rows, so every event goes to Kafka three times</button>
+    <button data-k="c" type="button">The second and third relays block until the first one commits, then send nothing</button>
+  </div>
+  <p class="explain">Right. SKIP LOCKED makes the others skip the 40 locked rows, and there's nothing else to take, so they return empty lists immediately. Without SKIP LOCKED you'd get (c): they'd wait on the locks, then re-check <code>published_at IS NULL</code>, find it no longer true, and return nothing. Correct, but wasted waiting.</p>
+</div>
+
+<h2 id="patterns">The patterns hiding in this chapter</h2>
+<p>A quick tour of the names, so you can recognise them elsewhere. <a href="19-design-patterns.html">Chapter 19</a> has the full field guide.</p>
+<div class="tiles">
+  <div class="tile"><b>Unit of Work</b><span>Fowler: track everything a business transaction changes and write it out as one unit. Spring's transaction (and Hibernate's session, with its dirty checking) is our unit of work: everything <code>addCustomer</code> touches commits together.</span></div>
+  <div class="tile"><b>Proxy</b><span>GoF: a stand-in with the same interface that adds behaviour around the real object. Spring wraps every <code>@Transactional</code> bean in one, which is the reason for the self-invocation pitfall and the separate <code>AuditLogService</code>.</span></div>
+  <div class="tile"><b>Optimistic Offline Lock</b><span>Fowler: detect conflicting changes across transactions with a version number, and reject the stale one. Our <code>version</code> column, <code>WHERE id = ? AND version = ?</code>, and the 409.</span></div>
+  <div class="tile"><b>Pessimistic locking (the cousin)</b><span>Lock up front so conflicts can't happen. Fowler's Pessimistic Offline Lock does it across requests; we only use the database's own <code>FOR UPDATE SKIP LOCKED</code>, inside one short transaction.</span></div>
+  <div class="tile"><b>Template Method</b><span><code>TransactionTemplate</code> owns begin/commit/rollback; you supply the middle as a callback.</span></div>
+  <div class="tile"><b>Transactional Outbox</b><span>The reason atomicity matters so much here. <a href="07-kafka-outbox.html">Chapter 7</a> is all about it.</span></div>
+</div>
+
+<h2 id="prove">Prove it on your machine</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: run the transaction tests</p>
+  <p>You need Docker running (Testcontainers starts Postgres 19 and Kafka, with tmpfs data directories so a full Docker disk won't stop you). From the repo root:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B verify -Dit.test=CustomerTransactionsIT -Dtest=NoSuchTest -Dsurefire.failIfNoSpecifiedTests=false
+</code></pre></figure>
+  <p>The failsafe summary should list <code>CustomerTransactionsIT</code> with zero failures and zero errors, followed by <code>BUILD SUCCESS</code>. To also run the DAO-level and JPA-level optimistic locking tests:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B test -Dtest='CustomerJDBCDataAccessServiceTest,CustomerRepositoryTest,OutboxRelayTest,CustomerControllerTest'
+</code></pre></figure>
+</div>
+<p>Then break things on purpose, it's the best way to believe the tests. Remove <code>@Transactional</code> from <code>addCustomer</code> and run <code>CustomerTransactionsIT</code> again. The rollback test should now fail, because the customer row stays behind. The happy-path test fails too: the <code>MANDATORY</code> outbox insert finds no transaction to join. That's MANDATORY doing its job. Put it back. Change <code>REQUIRES_NEW</code> on <code>AuditLogService.record</code> to the default and watch the audit assertion go red.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal for the <code>mvn -B verify -Dit.test=CustomerTransactionsIT ...</code> command; <kbd>Ctrl</kbd>+<kbd>/</kbd> again hides it while it runs</li>
+  <li>To break <code>addCustomer</code>: <kbd>/</kbd><code>@Transactional$</code> to find the bare annotation, <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> to comment it out, <code>:w</code>, rerun. <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> again puts it back</li>
+  <li>In <code>AuditLogService</code>, <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> on <code>REQUIRES_NEW</code> and type <code>REQUIRED</code>; <kbd>u</kbd> undoes it once you've seen the red</li>
+  <li>The DAO and controller tests don't need failsafe: open <code>CustomerJDBCDataAccessServiceTest</code> and <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd>, then <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> for the summary</li>
+</ul></div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: catch a lost update in the act</p>
+  <p>Write a new test in <code>CustomerTransactionsIT</code> that <em>demonstrates</em> the lost update you'd get without the version column. Two threads read the same customer, wait at a barrier, and each writes a different name with a plain <code>UPDATE customer SET name = ? WHERE id = ?</code> (no version check) through <code>jdbcTemplate</code>. Assert that <em>both</em> threads succeed and that one name was silently thrown away. Then write down, in a comment, which line of <code>CustomerJDBCDataAccessService</code> prevents this in production.</p>
+  <details><summary>Hint</summary><p>Copy the structure of <code>concurrentUpdatesOfTheSameCustomer_oneWins_oneGetsOptimisticLockingFailure</code>. Keep the <code>TransactionTemplate</code> and the <code>CyclicBarrier</code>, but replace <code>customerDao.updateCustomer(c)</code> with a raw <code>jdbcTemplate.update(...)</code>. Both futures should complete normally; the final name is either Alice's or Bob's, and the version is still 0 because nobody bumped it.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">@Test
+void withoutAVersionCheck_bothUpdatesSucceed_andOneIsLost() throws Exception {
+    Integer id = customerDao.insertCustomer(new Customer(
+            "Original", "lost-" + UUID.randomUUID() + "@amigoscode.com", "password", 40, Gender.MALE));
+    TransactionTemplate tx = new TransactionTemplate(transactionManager);
+    CyclicBarrier bothHaveRead = new CyclicBarrier(2);
+
+    Runnable alice = () -&gt; tx.executeWithoutResult(s -&gt; {
+        customerDao.selectCustomerById(id).orElseThrow();   // read (and ignore the version)
+        await(bothHaveRead);
+        jdbcTemplate.update("UPDATE customer SET name = ? WHERE id = ?", "Alice was here", id);
+    });
+    Runnable bob = () -&gt; tx.executeWithoutResult(s -&gt; {
+        customerDao.selectCustomerById(id).orElseThrow();
+        await(bothHaveRead);
+        jdbcTemplate.update("UPDATE customer SET name = ? WHERE id = ?", "Bob was here", id);
+    });
+
+    // both complete without an exception...
+    CompletableFuture.allOf(CompletableFuture.runAsync(alice), CompletableFuture.runAsync(bob))
+            .get(10, TimeUnit.SECONDS);
+
+    // ...but only one name survived, and nothing told the loser.
+    Customer after = customerDao.selectCustomerById(id).orElseThrow();
+    assertThat(after.getName()).isIn("Alice was here", "Bob was here");
+    assertThat(after.getVersion()).isZero();   // nobody bumped it, nobody checked it
+    // Production is protected by "WHERE id = ? AND version = ?" plus the
+    // updated == 0 check in CustomerJDBCDataAccessService.updateCustomer.
+}
+</code></pre>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: make the relay SERIALIZABLE and see what changes</p>
+  <p>In <code>OutboxRelay</code>'s constructor, change <code>ISOLATION_READ_COMMITTED</code> to <code>ISOLATION_SERIALIZABLE</code>. Run <code>OutboxRelayTest</code> and <code>CustomerOutboxKafkaIT</code>. Then predict, and if you're brave, measure: what happens when two relay instances run at the same time? Write two or three sentences on whether the change bought anything. Revert it when you're done.</p>
+  <details><summary>Hint</summary><p><code>OutboxRelayTest</code> mocks the transaction manager, so the isolation level is just a field on the <code>TransactionDefinition</code> there. Think about what actually stops two relays from sending the same row: is it the snapshot, or the row lock? And what does SERIALIZABLE do when two transactions read overlapping rows and write?</p></details>
+  <details><summary>Solution</summary>
+  <p>Both tests stay green: the unit test doesn't care, and the single relay in the IT has nobody to conflict with. With two relays, SERIALIZABLE adds nothing to correctness, because the row locks from <code>FOR UPDATE SKIP LOCKED</code> already guarantee each row is claimed by exactly one relay. What it adds is risk: Postgres's SSI tracks the reads of <code>outbox_event</code> (the <code>published_at IS NULL</code> scan) and the writes (<code>markPublished</code>, and every API instance inserting new rows). Under load it can abort a relay's transaction with SQLSTATE 40001 (<code>could not serialize access due to read/write dependencies among transactions</code>), and the relay has no retry for that apart from "try again in 500 ms". A whole batch that was already sent to Kafka would then be rolled back and sent again, which is more duplicates for the consumer to dedupe. Verdict: READ COMMITTED plus row locks is the right tool. Higher isolation is for invariants that span rows you <em>don't</em> lock, like the write skew example.</p>
+  </details>
+</div>
+
+<p>Next up, <a href="06-sql-workout.html">Chapter 6</a>: we leave Java for a bit and do a proper SQL workout on this same schema. You'll replay several of the anomalies from this chapter by hand in two psql sessions.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

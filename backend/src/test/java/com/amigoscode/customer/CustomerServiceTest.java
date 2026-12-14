@@ -1,5 +1,9 @@
 package com.amigoscode.customer;
 
+import com.amigoscode.audit.AuditLogService;
+import com.amigoscode.customer.event.CustomerEvent;
+import com.amigoscode.customer.event.CustomerEventOutbox;
+import com.amigoscode.customer.event.CustomerEventType;
 import com.amigoscode.exception.DuplicateResourceException;
 import com.amigoscode.exception.RequestValidationException;
 import com.amigoscode.exception.ResourceNotFoundException;
@@ -11,6 +15,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.multipart.MultipartFile;
@@ -33,12 +38,17 @@ class CustomerServiceTest {
     private S3Service s3Service;
     @Mock
     private S3Buckets s3Buckets;
+    @Mock
+    private CustomerEventOutbox customerEventOutbox;
+    @Mock
+    private AuditLogService auditLogService;
     private CustomerService underTest;
     private final CustomerDTOMapper customerDTOMapper = new CustomerDTOMapper();
 
     @BeforeEach
     void setUp() {
-        underTest = new CustomerService(customerDao, customerDTOMapper, passwordEncoder, s3Service, s3Buckets);
+        underTest = new CustomerService(customerDao, customerDTOMapper, passwordEncoder, s3Service, s3Buckets,
+                customerEventOutbox, auditLogService);
     }
 
     @Test
@@ -90,6 +100,7 @@ class CustomerServiceTest {
         String passwordHash = "¢5554ml;f;lsd";
 
         when(passwordEncoder.encode(request.password())).thenReturn(passwordHash);
+        when(customerDao.insertCustomer(any())).thenReturn(42);
 
         // When
         underTest.addCustomer(request);
@@ -106,6 +117,21 @@ class CustomerServiceTest {
         assertThat(capturedCustomer.getEmail()).isEqualTo(request.email());
         assertThat(capturedCustomer.getAge()).isEqualTo(request.age());
         assertThat(capturedCustomer.getPassword()).isEqualTo(passwordHash);
+
+        // and a CUSTOMER_REGISTERED event carrying the generated id goes to the outbox
+        ArgumentCaptor<CustomerEvent> eventCaptor = ArgumentCaptor.forClass(CustomerEvent.class);
+        verify(customerEventOutbox).append(eventCaptor.capture());
+        assertThat(eventCaptor.getValue())
+                .satisfies(event -> {
+                    assertThat(event.eventId()).isNotNull();
+                    assertThat(event.occurredAt()).isNotNull();
+                })
+                .extracting(CustomerEvent::type, CustomerEvent::customerId,
+                        CustomerEvent::name, CustomerEvent::email)
+                .containsExactly(CustomerEventType.CUSTOMER_REGISTERED, 42, "Alex", email);
+
+        // and the attempt is audited
+        verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email);
     }
 
     @Test
@@ -122,6 +148,7 @@ class CustomerServiceTest {
 
         // Then
         verify(customerDao, never()).insertCustomer(any());
+        verifyNoInteractions(customerEventOutbox);
     }
 
     @Test
@@ -129,12 +156,20 @@ class CustomerServiceTest {
         // Given
         int id = 10;
 
-        when(customerDao.existsCustomerById(id)).thenReturn(true);
+        Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+        when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
 
         // When
         underTest.deleteCustomerById(id);
+
         // Then
         verify(customerDao).deleteCustomerById(id);
+        ArgumentCaptor<CustomerEvent> eventCaptor = ArgumentCaptor.forClass(CustomerEvent.class);
+        verify(customerEventOutbox).append(eventCaptor.capture());
+        assertThat(eventCaptor.getValue())
+                .extracting(CustomerEvent::type, CustomerEvent::customerId,
+                        CustomerEvent::name, CustomerEvent::email)
+                .containsExactly(CustomerEventType.CUSTOMER_DELETED, id, "Alex", "alex@gmail.com");
     }
 
     @Test
@@ -142,13 +177,14 @@ class CustomerServiceTest {
         // Given
         int id = 10;
 
-        when(customerDao.existsCustomerById(id)).thenReturn(false);
+        when(customerDao.selectCustomerById(id)).thenReturn(Optional.empty());
 
         // When
         assertThatThrownBy(() -> underTest.deleteCustomerById(id)).isInstanceOf(ResourceNotFoundException.class).hasMessage("customer with id [%s] not found".formatted(id));
 
         // Then
         verify(customerDao, never()).deleteCustomerById(id);
+        verifyNoInteractions(customerEventOutbox);
     }
 
     @Test
@@ -176,6 +212,14 @@ class CustomerServiceTest {
         assertThat(capturedCustomer.getName()).isEqualTo(updateRequest.name());
         assertThat(capturedCustomer.getEmail()).isEqualTo(updateRequest.email());
         assertThat(capturedCustomer.getAge()).isEqualTo(updateRequest.age());
+
+        // the event carries the NEW name and email
+        ArgumentCaptor<CustomerEvent> eventCaptor = ArgumentCaptor.forClass(CustomerEvent.class);
+        verify(customerEventOutbox).append(eventCaptor.capture());
+        assertThat(eventCaptor.getValue())
+                .extracting(CustomerEvent::type, CustomerEvent::customerId,
+                        CustomerEvent::name, CustomerEvent::email)
+                .containsExactly(CustomerEventType.CUSTOMER_UPDATED, id, "Alexandro", newEmail);
     }
 
     @Test
@@ -285,6 +329,23 @@ class CustomerServiceTest {
 
         // Then
         verify(customerDao, never()).updateCustomer(any());
+        verifyNoInteractions(customerEventOutbox);
+    }
+
+    @Test
+    void optimisticLockFailureFromDaoPropagatesAndNoEventIsWritten() {
+        // Given
+        int id = 10;
+        Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+        customer.setVersion(0);
+        when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+        doThrow(new OptimisticLockingFailureException("stale"))
+                .when(customerDao).updateCustomer(any());
+
+        // When / Then
+        assertThatThrownBy(() -> underTest.updateCustomer(id, new CustomerUpdateRequest("New", null, null)))
+                .isInstanceOf(OptimisticLockingFailureException.class);
+        verifyNoInteractions(customerEventOutbox);
     }
 
     @Test

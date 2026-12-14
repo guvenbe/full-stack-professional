@@ -1,0 +1,35 @@
+[
+  {
+    "id": 1,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e01",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "WELCOME",
+    "subject": "Welcome to Amigoscode, Jamila!",
+    "message": "Hi Jamila, thanks for registering with Amigoscode. Your account is ready to use.",
+    "sentAt": "2026-12-13T10:00:00Z"
+  },
+  {
+    "id": 2,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e02",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "PROFILE_UPDATED",
+    "subject": "Your profile was updated",
+    "message": "Hi Jamila, the details of your Amigoscode profile were just updated. If this wasn't you, please contact support.",
+    "sentAt": "2026-12-13T11:00:00Z"
+  },
+  {
+    "id": 3,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e03",
+    "customerId": 2,
+    "recipientEmail": "ali@amigoscode.com",
+    "recipientName": "Ali",
+    "type": "GOODBYE",
+    "subject": "Goodbye from Amigoscode",
+    "message": "Hi Ali, your Amigoscode account has been deleted. We're sorry to see you go!",
+    "sentAt": "2026-12-13T09:00:00Z"
+  }
+]

@@ -1,116 +1,104 @@
-import { Component, OnInit } from '@angular/core';
-import { CustomerDTO } from '../../models/customer-dto';
-import { CustomerService } from '../../services/customer/customer.service';
-import { CustomerRegistrationRequest } from '../../models/customer-registration-request';
+import { Component, OnInit, inject, signal } from '@angular/core';
 import { ConfirmationService, MessageService } from 'primeng/api';
+import { ButtonModule } from 'primeng/button';
+import { DrawerModule } from 'primeng/drawer';
+import { ConfirmDialogModule } from 'primeng/confirmdialog';
+import { ToastModule } from 'primeng/toast';
+import { ProgressSpinnerModule } from 'primeng/progressspinner';
+import { CustomerDTO } from '../../models/customer-dto';
+import { CustomerRegistrationRequest } from '../../models/customer-registration-request';
+import { CustomerService } from '../../services/customer/customer.service';
+import { CustomerCardComponent } from '../customer-card/customer-card.component';
+import { ManageCustomerComponent } from '../manage-customer/manage-customer.component';
+import { PageLayoutComponent } from '../page-layout/page-layout.component';
 
 @Component({
   selector: 'app-customer',
-  templateUrl: './customer.component.html',
-  styleUrls: ['./customer.component.scss']
+  imports: [
+    ButtonModule, DrawerModule, ConfirmDialogModule, ToastModule, ProgressSpinnerModule,
+    CustomerCardComponent, ManageCustomerComponent, PageLayoutComponent
+  ],
+  templateUrl: './customer.component.html'
 })
 export class CustomerComponent implements OnInit {
+  private readonly customerService = inject(CustomerService);
+  private readonly messageService = inject(MessageService);
+  private readonly confirmationService = inject(ConfirmationService);
 
-  display = false;
-  operation: 'create' | 'update' = 'create';
-  customers: Array<CustomerDTO> = [];
-  customer: CustomerRegistrationRequest = {};
-
-  constructor(
-    private customerService: CustomerService,
-    private messageService: MessageService,
-    private confirmationService: ConfirmationService
-  ) {}
+  readonly display = signal(false);
+  readonly operation = signal<'create' | 'update'>('create');
+  readonly customers = signal<CustomerDTO[]>([]);
+  readonly customer = signal<CustomerRegistrationRequest>({});
+  readonly loading = signal(false);
 
   ngOnInit(): void {
     this.findAllCustomers();
   }
 
-
-  private findAllCustomers() {
-    this.customerService.findAll()
-    .subscribe({
-      next: (data) => {
-        this.customers = data;
-        console.log(data);
-      }
-    })
+  private findAllCustomers(): void {
+    this.loading.set(true);
+    this.customerService.findAll().subscribe({
+      next: data => {
+        this.customers.set(data);
+        this.loading.set(false);
+      },
+      error: () => this.loading.set(false)
+    });
   }
 
-  save(customer: CustomerRegistrationRequest) {
-    if (customer) {
-      if (this.operation === 'create') {
-        this.customerService.registerCustomer(customer)
-        .subscribe({
-          next: () => {
-            this.findAllCustomers();
-            this.display = false;
-            this.customer = {};
-            this.messageService.add(
-              {severity:'success',
-                summary: 'Customer saved',
-                detail: `Customer ${customer.name} was successfully saved`
-              }
-            );
-          }
-        });
-      } else if (this.operation === 'update') {
-        this.customerService.updateCustomer(customer.id, customer)
-        .subscribe({
-          next: () => {
-            this.findAllCustomers();
-            this.display = false;
-            this.customer = {};
-            this.messageService.add(
-              {
-                severity:'success',
-                summary: 'Customer updated',
-                detail: `Customer ${customer.name} was successfully updated`
-              }
-            );
-          }
+  save(customer: CustomerRegistrationRequest): void {
+    const isCreate = this.operation() === 'create';
+    const request$ = isCreate
+      ? this.customerService.registerCustomer(customer)
+      : this.customerService.updateCustomer(customer.id, customer);
+
+    request$.subscribe({
+      next: () => {
+        this.findAllCustomers();
+        this.cancel();
+        this.messageService.add({
+          severity: 'success',
+          summary: isCreate ? 'Customer saved' : 'Customer updated',
+          detail: `Customer ${customer.name} was successfully ${isCreate ? 'saved' : 'updated'}`
         });
       }
-    }
+    });
   }
 
-  deleteCustomer(customer: CustomerDTO) {
+  deleteCustomer(customer: CustomerDTO): void {
     this.confirmationService.confirm({
       header: 'Delete customer',
-      message: `Are you sure you want to delete ${customer.name}? You can\'t undo this action afterwords`,
+      message: `Are you sure you want to delete ${customer.name}? You can't undo this action afterwards`,
       accept: () => {
-        this.customerService.deleteCustomer(customer.id)
-        .subscribe({
+        this.customerService.deleteCustomer(customer.id).subscribe({
           next: () => {
             this.findAllCustomers();
-            this.messageService.add(
-              {
-                severity:'success',
-                summary: 'Customer deleted',
-                detail: `Customer ${customer.name} was successfully deleted`
-              }
-            );
+            this.messageService.add({
+              severity: 'success',
+              summary: 'Customer deleted',
+              detail: `Customer ${customer.name} was successfully deleted`
+            });
           }
         });
       }
     });
   }
 
-  updateCustomer(customerDTO: CustomerDTO) {
-    this.display = true;
-    this.customer = customerDTO;
-    this.operation = 'update';
+  updateCustomer(customerDTO: CustomerDTO): void {
+    this.customer.set({ ...customerDTO });
+    this.operation.set('update');
+    this.display.set(true);
   }
 
-  createCustomer() {
-    this.display = true;
-    this.customer = {};
-    this.operation = 'create';
+  createCustomer(): void {
+    this.customer.set({});
+    this.operation.set('create');
+    this.display.set(true);
   }
 
-  cancel() {
-    this.display = false;
-    this.customer = {};
-    this.operation = 'create';
+  cancel(): void {
+    this.display.set(false);
+    this.customer.set({});
+    this.operation.set('create');
   }
 }

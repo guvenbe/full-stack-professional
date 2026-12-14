@@ -1,0 +1,1113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 9: Testing event-driven code · Full Stack Professional 2026</title>
+<meta name="claude:search" content="How to test Kafka consumers and producers properly: unit tests with fixed clocks and Mockito, @DataJpaTest and @WebMvcTest slices, a JWT contract test between services, and integration tests with real Kafka and Postgres in Testcontainers that prove deduplication, dead-lettering of poison pills and transactional rollback. Uses Awaitility instead of Thread.sleep, and covers the backend's outbox-to-Kafka contract test.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 9</p>
+    <h1>Prove it under failure: testing event-driven code</h1>
+    <p class="lede">Async code doesn't return anything you can assert on, and its most important behaviour only shows up when things break. You'll learn to test it anyway: duplicates, poison pills, rollbacks and the wire contract, all against real Kafka and real Postgres.</p>
+    <div class="meta"><span>~70 min</span><span>Testcontainers 2</span><span>Awaitility</span><span>JUnit 6</span><span>40 tests in ~30 s</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The test sends raw JSON to a real Kafka container. The application under test consumes it and writes to a real Postgres container. The test then polls the database with Awaitility until the expected row appears, and reads the dead letter topic for failures.">
+      <defs>
+        <marker id="t9h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="t9h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="12" y="24" width="150" height="282" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="200" y="24" width="150" height="120" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="380" y="24" width="128" height="120" rx="12" stroke-dasharray="6 4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="380" y="186" width="128" height="120" rx="12" stroke-dasharray="6 4" fill="rgb(255 255 255 / .35)"/>
+        <path d="M162 70C260 20 330 30 376 64" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#t9h2)"/>
+        <path d="M380 100H354" marker-end="url(#t9h1)"/>
+        <path d="M300 144C300 210 330 240 376 246" marker-end="url(#t9h1)"/>
+        <path d="M380 270H166" stroke="#ff7a1a" stroke-width="2.6" stroke-dasharray="6 4" marker-end="url(#t9h2)"/>
+        <path d="M380 124C300 170 220 190 166 200" stroke-dasharray="4 4" marker-end="url(#t9h1)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="87" y="56">Your test</text>
+        <text x="275" y="76">App under</text><text x="275" y="96">test</text>
+        <text x="444" y="78">Kafka</text>
+        <text x="444" y="240">Postgres</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="87" y="80">JUnit 6</text>
+        <text x="444" y="98">container</text>
+        <text x="444" y="260">container</text>
+        <text x="270" y="30">send raw JSON</text>
+        <text x="266" y="290">await().until(row exists)</text>
+        <text x="87" y="218">read the DLT</text>
+        <text x="275" y="120">@KafkaListener</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why event-driven code is awkward to test</h2>
+<p>Testing <code>calculateTax(100)</code> is easy: call it, check the return value. Now try testing "when a <code>CUSTOMER_REGISTERED</code> event arrives on Kafka, a welcome notification ends up in Postgres". There's no method to call and nothing comes back. The work happens on a different thread, at some point in the near future, inside a container you didn't start. And the parts that matter most (what happens on a duplicate? on garbage bytes? when sending fails halfway?) only appear when something goes wrong.</p>
+<p>That's exactly why people skip these tests, and exactly why we won't. In Chapters <a href="07-kafka-outbox.html">7</a> and <a href="08-notification-service.html">8</a> we wrote a lot of code whose whole job is to behave well under failure: the outbox, the inbox, the error handler, the dead letter topic, the transactional rollback. <strong>Failure handling you haven't tested is just optimism.</strong></p>
+<p>Our strategy, the same pyramid-ish shape from <a href="03-testing-strategy.html">Chapter 3</a>, applied to messaging:</p>
+<div class="bars">
+  <div class="row"><span>Unit</span><div class="track"><div class="fill" style="width:95%">factory, service, query service, relay · milliseconds · no Spring</div></div></div>
+  <div class="row"><span>Slice</span><div class="track"><div class="fill" style="width:60%">@DataJpaTest on Postgres 19 · @WebMvcTest with security · seconds</div></div></div>
+  <div class="row"><span>Contract</span><div class="track"><div class="fill" style="width:40%">JWT between services · JSON on the wire</div></div></div>
+  <div class="row"><span>Integration</span><div class="track"><div class="fill acc" style="width:30%">real Kafka + Postgres: dedupe, DLT, rollback · few, slower, priceless</div></div></div>
+</div>
+<p>Most of the logic is tested fast and in isolation. Then a handful of integration tests prove the pieces actually work together when real infrastructure misbehaves. Here's the notification service's suite at a glance (numbers from my own run of <code>mvn verify</code>, quoted in full at the end):</p>
+<div class="tiles">
+  <div class="tile"><b>40</b><span>tests in 9 classes</span></div>
+  <div class="tile"><b>~28 s</b><span>for the whole suite, Kafka and Postgres included</span></div>
+  <div class="tile"><b>98.7%</b><span>line coverage (230 of 233), 85% of branches</span></div>
+  <div class="tile"><b>2</b><span>Spring contexts for all the Kafka integration tests</span></div>
+</div>
+
+<h2 id="unit">Unit tests: the logic, without the plumbing</h2>
+<p>The trick to testable event handlers is to keep the listener thin (it just calls <code>NotificationService.handle</code>) and push the logic into plain classes. Those you can test with no Spring, no Kafka, no Docker.</p>
+
+<h3>The factory: pin the clock, cover every type</h3>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationFactoryTest.java (imports trimmed, one test omitted)</figcaption>
+<pre><code class="language-java">class NotificationFactoryTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-13T12:00:00Z");
+    private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
+
+    private final NotificationFactory underTest = new NotificationFactory(
+            List.of(new WelcomeTemplate(), new ProfileUpdatedTemplate(), new GoodbyeTemplate()), clock);
+
+    @ParameterizedTest(name = "{0} -&gt; {1}")
+    @CsvSource({
+            "CUSTOMER_REGISTERED, WELCOME,         Welcome to Amigoscode",
+            "CUSTOMER_UPDATED,    PROFILE_UPDATED, Your profile was updated",
+            "CUSTOMER_DELETED,    GOODBYE,         Goodbye from Amigoscode"
+    })
+    void everyEventTypeHasItsOwnNotification(CustomerEventType eventType,
+                                             NotificationType expectedType,
+                                             String expectedSubjectPrefix) {
+        Notification notification = underTest.create(event(eventType));
+
+        assertThat(notification.getType()).isEqualTo(expectedType);
+        assertThat(notification.getSubject()).startsWith(expectedSubjectPrefix);
+        assertThat(notification.getMessage()).contains("Jamila");
+    }
+
+    @Test
+    void blankNameFallsBackToGenericGreeting() {
+        var event = new CustomerEvent(UUID.randomUUID(), CustomerEventType.CUSTOMER_DELETED,
+                7L, " ", "anon@amigoscode.com", NOW);
+
+        Notification notification = underTest.create(event);
+
+        assertThat(notification.getMessage()).startsWith("Hi there,");
+    }
+
+    @Test
+    void failsFastWhenAnEventTypeHasNoTemplate() {
+        assertThatThrownBy(() -&gt; new NotificationFactory(List.of(new WelcomeTemplate()), clock))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("CUSTOMER_UPDATED")
+                .hasMessageContaining("CUSTOMER_DELETED");
+    }
+
+    @Test
+    void failsFastWhenTwoTemplatesClaimTheSameEventType() {
+        assertThatThrownBy(() -&gt; new NotificationFactory(
+                List.of(new WelcomeTemplate(), new WelcomeTemplate()), clock))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Two templates");
+    }
+}</code></pre></figure>
+<p>Three habits worth stealing. A <strong>fixed <code>Clock</code></strong> makes <code>sentAt</code> assertable to the nanosecond; this is why the app injects a <code>Clock</code> bean instead of calling <code>Instant.now()</code>. A <strong>parameterized test</strong> covers every event type in one method, and adding a fourth type means adding one line. And the two fail-fast tests protect the registry's startup checks, so nobody "simplifies" them away. Notice the factory is built with real templates, not mocks: they're pure functions, mocking them would test nothing.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>NotificationFactoryTest</code>, put the cursor inside <code>blankNameFallsBackToGenericGreeting</code> and press <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> to run just that test (neotest, from the <code>test.core</code> extra)</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file; <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the summary tree, where each <code>everyEventTypeHasItsOwnNotification</code> case shows up separately</li>
+  <li>A red mark in the gutter? <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows that test's output in a float</li>
+  <li>(Reading along in the browser? This site has Vim keys too: <kbd>j</kbd> / <kbd>k</kbd> scroll, <kbd>?</kbd> lists them.)</li>
+</ul></div>
+<h3>The service: order matters, failures must escape</h3>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationServiceTest.java (imports and field declarations trimmed)</figcaption>
+<pre><code class="language-java">@Test
+void newEventIsRecordedStoredAndSent() {
+    CustomerEvent event = event(CustomerEventType.CUSTOMER_REGISTERED);
+    Notification notification = mock(Notification.class);
+    given(processedEvents.existsById(event.eventId())).willReturn(false);
+    given(factory.create(event)).willReturn(notification);
+    given(notifications.save(notification)).willReturn(notification);
+
+    Optional&lt;Notification&gt; result = underTest.handle(event);
+
+    assertThat(result).containsSame(notification);
+    // inbox row first, then the notification, and only then the side effect
+    InOrder inOrder = inOrder(processedEvents, notifications, sender);
+    ArgumentCaptor&lt;ProcessedEvent&gt; inbox = ArgumentCaptor.forClass(ProcessedEvent.class);
+    inOrder.verify(processedEvents).saveAndFlush(inbox.capture());
+    inOrder.verify(notifications).save(notification);
+    inOrder.verify(sender).send(notification);
+
+    assertThat(inbox.getValue().getId()).isEqualTo(event.eventId());
+    assertThat(inbox.getValue().getProcessedAt()).isEqualTo(NOW);
+    assertThat(inbox.getValue().isNew()).isTrue();
+}
+
+@Test
+void duplicateEventIsIgnored() {
+    CustomerEvent event = event(CustomerEventType.CUSTOMER_UPDATED);
+    given(processedEvents.existsById(event.eventId())).willReturn(true);
+
+    Optional&lt;Notification&gt; result = underTest.handle(event);
+
+    assertThat(result).isEmpty();
+    verify(processedEvents, never()).saveAndFlush(any());
+    verifyNoInteractions(notifications, factory, sender);
+}
+
+@Test
+void sendFailureIsNotSwallowedSoTheTransactionRollsBackAndKafkaRetries() {
+    CustomerEvent event = event(CustomerEventType.CUSTOMER_DELETED);
+    Notification notification = mock(Notification.class);
+    given(factory.create(event)).willReturn(notification);
+    given(notifications.save(notification)).willReturn(notification);
+    willThrow(new IllegalStateException("SMTP down")).given(sender).send(notification);
+
+    assertThatThrownBy(() -&gt; underTest.handle(event))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("SMTP down");
+}</code></pre></figure>
+<p><code>InOrder</code> is the star here. The <em>order</em> of the three calls is a design decision: inbox first (so a duplicate fails before anything else happens), side effect last (so we never send for a row we couldn't store). A test that only checked "all three were called" would let someone reorder them and break the guarantee. The third test looks almost silly, "the exception comes out", but it guards against the most common bug in message handlers: a well-meaning <code>try { … } catch (Exception e) { log.error(…); }</code> that swallows the error, commits the transaction, commits the offset, and loses the notification forever.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>From <code>NotificationServiceTest</code>, <kbd>g</kbd><kbd>d</kbd> on <code>handle</code> opens <code>NotificationService</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back to the test</li>
+  <li>Prove <code>InOrder</code> earns its keep: in <code>handle</code>, move the <code>saveAndFlush</code> line below <code>notifications.save(...)</code> with <kbd>d</kbd><kbd>d</kbd> then <kbd>j</kbd> <kbd>p</kbd></li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> re-runs the last test from anywhere: <code>newEventIsRecordedStoredAndSent</code> goes red. <kbd>u</kbd> <kbd>u</kbd> restores the order, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> again for green</li>
+</ul></div>
+<h3>The query service: hostile input</h3>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationQueryServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@ParameterizedTest(name = "page={0}, size={1} -&gt; PageRequest({2}, {3})")
+@CsvSource({
+        "0,   20,  0, 20",
+        "2,   5,   2, 5",
+        "-1,  20,  0, 20",   // negative page -&gt; first page
+        "0,   0,   0, 1",    // size at least 1
+        "0,   500, 0, 100"   // size capped
+})
+void pagingIsSanitised(int page, int size, int expectedPage, int expectedSize) {
+    underTest.findAll(page, size);
+
+    verify(repository).findAllByOrderBySentAtDescIdDesc(PageRequest.of(expectedPage, expectedSize));
+}</code></pre></figure>
+<p>Five rows, five edge cases, all readable at a glance. The comments in the <code>@CsvSource</code> are the specification.</p>
+
+<h2 id="slices">Slices: real Postgres, real security</h2>
+
+<h3><code>@DataJpaTest</code> against Postgres 19</h3>
+<p>A slice test boots only part of Spring. <code>@DataJpaTest</code> gives you JPA, Flyway, the repositories and a transaction per test (rolled back afterwards), and nothing else. The important choice: we run it against <strong>real Postgres in Docker</strong>, not H2. Our schema uses <code>TIMESTAMP WITH TIME ZONE</code>, <code>BIGSERIAL</code> and real constraints, and the whole point of these tests is that the constraints are real.</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationRepositoryTest.java (excerpt)</figcaption>
+<pre><code class="language-java">/**
+ * JPA slice against a REAL Postgres (not H2): Flyway runs V1, Hibernate validates the
+ * mapping against it, and the UNIQUE / PRIMARY KEY constraints are the real thing.
+ */
+@DataJpaTest
+@Testcontainers
+class NotificationRepositoryTest {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:19.0-alpine")
+            .withTmpFs(Map.of("/var/lib/postgresql", "rw")); // data in RAM: faster
+
+    @Autowired
+    private NotificationRepository notifications;
+
+    @Autowired
+    private ProcessedEventRepository processedEvents;
+
+    @Test
+    void processedEventPrimaryKeyRejectsDuplicates() {
+        UUID eventId = UUID.randomUUID();
+        processedEvents.saveAndFlush(new ProcessedEvent(eventId, CustomerEventType.CUSTOMER_REGISTERED, Instant.now()));
+
+        assertThat(processedEvents.existsById(eventId)).isTrue();
+        // Because ProcessedEvent implements Persistable (isNew = true) this is an INSERT, not a merge,
+        // so the database's PRIMARY KEY constraint does the deduplication for us.
+        assertThatThrownBy(() -&gt; processedEvents.saveAndFlush(
+                new ProcessedEvent(eventId, CustomerEventType.CUSTOMER_REGISTERED, Instant.now())))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void eventIdIsUniqueInNotificationTable() {
+        UUID eventId = UUID.randomUUID();
+        Instant now = Instant.now();
+        notifications.saveAndFlush(new Notification(eventId, 1L, "a@b.com", "A",
+                NotificationType.WELCOME, "s", "m", now));
+
+        assertThatThrownBy(() -&gt; notifications.saveAndFlush(new Notification(eventId, 1L, "a@b.com", "A",
+                NotificationType.WELCOME, "s", "m", now)))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+}</code></pre></figure>
+<p><code>processedEventPrimaryKeyRejectsDuplicates</code> is the test that caught the <code>Persistable</code> gotcha from <a href="08-notification-service.html">Chapter 8</a>. Without <code>Persistable</code>, the second <code>saveAndFlush</code> would <code>merge</code>, quietly update the existing row, and this assertion would fail. It's a perfect example of a test that only means something against a real database. The class also tests paging and newest-first ordering with fixed timestamps (omitted here).</p>
+<p><code>@ServiceConnection</code> is Boot's way of saying "point <code>spring.datasource.*</code> at this container". No <code>@DynamicPropertySource</code>, no copying JDBC URLs around.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: tmpfs, and the full Docker disk</p>
+  <p>On the machine this was built on, Docker Desktop's disk was 100% full and Postgres's <code>initdb</code> died with "No space left on device". Rather than prune someone's images, the containers were moved to <strong>tmpfs</strong>: the data directory lives in RAM. Tests got faster as a bonus. Since Postgres 18 the image keeps data under <code>/var/lib/postgresql/&lt;major&gt;/docker</code>, so mount the parent, <code>/var/lib/postgresql</code>. For Kafka see the harness section: it needs one extra flag.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>NotificationRepositoryTest</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and pick <code>processedEventPrimaryKeyRejectsDuplicates</code>, then <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd></li>
+  <li>The first run pulls and starts Postgres; <kbd>Space</kbd><kbd>t</kbd><kbd>O</kbd> opens the output panel so you can watch Testcontainers and Flyway instead of staring at a spinner</li>
+  <li>Stuck because Docker isn't running? <kbd>Space</kbd><kbd>t</kbd><kbd>S</kbd> stops the run</li>
+</ul></div>
+<h3><code>@WebMvcTest</code> with <code>jwt()</code> and CORS</h3>
+<p>The web slice boots MVC, our controller and, because we <code>@Import</code> it, our real <code>SecurityConfig</code>. The query service is a mock. This tests <em>our rules</em>: which URLs need a token, what JSON comes back, which origins are allowed.</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationControllerTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@WebMvcTest(NotificationController.class)
+@Import(SecurityConfig.class)
+@EnableConfigurationProperties({JwtProperties.class, CorsProperties.class})
+class NotificationControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private NotificationQueryService queryService;
+
+    @Test
+    void returns401WithoutToken() throws Exception {
+        mockMvc.perform(get("/api/v1/notifications"))
+                .andExpect(status().isUnauthorized())
+                // Spring Security 7 also advertises RFC 9728 resource metadata in this header
+                .andExpect(header().string("WWW-Authenticate", org.hamcrest.Matchers.startsWith("Bearer")));
+
+        verifyNoInteractions(queryService);
+    }
+
+    @Test
+    void listsNotificationsWithDefaultPaging() throws Exception {
+        given(queryService.findAll(0, 20)).willReturn(List.of(
+                response(2, 1, NotificationType.PROFILE_UPDATED),
+                response(1, 1, NotificationType.WELCOME)));
+
+        mockMvc.perform(get("/api/v1/notifications").with(jwt()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].id").value(2))
+                .andExpect(jsonPath("$[0].type").value("PROFILE_UPDATED"))
+                .andExpect(jsonPath("$[1].type").value("WELCOME"))
+                .andExpect(jsonPath("$[0].sentAt").value("2026-12-13T10:15:30Z"));
+    }
+
+    @Test
+    void corsPreflightFromReactDevServerIsAllowed() throws Exception {
+        mockMvc.perform(options("/api/v1/notifications")
+                        .header("Origin", "http://localhost:5173")
+                        .header("Access-Control-Request-Method", "GET")
+                        .header("Access-Control-Request-Headers", "Authorization"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "http://localhost:5173"));
+    }
+
+    @Test
+    void corsPreflightFromUnknownOriginIsRejected() throws Exception {
+        mockMvc.perform(options("/api/v1/notifications")
+                        .header("Origin", "https://evil.example.com")
+                        .header("Access-Control-Request-Method", "GET"))
+                .andExpect(status().isForbidden());
+    }
+}</code></pre></figure>
+<p><code>.with(jwt())</code> from <code>spring-security-test</code> drops an already-authenticated JWT straight into the security context, skipping signature verification. That's exactly what you want in a web slice: you're testing authorization rules and JSON, not cryptography. The two CORS tests are the ones that save you an hour of staring at a browser console wondering why the React app gets blocked. There's also a garbage-token test that goes through the real decoder and expects 401.</p>
+
+<h2 id="jwt-contract">A contract test between two services</h2>
+<p><code>.with(jwt())</code> skips the decoder, so who checks that the backend's real tokens are accepted? Without a test, the answer is "the first user after deploy". This test mints tokens with <strong>jjwt, exactly the way the backend's <code>JWTUtil</code> does</strong>, and feeds them to the notification service's <strong>real</strong> <code>JwtDecoder</code>:</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/support/BackendJwt.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Issues tokens exactly like the backend's JWTUtil (jjwt 0.13): same secret, same
+ * {@code Keys.hmacShaKeyFor(secret.getBytes())}, same claims, same explicit {@code Jwts.SIG.HS256}.
+ */
+public final class BackendJwt {
+
+    public static final String SECRET =
+            "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
+    public static final String ISSUER = "https://amigoscode.com";
+
+    public static SecretKey signingKey(String secret) {
+        return Keys.hmacShaKeyFor(secret.getBytes());
+    }
+
+    public static String issueToken(String subject, List&lt;String&gt; scopes) {
+        return Jwts.builder()
+                .claims(Map.of("scopes", scopes))
+                .subject(subject)
+                .issuer(ISSUER)
+                .issuedAt(Date.from(Instant.now()))
+                .expiration(Date.from(Instant.now().plus(15, DAYS)))
+                .signWith(signingKey(SECRET), Jwts.SIG.HS256)
+                .compact();
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/security/JwtCompatibilityTest.java (excerpt)</figcaption>
+<pre><code class="language-java">class JwtCompatibilityTest {
+
+    private final JwtDecoder decoder = new SecurityConfig().jwtDecoder(
+            new JwtProperties(BackendJwt.SECRET, "HS256", BackendJwt.ISSUER));
+
+    private static String algOf(String token) {
+        return new String(Base64.getUrlDecoder().decode(token.split("\\.")[0]), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    void decoderAcceptsTokenIssuedLikeTheBackend() {
+        String token = BackendJwt.issueToken("jamila@amigoscode.com", List.of("ROLE_USER"));
+
+        Jwt jwt = decoder.decode(token);
+
+        assertThat(algOf(token)).contains("\"alg\":\"HS256\"");
+        assertThat(jwt.getSubject()).isEqualTo("jamila@amigoscode.com");
+        assertThat(jwt.getIssuer()).hasToString(BackendJwt.ISSUER);
+        assertThat(jwt.getClaimAsStringList("scopes")).containsExactly("ROLE_USER");
+    }
+
+    @Test
+    void withoutExplicitAlgorithmJjwtWouldPickHs512AndOurDecoderWouldRejectIt() {
+        // the pitfall: signWith(key) alone chooses the strongest HMAC the key allows
+        assertThat(BackendJwt.SECRET.getBytes(StandardCharsets.UTF_8)).hasSize(67); // &gt;= 64 bytes
+        String token = Jwts.builder()
+                .subject("jamila@amigoscode.com")
+                .issuer(BackendJwt.ISSUER)
+                .expiration(Date.from(Instant.now().plus(1, DAYS)))
+                .signWith(BackendJwt.signingKey(BackendJwt.SECRET))
+                .compact();
+
+        assertThat(algOf(token)).contains("\"alg\":\"HS512\"");
+        assertThatThrownBy(() -&gt; decoder.decode(token)).isInstanceOf(JwtException.class);
+
+        // ...which is exactly what jwt.mac-algorithm=HS512 is for
+        JwtDecoder hs512Decoder = new SecurityConfig().jwtDecoder(
+                new JwtProperties(BackendJwt.SECRET, "HS512", BackendJwt.ISSUER));
+        assertThat(hs512Decoder.decode(token).getSubject()).isEqualTo("jamila@amigoscode.com");
+    }
+}</code></pre></figure>
+<p>The second test is my favourite kind of test: it <strong>documents a trap</strong>. It asserts the secret is 67 bytes, shows that <code>signWith(key)</code> without an algorithm produces HS512, proves our HS256 decoder rejects it, and shows the config switch that would accept it. Anyone tempted to "clean up" the backend's explicit <code>Jwts.SIG.HS256</code> will find this test first. The remaining tests reject a token signed with another secret, an expired token and a wrong issuer, and check that an unsupported algorithm name fails at startup.</p>
+<p>Notice the test news up <code>SecurityConfig</code> directly and calls its <code>@Bean</code> method. No Spring context at all: it runs in well under a second.</p>
+<div class="callout theory">
+  <p class="t">Theory: contract tests</p>
+  <p>When two services talk, each side's own tests pass happily against its own <em>assumptions</em> about the other. A contract test pins the shared assumption in code: "a token made like <em>this</em> is accepted <em>there</em>". Here the provider's behaviour is replicated in the consumer's test (via jjwt), and on the backend side <code>CustomerEventJsonTest</code> and <code>CustomerOutboxKafkaIT</code> pin the event JSON. Tools like Pact formalise this with shared contract files; the idea is the same.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>BackendJwt</code> lists its users: <code>JwtCompatibilityTest</code> and <code>CustomerEventIntegrationTest</code></li>
+  <li>Open <code>JwtCompatibilityTest</code> and the main <code>SecurityConfig</code> side by side with <kbd>Space</kbd><kbd>|</kbd> to see exactly which <code>@Bean</code> method the test calls</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> inside <code>decoderAcceptsTokenIssuedLikeTheBackend</code>: no Spring context, so it's back before you've let go of the keys</li>
+</ul></div>
+<div class="quiz" data-answer="c">
+  <p class="q">The web slice test uses <code>.with(jwt())</code>. Which bug could it never catch?</p>
+  <div class="opts">
+    <button data-k="a" type="button">An endpoint that accidentally allows anonymous access</button>
+    <button data-k="b" type="button">A CORS rule that blocks the React dev server</button>
+    <button data-k="c" type="button">The backend signing with HS512 while our decoder expects HS256</button>
+  </div>
+  <p class="explain"><code>jwt()</code> puts an authenticated token straight into the security context, so the decoder never runs. Algorithm, secret and issuer mismatches are invisible to it. That's what <code>JwtCompatibilityTest</code> is for: different tests, different blind spots.</p>
+</div>
+
+<h2 id="harness">The integration harness: real Kafka, real Postgres</h2>
+<p>Now the big guns. For the integration tests we start the whole application with <code>@SpringBootTest</code>, against Kafka 4.4 and Postgres 19 in Docker. Here's the base class every Kafka integration test extends:</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/support/AbstractIntegrationTest.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Real Postgres + real Kafka in Docker, shared by all integration test classes
+ * (singleton container pattern: started once per JVM, stopped by Ryuk at the end).
+ * {@code @ServiceConnection} makes Boot point spring.datasource.* and
+ * spring.kafka.bootstrap-servers at the containers - no @DynamicPropertySource needed.
+ */
+@SpringBootTest(properties = {
+        // fast retries so the tests don't wait 1s, 2s, 4s...
+        "app.kafka.retry.initial-interval=100ms",
+        "app.kafka.retry.max-interval=500ms",
+        "app.kafka.retry.max-retries=2"
+})
+public abstract class AbstractIntegrationTest {
+
+    // tmpfs = data lives in RAM: faster tests, nothing written to Docker's disk.
+    // mode=1777: the apache/kafka image runs as a non-root user, a default tmpfs is root-only.
+    @ServiceConnection
+    protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:19.0-alpine")
+            .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+    @ServiceConnection
+    protected static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.4.0")
+            .withEnv("KAFKA_LOG_DIRS", "/var/lib/kafka/data")
+            .withTmpFs(Map.of("/var/lib/kafka/data", "rw,mode=1777", "/opt/kafka/logs", "rw,mode=1777"));
+
+    static {
+        POSTGRES.start();
+        KAFKA.start();
+    }
+}</code></pre></figure>
+<p>A few decisions packed in there:</p>
+<ul>
+  <li><strong>Singleton containers.</strong> The containers are <code>static final</code> and started in a static block, not with <code>@Container</code>. They start once per test JVM and are shared by every subclass. Testcontainers' Ryuk sidecar removes them when the JVM exits. With <code>@Container</code> on each class, you'd pay the Kafka startup cost per class.</li>
+  <li><strong>Shared Spring context.</strong> Every subclass has the same configuration, so Spring's test context cache boots the app once and reuses it.</li>
+  <li><strong>Fast retries.</strong> The production backoff (1 s, 2 s, 4 s) would make the DLT tests take seconds each. Overriding three properties keeps the same behaviour at a tenth of the time.</li>
+  <li><strong>tmpfs with <code>mode=1777</code> for Kafka.</strong> The <code>apache/kafka</code> image runs as a non-root user, and a default tmpfs mount is writable only by root. Without the mode the broker can't write its log directory and dies on startup.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 460" role="img" aria-label="The test harness. On the left, the test JVM contains the JUnit test method, a String KafkaTemplate built by KafkaTestSupport, a raw KafkaConsumer for reading the dead letter topic, the Spring repositories and MockMvc. In the middle, the Spring application context of the notification service with the listener, error handler, NotificationService and SecurityConfig. On the right, Docker runs a Kafka 4.4 KRaft container and a Postgres 19 container, both on tmpfs. ServiceConnection wires the context to both containers. The test sends raw JSON to Kafka, the listener consumes it and writes to Postgres, the test polls Postgres through the repositories with Awaitility, reads the DLT with the raw consumer, and calls the REST API through MockMvc with a backend-style JWT.">
+  <defs>
+    <marker id="t9d1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="t9d2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="250" height="420" rx="14"/>
+  <text class="ttl" x="36" y="46">Test JVM: the test</text>
+  <rect class="box hl" x="36" y="62" width="218" height="40" rx="8"/><text class="lbl" x="48" y="87">@Test method</text>
+  <rect class="box" x="36" y="122" width="218" height="44" rx="8"/><text class="lbl" x="48" y="141">KafkaTestSupport</text><text class="sm" x="48" y="158">stringTemplate(): raw JSON producer</text>
+  <rect class="box" x="36" y="186" width="218" height="44" rx="8"/><text class="lbl" x="48" y="205">findRecord(DLT, key)</text><text class="sm" x="48" y="222">raw consumer, fresh group</text>
+  <rect class="box" x="36" y="250" width="218" height="44" rx="8"/><text class="lbl" x="48" y="269">repositories</text><text class="sm" x="48" y="286">polled with Awaitility</text>
+  <rect class="box" x="36" y="314" width="218" height="44" rx="8"/><text class="lbl" x="48" y="333">MockMvc + BackendJwt</text><text class="sm" x="48" y="350">REST with a real HS256 token</text>
+  <rect class="box" x="36" y="378" width="218" height="44" rx="8"/><text class="lbl" x="48" y="397">@MockitoBean sender</text><text class="sm" x="48" y="414">rollback tests only</text>
+
+  <rect class="box sky" x="330" y="20" width="230" height="420" rx="14"/>
+  <text class="ttl" x="346" y="46">Spring context (app)</text>
+  <rect class="box hl" x="346" y="80" width="198" height="40" rx="8"/><text class="lbl" x="358" y="105">CustomerEventListener</text>
+  <rect class="box" x="346" y="140" width="198" height="40" rx="8"/><text class="lbl" x="358" y="165">DefaultErrorHandler + DLT</text>
+  <rect class="box" x="346" y="200" width="198" height="40" rx="8"/><text class="lbl" x="358" y="225">NotificationService</text>
+  <rect class="box" x="346" y="314" width="198" height="44" rx="8"/><text class="lbl" x="358" y="333">Controller + Security</text><text class="sm" x="358" y="350">real JwtDecoder</text>
+  <text class="sm" x="346" y="282">fast retries: 100 ms, max 2</text>
+
+  <rect class="box" x="640" y="40" width="240" height="160" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="656" y="66">Kafka 4.4 (KRaft)</text>
+  <text class="sm" x="656" y="84">apache/kafka:4.4.0 · tmpfs mode=1777</text>
+  <rect class="box" x="656" y="100" width="208" height="34" rx="6"/><text class="lbl" x="668" y="122">customer.events</text>
+  <rect class="box hl" x="656" y="146" width="208" height="34" rx="6"/><text class="lbl acc" x="668" y="168">customer.events.DLT</text>
+
+  <rect class="box" x="640" y="250" width="240" height="140" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="656" y="276">Postgres 19</text>
+  <text class="sm" x="656" y="294">postgres:19.0-alpine · tmpfs</text>
+  <text class="lbl" x="656" y="326">processed_event</text>
+  <text class="lbl" x="656" y="350">notification</text>
+  <text class="sm" x="656" y="374">Flyway V1 runs at startup</text>
+
+  <path class="ln acc" d="M254 144C450 0 560 60 652 112" marker-end="url(#t9d2)"/>
+  <text class="lbl acc" x="420" y="16">① send raw JSON</text>
+  <path class="ln" d="M652 120H548" marker-end="url(#t9d1)"/>
+  <text class="sm" x="560" y="136">② consume</text>
+  <path class="ln" d="M544 220C600 220 600 330 636 330" marker-end="url(#t9d1)"/>
+  <text class="sm" x="566" y="270">③ one tx</text>
+  <path class="ln acc" d="M636 350C450 420 330 300 258 272" marker-end="url(#t9d2)"/>
+  <text class="lbl acc" x="400" y="398">④ await until row exists</text>
+  <path class="ln dash" d="M652 168C500 250 330 230 258 210" marker-end="url(#t9d1)"/>
+  <text class="sm" x="600" y="236">⑤ read DLT</text>
+  <path class="ln" d="M254 336H342" marker-end="url(#t9d1)"/>
+  <path class="ln dash" d="M760 200V246"/>
+  <text class="sm" x="768" y="228">@ServiceConnection wires both</text>
+</svg>
+<figcaption>The test talks to Kafka exactly like any producer would (raw strings, no Spring serializers), and checks outcomes where they land: rows in Postgres, records on the DLT, JSON from the REST API.</figcaption>
+</figure>
+
+<p>Two small helpers keep the tests readable. They deliberately use plain Kafka clients with string and byte serializers, so the tests see exactly the bytes any other client would:</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/support/KafkaTestSupport.java (imports trimmed)</figcaption>
+<pre><code class="language-java">public final class KafkaTestSupport {
+
+    /** A plain String/String template - we send raw JSON, just like any other producer could. */
+    public static KafkaTemplate&lt;String, String&gt; stringTemplate(String bootstrapServers) {
+        return new KafkaTemplate&lt;&gt;(new DefaultKafkaProducerFactory&lt;&gt;(Map.of(
+                ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers,
+                ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class,
+                ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class)));
+    }
+
+    /** Reads the topic from the beginning until a record with the given key shows up. */
+    public static Optional&lt;ConsumerRecord&lt;String, byte[]&gt;&gt; findRecord(
+            String bootstrapServers, String topic, String key, Duration timeout) {
+        Map&lt;String, Object&gt; config = Map.of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers,
+                ConsumerConfig.GROUP_ID_CONFIG, "test-" + UUID.randomUUID(),
+                ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest",
+                ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class,
+                ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class);
+        try (var consumer = new KafkaConsumer&lt;String, byte[]&gt;(config)) {
+            consumer.subscribe(List.of(topic));
+            Instant deadline = Instant.now().plus(timeout);
+            while (Instant.now().isBefore(deadline)) {
+                for (ConsumerRecord&lt;String, byte[]&gt; record : consumer.poll(Duration.ofMillis(500))) {
+                    if (key.equals(record.key())) {
+                        return Optional.of(record);
+                    }
+                }
+            }
+            return Optional.empty();
+        }
+    }
+}</code></pre></figure>
+<p>A fresh random group id per call means the helper always reads the DLT from the beginning and never interferes with the app's own consumer group. Searching by key works because every test uses its own random <code>customerId</code>, which is the other trick that lets tests share one Kafka and one database without stepping on each other: no cleanup between tests, just data that can't collide.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>I</kbd> on the class name <code>AbstractIntegrationTest</code> shows its subclasses: <code>CustomerEventIntegrationTest</code> and <code>TransactionalRollbackIntegrationTest</code></li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> with the cursor on <code>@ServiceConnection</code> greps the project for every container wired up that way</li>
+  <li>In <code>KafkaTestSupport</code>, <kbd>K</kbd> on <code>ConsumerConfig.GROUP_ID_CONFIG</code> (or any client constant) shows the Kafka docs inline</li>
+</ul></div>
+<h2 id="awaitility">Waiting properly: Awaitility, not <code>Thread.sleep</code></h2>
+<p>After sending an event, the test has to wait for the listener. The beginner move is <code>Thread.sleep(5000)</code>. It's wrong in both directions at once:</p>
+<ul>
+  <li><strong>Too long, most of the time.</strong> The listener usually finishes in tens of milliseconds. Sleeping 5 seconds in 10 tests is almost a minute of nothing.</li>
+  <li><strong>Too short, some of the time.</strong> On a loaded CI machine, the first consumer rebalance can take longer than your sleep, and the test fails randomly. That's a flaky test, and flaky tests teach a team to ignore red builds.</li>
+</ul>
+<p><strong>Awaitility</strong> polls a condition until it's true or a timeout expires. It returns as soon as the condition holds (fast on a good day), and the timeout is a generous upper bound (robust on a bad day):</p>
+<figure class="code"><figcaption>Sleep vs await</figcaption>
+<pre><code class="language-java">// don't
+Thread.sleep(5000);
+assertThat(processedEvents.existsById(eventId)).isTrue();
+
+// do: polls every 100 ms by default, returns the moment it's true, fails after 20 s
+await().atMost(Duration.ofSeconds(20)).until(() -&gt; processedEvents.existsById(eventId));
+
+// or with full AssertJ messages on timeout
+await().atMost(Duration.ofSeconds(20)).untilAsserted(() -&gt;
+        assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId)).hasSize(1));</code></pre></figure>
+<div class="callout theory">
+  <p class="t">Theory: proving that something did NOT happen</p>
+  <p>"Wait until X happens" is easy. "Prove a duplicate did <em>not</em> create a second row" is not: how long do you wait for something that should never come? Sleeping is guessing again. The trick is a <strong>marker event</strong>: send the duplicates, then send one more event with the same key. Same key, same partition, processed strictly in order. Once the marker is processed, both duplicates have definitely been consumed, and you can assert on the final state with confidence. You'll see it in the next section.</p>
+</div>
+
+<h2 id="integration">The Kafka integration tests</h2>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/kafka/CustomerEventIntegrationTest.java (imports trimmed, one test omitted)</figcaption>
+<pre><code class="language-java">/**
+ * End to end through real infrastructure: raw JSON on Kafka -&gt; listener -&gt; Postgres -&gt; REST.
+ * Each test uses its own random customerId so tests don't see each other's rows.
+ */
+@AutoConfigureMockMvc
+class CustomerEventIntegrationTest extends AbstractIntegrationTest {
+
+    private static final String TOPIC = "customer.events";
+    private static final String DLT = "customer.events.DLT";
+
+    @Autowired private NotificationRepository notifications;
+    @Autowired private ProcessedEventRepository processedEvents;
+    @Autowired private MockMvc mockMvc;
+
+    private KafkaTemplate&lt;String, String&gt; kafka;
+    private long customerId;
+
+    @BeforeEach
+    void setUp() {
+        kafka = KafkaTestSupport.stringTemplate(KAFKA.getBootstrapServers());
+        customerId = ThreadLocalRandom.current().nextLong(1_000, 1_000_000_000);
+    }
+
+    private void send(String key, String value) throws Exception {
+        kafka.send(TOPIC, key, value).get(); // .get(): make sure it really reached the broker
+    }
+
+    @Test
+    void registrationEventCreatesWelcomeNotificationVisibleOverRest() throws Exception {
+        UUID eventId = UUID.randomUUID();
+
+        send(String.valueOf(customerId),
+                json(eventId, CUSTOMER_REGISTERED, customerId, "Jamila", "jamila@amigoscode.com"));
+
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -&gt;
+                assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId))
+                        .singleElement()
+                        .satisfies(n -&gt; {
+                            assertThat(n.getEventId()).isEqualTo(eventId);
+                            assertThat(n.getType()).isEqualTo(NotificationType.WELCOME);
+                            assertThat(n.getSubject()).isEqualTo("Welcome to Amigoscode, Jamila!");
+                            assertThat(n.getRecipientEmail()).isEqualTo("jamila@amigoscode.com");
+                        }));
+        assertThat(processedEvents.existsById(eventId)).isTrue();
+
+        // ...and the frontend can read it with a token issued by the backend
+        String token = BackendJwt.issueToken("jamila@amigoscode.com", List.of("ROLE_USER"));
+        mockMvc.perform(get("/api/v1/notifications/customers/{id}", customerId)
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].eventId").value(eventId.toString()))
+                .andExpect(jsonPath("$[0].type").value("WELCOME"));
+    }
+
+    @Test
+    void duplicateEventIsProcessedOnlyOnce() throws Exception {
+        UUID eventId = UUID.randomUUID();
+        String payload = json(eventId, CUSTOMER_UPDATED, customerId, "Jamila", "jamila@amigoscode.com");
+
+        // at-least-once delivery: the outbox relay may publish the same event twice
+        send(String.valueOf(customerId), payload);
+        send(String.valueOf(customerId), payload);
+        // a marker event AFTER the duplicates on the same partition: once it is processed,
+        // we know both copies of the duplicate have been consumed too
+        UUID markerId = UUID.randomUUID();
+        send(String.valueOf(customerId), json(markerId, CUSTOMER_DELETED, customerId, "Jamila", "jamila@amigoscode.com"));
+
+        await().atMost(Duration.ofSeconds(20)).until(() -&gt; processedEvents.existsById(markerId));
+
+        assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId))
+                .extracting(Notification::getEventId)
+                .containsExactlyInAnyOrder(eventId, markerId); // one row per eventId, not three
+    }
+
+    @Test
+    void poisonPillGoesToDeadLetterTopicAndDoesNotBlockThePartition() throws Exception {
+        String key = String.valueOf(customerId);
+        String poisonPill = "{this is not json";
+
+        send(key, poisonPill);
+        // a valid event behind the poison pill on the same partition must still be processed
+        UUID nextEventId = UUID.randomUUID();
+        send(key, json(nextEventId, CUSTOMER_REGISTERED, customerId, "Next", "next@amigoscode.com"));
+
+        ConsumerRecord&lt;String, byte[]&gt; dead = KafkaTestSupport
+                .findRecord(KAFKA.getBootstrapServers(), DLT, key, Duration.ofSeconds(20))
+                .orElseThrow(() -&gt; new AssertionError("poison pill not found on " + DLT));
+
+        assertThat(new String(dead.value(), StandardCharsets.UTF_8)).isEqualTo(poisonPill); // original bytes
+        assertThat(new String(dead.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_TOPIC).value()))
+                .isEqualTo(TOPIC);
+        assertThat(new String(dead.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_FQCN).value()))
+                .contains("DeserializationException");
+
+        await().atMost(Duration.ofSeconds(20)).until(() -&gt; processedEvents.existsById(nextEventId));
+    }
+
+    @Test
+    void eventMissingRequiredFieldsIsDeadLettered() throws Exception {
+        String key = String.valueOf(customerId);
+        // valid JSON, but no eventId -&gt; the record's compact constructor rejects it
+        String invalid = """
+                {"type":"CUSTOMER_REGISTERED","customerId":%d,"name":"X","email":"x@amigoscode.com"}
+                """.formatted(customerId).strip();
+
+        send(key, invalid);
+
+        assertThat(KafkaTestSupport.findRecord(KAFKA.getBootstrapServers(), DLT, key, Duration.ofSeconds(20)))
+                .isPresent();
+        assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId)).isEmpty();
+    }
+}</code></pre></figure>
+<p>What each one proves:</p>
+<ul>
+  <li><strong>Happy path, all the way to REST.</strong> Raw JSON in, a row with the right wording out, and the REST API returns it with a token minted like the backend's. That one test exercises deserialization, the listener transaction, the factory, both tables, the decoder and the controller.</li>
+  <li><strong>Duplicate.</strong> Same payload twice, then the marker. Exactly two rows: one for the event, one for the marker. Never three. This is the idempotent consumer, proven.</li>
+  <li><strong>Poison pill.</strong> Garbage lands on the DLT with its <em>original bytes</em> (not base64, thanks to the type-delegating serializer), the headers say where it came from and why, and the valid event right behind it on the same partition is still processed. That last line proves the partition isn't blocked.</li>
+  <li><strong>Invalid event.</strong> Perfectly valid JSON, but no <code>eventId</code>. The record's compact constructor throws inside Jackson, so it's treated exactly like garbage: DLT, no row.</li>
+</ul>
+<p>The omitted test sends registered, updated and deleted with the same key and checks the three notifications come back newest first: per-key ordering, end to end.</p>
+<div class="callout tip">
+  <p class="t">Why <code>.get()</code> after <code>send()</code>?</p>
+  <p><code>send()</code> is asynchronous. Without <code>.get()</code>, a broken producer configuration would show up as "the listener never processed anything" twenty seconds later, which sends you hunting in the wrong place. With <code>.get()</code> a send failure fails the test on the line that caused it.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>Thread.sleep</code>: zero hits in <code>notification-service/src/test</code>. Then search <code>untilAsserted</code> to see every wait in one list</li>
+  <li>In <code>CustomerEventIntegrationTest</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> on <code>poisonPillGoesToDeadLetterTopicAndDoesNotBlockThePartition</code>, then <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> and look for the <code>Sending record key=</code> line</li>
+  <li>Same move for the rollback class: <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> in <code>TransactionalRollbackIntegrationTest</code> runs both tests, and <kbd>g</kbd><kbd>d</kbd> on <code>NotificationSender</code> next to <code>@MockitoBean</code> reminds you what's being faked</li>
+</ul></div>
+<h2 id="rollback">Proving the rollback</h2>
+<p><a href="08-notification-service.html">Chapter 8</a> claimed: if sending fails, both inserts roll back and Kafka redelivers. It's a claim about the <em>interaction</em> between a database transaction and the Kafka error handler, so only an integration test can prove it. Here's the scenario the first test sets up, as a sequence:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 500" role="img" aria-label="Sequence diagram of the fail-once rollback test. The test sends an event to Kafka. Attempt 1: the listener begins a transaction, inserts processed_event and notification into Postgres, calls the mocked sender, which throws SMTP server unavailable; the transaction rolls back, the error handler seeks back without committing the offset. After 100 milliseconds, attempt 2: the listener begins a new transaction, the existence check finds nothing because attempt 1 was rolled back, inserts both rows, the sender succeeds, the transaction commits and the offset is committed. Meanwhile the test awaits processed_event and finally verifies the sender was called twice and exactly one notification row exists.">
+  <defs>
+    <marker id="t9s1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="t9s2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="20" width="110" height="40" rx="8"/><text class="ttl" x="75" y="46" text-anchor="middle">Test</text>
+  <rect class="box sky" x="190" y="20" width="110" height="40" rx="8"/><text class="ttl" x="245" y="46" text-anchor="middle">Kafka</text>
+  <rect class="box hl" x="360" y="20" width="170" height="40" rx="8"/><text class="ttl" x="445" y="46" text-anchor="middle">Listener + handler</text>
+  <rect class="box" x="590" y="20" width="120" height="40" rx="8"/><text class="ttl" x="650" y="46" text-anchor="middle">Postgres</text>
+  <rect class="box" x="760" y="20" width="120" height="40" rx="8"/><text class="ttl" x="820" y="46" text-anchor="middle">sender mock</text>
+  <path class="ln dash" d="M75 60V480"/><path class="ln dash" d="M245 60V480"/><path class="ln dash" d="M445 60V480"/><path class="ln dash" d="M650 60V480"/><path class="ln dash" d="M820 60V480"/>
+
+  <path class="ln" d="M75 90H241" marker-end="url(#t9s1)"/><text class="lbl" x="85" y="84">send(event E).get()</text>
+  <path class="ln" d="M245 112H441" marker-end="url(#t9s1)"/><text class="lbl" x="255" y="106">attempt 1</text>
+  <path class="ln" d="M445 136H646" marker-end="url(#t9s1)"/><text class="lbl" x="455" y="130">BEGIN · INSERT both rows</text>
+  <path class="ln" d="M445 160C700 160 760 160 816 160" marker-end="url(#t9s1)"/><text class="lbl" x="680" y="154">send()</text>
+  <path class="ln acc" d="M820 182H449" marker-end="url(#t9s2)"/><text class="lbl acc" x="600" y="198">throws "SMTP server unavailable"</text>
+  <path class="ln acc" d="M445 216H646" marker-end="url(#t9s2)"/><text class="lbl acc" x="455" y="210">ROLLBACK (rows gone)</text>
+  <path class="ln dash" d="M445 240H249" marker-end="url(#t9s1)"/><text class="lbl" x="262" y="234">seek back, no offset commit</text>
+  <text class="sm" x="455" y="262">wait 100 ms (test backoff)</text>
+
+  <path class="ln" d="M245 290H441" marker-end="url(#t9s1)"/><text class="lbl" x="255" y="284">attempt 2 (same record)</text>
+  <path class="ln" d="M445 314H646" marker-end="url(#t9s1)"/><text class="lbl" x="455" y="308">existsById(E)? no</text>
+  <path class="ln" d="M445 338H646" marker-end="url(#t9s1)"/><text class="lbl" x="455" y="332">INSERT both rows</text>
+  <path class="ln" d="M445 362C700 362 760 362 816 362" marker-end="url(#t9s1)"/><text class="lbl" x="680" y="356">send() OK</text>
+  <path class="ln" d="M445 388H646" marker-end="url(#t9s1)"/><text class="lbl" x="455" y="382">COMMIT</text>
+  <path class="ln dash" d="M445 410H249" marker-end="url(#t9s1)"/><text class="lbl" x="290" y="404">commit offset</text>
+
+  <path class="ln dash" d="M75 440H646" marker-end="url(#t9s1)"/><text class="lbl" x="85" y="434">await: processed_event E exists?</text>
+  <text class="lbl acc" x="85" y="470">verify sender called 2×, exactly 1 notification row</text>
+</svg>
+<figcaption>If attempt 1 had leaked its rows, attempt 2's existence check would say "yes", skip the event, and the sender would be called only once. The count of sender calls is the witness for the rollback.</figcaption>
+</figure>
+
+<p>The sender is replaced with a Mockito mock that fails on demand:</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/kafka/TransactionalRollbackIntegrationTest.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Proves the DB transaction + Kafka retry interplay when the side effect (sending) fails.
+ * &lt;p&gt;
+ * Uses its own topic: this test class gets a different Spring context (because of the
+ * MockitoBean), and the cached context from other test classes is still running a
+ * listener on {@code customer.events} in the same consumer group.
+ */
+@TestPropertySource(properties = "app.kafka.topic.customer-events=customer.events.rollback-test")
+class TransactionalRollbackIntegrationTest extends AbstractIntegrationTest {
+
+    private static final String TOPIC = "customer.events.rollback-test";
+    private static final String DLT = TOPIC + ".DLT";
+
+    @MockitoBean
+    private NotificationSender sender;
+    @Autowired
+    private NotificationRepository notifications;
+    @Autowired
+    private ProcessedEventRepository processedEvents;
+
+    @Test
+    void failedSendRollsBackThenRetrySucceedsWithExactlyOneRow() throws Exception {
+        long customerId = ThreadLocalRandom.current().nextLong(1_000, 1_000_000_000);
+        UUID eventId = UUID.randomUUID();
+
+        // 1st attempt: processed_event + notification are INSERTed inside the transaction,
+        // then sending blows up -&gt; rollback. 2nd attempt (DefaultErrorHandler retry): success.
+        AtomicInteger attempts = new AtomicInteger();
+        willAnswer(invocation -&gt; {
+            if (attempts.incrementAndGet() == 1) {
+                throw new IllegalStateException("SMTP server unavailable");
+            }
+            return null; // 2nd attempt: delivery works
+        }).given(sender).send(any(Notification.class));
+
+        KafkaTestSupport.stringTemplate(KAFKA.getBootstrapServers())
+                .send(TOPIC, String.valueOf(customerId),
+                        json(eventId, CustomerEventType.CUSTOMER_REGISTERED, customerId, "Jamila", "jamila@amigoscode.com"))
+                .get();
+
+        await().atMost(Duration.ofSeconds(20)).until(() -&gt; processedEvents.existsById(eventId));
+
+        verify(sender, times(2)).send(any(Notification.class));
+        // If the first attempt's INSERTs had been committed, the retry would have been skipped as a
+        // duplicate and sender would have been called only once. Exactly one row of each:
+        assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId)).hasSize(1);
+        assertThat(processedEvents.findById(eventId)).isPresent();
+    }
+
+    @Test
+    void sendThatKeepsFailingEndsInDeadLetterTopicWithNothingPersisted() throws Exception {
+        long customerId = ThreadLocalRandom.current().nextLong(1_000, 1_000_000_000);
+        UUID eventId = UUID.randomUUID();
+        willThrow(new IllegalStateException("SMTP server unavailable")).given(sender).send(any(Notification.class));
+        String key = String.valueOf(customerId);
+        String payload = json(eventId, CustomerEventType.CUSTOMER_DELETED, customerId, "Jamila", "jamila@amigoscode.com");
+
+        KafkaTestSupport.stringTemplate(KAFKA.getBootstrapServers()).send(TOPIC, key, payload).get();
+
+        ConsumerRecord&lt;String, byte[]&gt; dead = KafkaTestSupport
+                .findRecord(KAFKA.getBootstrapServers(), DLT, key, Duration.ofSeconds(30))
+                .orElseThrow(() -&gt; new AssertionError("record not dead-lettered"));
+
+        // max-retries=2 in tests -&gt; 1 attempt + 2 retries
+        verify(sender, atLeast(3)).send(any(Notification.class));
+        // the event parsed fine, so the DLT gets it back as JSON (not as raw bytes / base64)
+        assertThat(new String(dead.value(), StandardCharsets.UTF_8))
+                .contains("\"eventId\":\"" + eventId + "\"")
+                .contains("\"type\":\"CUSTOMER_DELETED\"");
+        assertThat(new String(dead.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_MESSAGE).value()))
+                .contains("SMTP server unavailable");
+        // every attempt rolled back
+        assertThat(processedEvents.existsById(eventId)).isFalse();
+        assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId)).isEmpty();
+    }
+}</code></pre></figure>
+<p>Read the comment in the first test twice, because it's a lovely bit of reasoning. <em>If</em> the first attempt's inserts had leaked (committed despite the exception), the retry would find the <code>processed_event</code> row, skip the event as a duplicate, and the sender would be called <strong>once</strong>. The assertion <code>times(2)</code> therefore proves the rollback, not just the retry. The second test proves the "give up" path: three attempts, a JSON record on the DLT with the exception message in a header, and nothing at all in either table.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: two Spring contexts, one Kafka, one consumer group</p>
+  <p><code>@MockitoBean</code> changes the bean definitions, so this class gets its <em>own</em> Spring context. But Spring caches the first context (from <code>CustomerEventIntegrationTest</code>) and keeps it running, listener and all, in the same consumer group on the same topic. Kafka then splits the partitions between the two listeners, and the old context, with the real sender, steals the records this test was waiting for. Hence the dedicated topic, <code>customer.events.rollback-test</code>, via <code>@TestPropertySource</code>. If you ever see an integration test that passes alone and fails in the suite, check for exactly this.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Gotcha: the DLT producer and <code>buildProducerProperties()</code></p>
+  <p>This is where <a href="08-notification-service.html">Chapter 8</a>'s DLT bug surfaced. The dead-letter template had been built from <code>KafkaProperties.buildProducerProperties()</code>, which doesn't include bootstrap servers supplied by <code>@ServiceConnection</code>. So in tests it pointed at <code>localhost:9092</code>, where nothing was listening. The recoverer failed, the poison pill was retried forever, it blocked its partition, and then <em>other</em> tests timed out whenever their random key hashed to that partition. The symptom was "random timeouts"; the cause was one config map. Copying <code>getConfigurationProperties()</code> from Boot's own <code>ProducerFactory</code> fixed it. Lesson: when unrelated tests time out together, suspect a blocked partition.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">In the "fail once, then succeed" rollback test, why does <code>verify(sender, times(2))</code> prove the rollback worked?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Because Mockito counts rolled-back calls separately</button>
+    <button data-k="b" type="button">Because if the first attempt's inbox row had been committed, the retry would have skipped the event and called the sender only once</button>
+    <button data-k="c" type="button">Because the error handler always retries exactly once</button>
+  </div>
+  <p class="explain">The idempotency check is the witness. A leaked <code>processed_event</code> row would turn the retry into a "duplicate" and the sender would be called once. Two calls plus exactly one stored row means the first attempt left nothing behind.</p>
+</div>
+
+<h2 id="backend">The backend side: outbox to Kafka</h2>
+<p>The producer side has its own tests in <code>backend/</code>. Two are worth seeing here.</p>
+
+<h3><code>OutboxRelayTest</code>: the relay loop, no infrastructure</h3>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java (excerpt)</figcaption>
+<pre><code class="language-java">/** Pure unit test of the relay loop: Kafka and the database are mocked. */
+@ExtendWith(MockitoExtension.class)
+class OutboxRelayTest {
+
+    @BeforeEach
+    void setUp() {
+        // TransactionTemplate works with any PlatformTransactionManager, even a mock
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        underTest = new OutboxRelay(outboxRepository, kafkaTemplate, transactionManager,
+                new OutboxProperties(100, Duration.ofSeconds(1), Duration.ofDays(7),
+                        new OutboxProperties.Relay(true, Duration.ofMillis(500), Duration.ofSeconds(60))), TOPIC);
+    }
+
+    @Test
+    void sendsEachRowKeyedByAggregateIdAndMarksItPublished() {
+        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+        when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(ack(first));
+        when(kafkaTemplate.send(TOPIC, "2", second.payload())).thenReturn(ack(second));
+
+        underTest.relay();
+
+        InOrder inOrder = inOrder(kafkaTemplate, outboxRepository, transactionManager);
+        inOrder.verify(kafkaTemplate).send(TOPIC, "1", first.payload());
+        inOrder.verify(outboxRepository).markPublished(first.id());
+        inOrder.verify(kafkaTemplate).send(TOPIC, "2", second.payload());
+        inOrder.verify(outboxRepository).markPublished(second.id());
+        inOrder.verify(transactionManager).commit(any());
+    }
+
+    @Test
+    void failedSendSchedulesARetryWithBackoffAndStopsTheBatch() {
+        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+        when(kafkaTemplate.send(TOPIC, "1", first.payload()))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
+
+        underTest.relay();
+
+        // first failure: 0.5s base, "equal jitter" makes it 250..500ms
+        ArgumentCaptor&lt;Duration&gt; delay = ArgumentCaptor.forClass(Duration.class);
+        verify(outboxRepository).scheduleRetry(eq(first.id()), delay.capture());
+        assertThat(delay.getValue()).isBetween(Duration.ofMillis(250), Duration.ofMillis(500));
+        verify(outboxRepository, never()).markPublished(any());
+        // the second row is left for the next run
+        verify(kafkaTemplate, never()).send(TOPIC, "2", second.payload());
+    }
+}</code></pre></figure>
+<p>This is a payoff of the <code>TransactionTemplate</code> choice from <a href="07-kafka-outbox.html">Chapter 7</a>: because the relay takes a <code>PlatformTransactionManager</code>, the test can hand it a mock and then verify that <code>commit</code> happened <em>after</em> the sends and marks. The second test pins the failure path: the row gets a retry scheduled with a short backoff, and the batch stops at the first failure. (Per-key ordering itself lives in the claim query now, so it's tested against a real Postgres in <code>OutboxRelayPostgresTest</code>, together with a Kafka outage longer than the old ten-attempt limit; Chapters <a href="07-kafka-outbox.html">7</a> and <a href="16-observability.html">16</a> tell that story.) Kafka failures are simulated with <code>CompletableFuture.failedFuture</code>, which is exactly what a real <code>KafkaTemplate</code> returns when a send fails.</p>
+
+<h3><code>CustomerOutboxKafkaIT</code>: HTTP in, exact JSON out</h3>
+<p>This is the producer's end-to-end proof, and the other half of the contract the notification service relies on. It runs the full backend (real Tomcat on a random port, shared Postgres and Kafka containers), drives it over HTTP with <code>RestTestClient</code>, and reads the topic with a raw consumer:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerOutboxKafkaIT.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void registerUpdateDeleteArePublishedToKafkaViaTheOutbox() {
+    // Given / When: register
+    CustomerRegistrationRequest request = CustomerIT.randomRegistrationRequest();
+    String jwt = restTestClient.post()
+            .uri(CUSTOMER_PATH)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(request)
+            .exchange()
+            .expectStatus().isOk()
+            .returnResult()
+            .getResponseHeaders()
+            .getFirst(AUTHORIZATION);
+
+    Integer customerId = jdbcTemplate.queryForObject(
+            "SELECT id FROM customer WHERE email = ?", Integer.class, request.email());
+    String key = String.valueOf(customerId);
+
+    // Then: the outbox row was committed together with the customer...
+    Map&lt;String, Object&gt; outboxRow = jdbcTemplate.queryForMap(
+            "SELECT aggregate_type, event_type FROM outbox_event WHERE aggregate_id = ?", key);
+    assertThat(outboxRow)
+            .containsEntry("aggregate_type", "Customer")
+            .containsEntry("event_type", "CUSTOMER_REGISTERED");
+
+    // ...and the relay publishes it to Kafka, keyed by customerId
+    ConsumerRecord&lt;String, String&gt; registered = awaitRecords(key, 1).getFirst();
+    assertContract(registered, "CUSTOMER_REGISTERED", customerId, request.name(), request.email());
+
+    // ...update and delete over HTTP (omitted)...
+
+    // Then: same key → same partition → events arrive in order
+    List&lt;ConsumerRecord&lt;String, String&gt;&gt; records = awaitRecords(key, 3);
+    assertContract(records.get(1), "CUSTOMER_UPDATED", customerId, "Renamed Person", request.email());
+    assertContract(records.get(2), "CUSTOMER_DELETED", customerId, "Renamed Person", request.email());
+    assertThat(records).extracting(ConsumerRecord::partition).containsOnly(registered.partition());
+}
+
+/** The exact wire contract the notification-service relies on. */
+private void assertContract(ConsumerRecord&lt;String, String&gt; record,
+                            String type, Integer customerId, String name, String email) {
+    // no Spring type headers (__TypeId__ etc.): plain JSON only
+    assertThat(record.headers().toArray()).isEmpty();
+
+    JsonNode json = jsonMapper.readTree(record.value());
+    assertThat(json.propertyNames())
+            .containsExactlyInAnyOrder("eventId", "type", "customerId", "name", "email", "occurredAt");
+    assertThat(UUID.fromString(json.get("eventId").asString())).isNotNull();
+    assertThat(json.get("type").asString()).isEqualTo(type);
+    assertThat(json.get("customerId").isInt()).isTrue();
+    assertThat(json.get("customerId").asInt()).isEqualTo(customerId);
+    assertThat(json.get("name").asString()).isEqualTo(name);
+    assertThat(json.get("email").asString()).isEqualTo(email);
+    // ISO-8601 string, not epoch number
+    assertThat(json.get("occurredAt").isString()).isTrue();
+    assertThat(Instant.parse(json.get("occurredAt").asString()))
+            .isBefore(Instant.now().plusSeconds(1));
+}</code></pre></figure>
+<p>Look at how <code>assertContract</code> is written. It parses the JSON and checks <strong>field names with <code>containsExactlyInAnyOrder</code></strong>, never comparing strings, because the payload went through JSONB and its key order changed (<a href="07-kafka-outbox.html">Chapter 7</a>'s caveat, enforced). It checks that there are <strong>no headers at all</strong>. It checks the <em>types</em>: <code>customerId</code> is a JSON number, <code>occurredAt</code> is an ISO-8601 string, not an epoch number. Those are exactly the things that break a consumer silently when someone changes Jackson settings. And the last line checks per-key ordering on the real broker: all three records on one partition.</p>
+<p>The backend's raw consumer, <code>KafkaTestConsumer</code>, uses a random group id and <code>StringDeserializer</code>s for the same reason as the notification side: see the bytes a real consumer would. The backend shares its containers through a <code>SharedContainers</code> holder that starts Postgres and Kafka in parallel with <code>Startables.deepStart(…)</code>.</p>
+<div class="callout human">
+  <p class="t">The two halves of one contract</p>
+  <p>Notice the symmetry. The backend's <code>CustomerOutboxKafkaIT</code> proves "what I put on the wire looks like <em>this</em>". The notification service's integration tests send JSON shaped like <em>this</em> (see <code>TestEvents.json</code>) and prove "I handle it". Neither service depends on the other's code, but if either side drifts, one of them goes red.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>OutboxRelayTest</code> and <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> on <code>failedSendIncrementsAttemptsAndStopsTheBatchToPreserveOrdering</code>: pure unit test, instant</li>
+  <li><code>CustomerOutboxKafkaIT</code> is run by Failsafe in Maven. The reliable route is <kbd>Ctrl</kbd>+<kbd>/</kbd> and <code>cd backend &amp;&amp; mvn -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -Dit.test=CustomerOutboxKafkaIT verify</code></li>
+  <li>In <code>assertContract</code>, <kbd>*</kbd> on <code>containsExactlyInAnyOrder</code> then <kbd>n</kbd> hops through each use</li>
+  <li>For Mission 2, <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on a red <code>assertThat</code> offers the static import, no typing needed</li>
+</ul></div>
+<h2 id="checkpoint">Run the whole suite</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: 40 green tests against real infrastructure</p>
+  <p>With Docker running (no compose stack needed; Testcontainers starts its own containers), run the notification service's full build:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd notification-service &amp;&amp; mvn -B -ntp verify 2&gt;&amp;1 | tail -30</code></pre></figure>
+  <p>Here's what I got on my run (the per-class lines are grepped from just above the tail, which is mostly packaging output):</p>
+  <figure class="code"><figcaption>Real output, December 2026 (Java 25.0.5, Maven 3.10, Docker with tmpfs containers)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.535 s -- in com.amigoscode.notification.security.JwtCompatibilityTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 2.835 s -- in com.amigoscode.notification.notification.NotificationControllerTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.387 s -- in com.amigoscode.notification.notification.NotificationRepositoryTest
+[INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.170 s -- in com.amigoscode.notification.notification.NotificationQueryServiceTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.179 s -- in com.amigoscode.notification.notification.NotificationServiceTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.017 s -- in com.amigoscode.notification.notification.NotificationFactoryTest
+[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 7.657 s -- in com.amigoscode.notification.kafka.CustomerEventIntegrationTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.593 s -- in com.amigoscode.notification.kafka.TransactionalRollbackIntegrationTest
+[INFO]
+[INFO] Results:
+[INFO]
+[INFO] Tests run: 40, Failures: 0, Errors: 0, Skipped: 0
+[INFO]
+[INFO] --- jacoco:0.8.16:report (report) @ notification-service ---
+[INFO] Loading execution data file /Users/…/notification-service/target/jacoco.exec
+[INFO] Analyzed bundle 'notification-service' with 24 classes
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  27.804 s</code></pre></figure>
+  <p>(On the finished repo the summary says <code>Tests run: 43</code>: <a href="16-observability.html">Chapter 16</a> adds three tests for tracing and metrics.)</p>
+  <p>Scroll up in the full log and you can watch the failure paths do their thing. These lines are from the same run (timestamps and thread names trimmed):</p>
+  <figure class="code"><figcaption>Real log lines from the same run</figcaption>
+<pre><code class="language-bash">WARN  KafkaConfig : Delivery attempt 1 failed for key=679431703 offset=1: Unexpected character ('t' (code 116)): was expecting double-quote to start property name
+ERROR KafkaConfig : Sending record key=679431703 offset=1 to customer.events.DLT because: Unexpected character ('t' (code 116)): was expecting double-quote to start property name
+ERROR KafkaConfig : Sending record key=184971506 offset=0 to customer.events.DLT because: eventId must not be null
+INFO  NotificationService : Skipping duplicate event 25364dcf-2468-4851-96d9-d347da811ddc (CUSTOMER_UPDATED)
+WARN  KafkaConfig : Delivery attempt 1 failed for key=97013510 offset=0: SMTP server unavailable
+WARN  KafkaConfig : Delivery attempt 2 failed for key=97013510 offset=0: SMTP server unavailable
+WARN  KafkaConfig : Delivery attempt 3 failed for key=97013510 offset=0: SMTP server unavailable
+ERROR KafkaConfig : Sending record key=97013510 offset=0 to customer.events.rollback-test.DLT because: SMTP server unavailable</code></pre></figure>
+  <p>The poison pill goes to the DLT on its first attempt (not retryable), the missing <code>eventId</code> is caught by the compact constructor, the duplicate is skipped, and the always-failing sender gets three attempts (1 + 2 test retries) before giving up. Coverage report: <code>notification-service/target/site/jacoco/index.html</code> (98.7% of lines on my run). For the backend, <code>cd backend &amp;&amp; mvn -B verify</code> runs its unit tests with Surefire and the <code>*IT</code> classes, including <code>CustomerOutboxKafkaIT</code>, with Failsafe.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal; run <code>cd notification-service &amp;&amp; mvn -B -ntp verify 2&gt;&amp;1 | tail -30</code> there and hide it with <kbd>Ctrl</kbd>+<kbd>/</kbd> while it works</li>
+  <li>Prefer staying in the editor? <kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs every test file through neotest, and <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> shows the 9 classes turning green</li>
+  <li>Want the full log to scroll through? Run it in a split instead: <kbd>Space</kbd><kbd>-</kbd>, <code>:term</code>, then <kbd>Esc</kbd><kbd>Esc</kbd> and <kbd>/</kbd> <code>Delivery attempt</code> to find the retry lines</li>
+</ul></div>
+<div class="callout warn">
+  <p class="t">A real flake, and what it taught me</p>
+  <p>Full honesty: my <em>first</em> run of this suite while writing the chapter failed. Three tests in <code>CustomerEventIntegrationTest</code> timed out, the log showed <code>DisconnectException</code>s and "Expiring 1 record(s) … 120001 ms has passed", and even Postgres refused connections for a while. Docker on that machine was busy running a dozen other containers at the same time, and the Kafka container stopped responding for about two minutes. The rerun, unchanged, passed in 28 seconds. Two takeaways: when <em>both</em> containers become unreachable at once, look at the Docker host before you look at your code; and generous Awaitility timeouts (20 to 30 s here) are what keep a merely slow machine from turning into a red build. No timeout survives a two-minute freeze, though.</p>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Why does every integration test pick a random <code>customerId</code> instead of cleaning the database between tests?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Tests share one Kafka and one database; unique keys keep their rows and records apart without slow cleanup or ordering dependencies</button>
+    <button data-k="b" type="button">Kafka rejects records whose key was used before</button>
+    <button data-k="c" type="button">Random ids make the partition assignment deterministic</button>
+  </div>
+  <p class="explain">Kafka topics can't be cheaply "truncated" between tests, and the listener runs continuously. Giving each test its own key means it only ever looks at its own data, so tests can run in any order against shared containers.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: prove that an unknown event type is dead-lettered</p>
+  <p>In <a href="08-notification-service.html">Chapter 8</a>'s first mission we argued that an event with a type the consumer doesn't know (say, <code>CUSTOMER_PROFILE_IMAGE_UPLOADED</code> sent before the consumer is upgraded) goes straight to the DLT without blocking anything. Arguing is nice; prove it. Add a test to <code>CustomerEventIntegrationTest</code> that sends such an event, asserts it lands on <code>customer.events.DLT</code> with a <code>DeserializationException</code> header, that nothing is stored, and that a valid event behind it is still processed.</p>
+  <details><summary>Hint</summary><p>Copy the shape of the poison pill test. You can build the JSON with <code>TestEvents.json(...)</code> and a <code>String.replace</code> on the type, or write the text block by hand. Use the random <code>customerId</code> as the key so <code>findRecord</code> finds your record and nobody else's.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">@Test
+void unknownEventTypeIsDeadLetteredWithoutBlockingThePartition() throws Exception {
+    String key = String.valueOf(customerId);
+    String unknownType = json(UUID.randomUUID(), CUSTOMER_REGISTERED, customerId, "X", "x@amigoscode.com")
+            .replace("CUSTOMER_REGISTERED", "CUSTOMER_PROFILE_IMAGE_UPLOADED");
+    UUID nextEventId = UUID.randomUUID();
+
+    send(key, unknownType);
+    send(key, json(nextEventId, CUSTOMER_UPDATED, customerId, "X", "x@amigoscode.com"));
+
+    ConsumerRecord&lt;String, byte[]&gt; dead = KafkaTestSupport
+            .findRecord(KAFKA.getBootstrapServers(), DLT, key, Duration.ofSeconds(20))
+            .orElseThrow(() -&gt; new AssertionError("unknown type not dead-lettered"));
+
+    assertThat(new String(dead.value(), StandardCharsets.UTF_8)).contains("CUSTOMER_PROFILE_IMAGE_UPLOADED");
+    assertThat(new String(dead.headers().lastHeader(KafkaHeaders.DLT_EXCEPTION_FQCN).value()))
+            .contains("DeserializationException");
+
+    await().atMost(Duration.ofSeconds(20)).until(() -&gt; processedEvents.existsById(nextEventId));
+    assertThat(notifications.findByCustomerIdOrderBySentAtDescIdDesc(customerId))
+            .extracting(Notification::getEventId)
+            .containsExactly(nextEventId); // only the valid one
+}</code></pre>
+  <p>The valid event doubles as the marker: once it's processed, the unknown one has definitely been handled, so the final assertion is safe without any sleeping.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: cover the relay's other failure paths</p>
+  <p><code>OutboxRelayTest</code> covers a failed future. But <code>OutboxRelay.publish</code> has two more paths: a send that never completes (the <code>.get(timeout)</code> times out) and an interrupted thread. Write a unit test for each. For the interrupt, also assert that the thread's interrupt flag is restored, which is the bit everyone forgets.</p>
+  <details><summary>Hint</summary><p>A <code>new CompletableFuture&lt;&gt;()</code> that nobody completes simulates a hung broker; give the relay a tiny <code>sendTimeout</code> like 50 ms. For the interrupt, call <code>Thread.currentThread().interrupt()</code> right before <code>relay()</code>; <code>.get()</code> then throws <code>InterruptedException</code> immediately. Check (and clear!) the flag afterwards with <code>Thread.interrupted()</code>, or the next test in the same thread inherits it.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">@Test
+void sendThatNeverCompletesTimesOutAndCountsAsFailure() {
+    underTest = new OutboxRelay(outboxRepository, kafkaTemplate, transactionManager,
+            new OutboxProperties(100, Duration.ofMillis(50), Duration.ofDays(7),
+                    new OutboxProperties.Relay(true, Duration.ofMillis(500), Duration.ofSeconds(60))), TOPIC);
+    when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+    when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(new CompletableFuture&lt;&gt;());
+
+    underTest.relay();
+
+    verify(outboxRepository).scheduleRetry(eq(first.id()), any());
+    verify(outboxRepository, never()).markPublished(any());
+    verify(kafkaTemplate, never()).send(TOPIC, "2", second.payload());
+}
+
+@Test
+void interruptedSendRestoresTheInterruptFlag() {
+    when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first));
+    when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(new CompletableFuture&lt;&gt;());
+
+    Thread.currentThread().interrupt();
+    underTest.relay();
+
+    assertThat(Thread.interrupted()).isTrue(); // flag restored (and cleared for the next test)
+    verify(outboxRepository).scheduleRetry(eq(first.id()), any());
+    verify(outboxRepository, never()).markPublished(any());
+}</code></pre>
+  <p><code>OutboxRelayTest</code> already imports what these need (<code>assertThat</code>, <code>eq</code>, <code>any</code>). Restoring the interrupt flag matters because the scheduler thread may be shutting down: swallowing the interrupt would keep the relay running during application shutdown.</p>
+  </details>
+</div>
+
+<p>That's the backend and its event pipeline done and proven. Next we move to the browser: <a href="10-react.html">Chapter 10</a> upgrades the React app to React 19 and Chakra UI 3 and builds the Activity page that reads these very notifications.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

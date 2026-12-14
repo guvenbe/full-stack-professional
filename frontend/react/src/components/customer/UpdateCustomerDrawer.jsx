@@ -1,59 +1,51 @@
-import {
-    Button,
-    Drawer,
-    DrawerBody,
-    DrawerCloseButton,
-    DrawerContent,
-    DrawerFooter,
-    DrawerHeader,
-    DrawerOverlay,
-    useDisclosure
-} from "@chakra-ui/react";
+import { Button, CloseButton, Drawer, Portal } from "@chakra-ui/react";
+import { FiX } from "react-icons/fi";
 import UpdateCustomerForm from "./UpdateCustomerForm.jsx";
 
-const CloseIcon = () => "x";
-
+// Uncontrolled variant: Drawer.Root manages its own open state;
+// Drawer.Trigger opens it and Drawer.ActionTrigger / CloseTrigger close it.
 const UpdateCustomerDrawer = ({ fetchCustomers, initialValues, customerId }) => {
-    const { isOpen, onOpen, onClose } = useDisclosure()
-    return <>
-        <Button
-            bg={'gray.200'}
-            color={'black'}
-            rounded={'full'}
-            _hover={{
-                transform: 'translateY(-2px)',
-                boxShadow: 'lg'
-            }}
-            onClick={onOpen}
-        >
-            Update
-        </Button>
-        <Drawer isOpen={isOpen} onClose={onClose} size={"xl"}>
-            <DrawerOverlay />
-            <DrawerContent>
-                <DrawerCloseButton />
-                <DrawerHeader>Update customer</DrawerHeader>
-
-                <DrawerBody>
-                    <UpdateCustomerForm
-                        fetchCustomers={fetchCustomers}
-                        initialValues={initialValues}
-                        customerId={customerId}
-                    />
-                </DrawerBody>
-
-                <DrawerFooter>
-                    <Button
-                        leftIcon={<CloseIcon/>}
-                        colorScheme={"teal"}
-                        onClick={onClose}>
-                    Close
-                    </Button>
-                </DrawerFooter>
-            </DrawerContent>
-        </Drawer>
-        </>
-
-}
+    return (
+        <Drawer.Root size="xl">
+            <Drawer.Trigger asChild>
+                <Button
+                    bg="gray.200"
+                    color="black"
+                    rounded="full"
+                    _hover={{ transform: 'translateY(-2px)', boxShadow: 'lg' }}
+                >
+                    Update
+                </Button>
+            </Drawer.Trigger>
+            <Portal>
+                <Drawer.Backdrop />
+                <Drawer.Positioner>
+                    <Drawer.Content>
+                        <Drawer.Header>
+                            <Drawer.Title>Update customer</Drawer.Title>
+                        </Drawer.Header>
+                        <Drawer.Body>
+                            <UpdateCustomerForm
+                                fetchCustomers={fetchCustomers}
+                                initialValues={initialValues}
+                                customerId={customerId}
+                            />
+                        </Drawer.Body>
+                        <Drawer.Footer>
+                            <Drawer.ActionTrigger asChild>
+                                <Button colorPalette="teal" variant="outline">
+                                    <FiX /> Close
+                                </Button>
+                            </Drawer.ActionTrigger>
+                        </Drawer.Footer>
+                        <Drawer.CloseTrigger asChild>
+                            <CloseButton size="sm" />
+                        </Drawer.CloseTrigger>
+                    </Drawer.Content>
+                </Drawer.Positioner>
+            </Portal>
+        </Drawer.Root>
+    );
+};
 
 export default UpdateCustomerDrawer;

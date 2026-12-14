@@ -68,11 +68,14 @@ class CustomerJPADataAccessServiceTest {
                 1, "Ali", "ali@gmail.com", "password", 2,
                 Gender.MALE);
 
+        when(customerRepository.save(customer)).thenReturn(customer);
+
         // When
-        underTest.insertCustomer(customer);
+        Integer id = underTest.insertCustomer(customer);
 
         // Then
         verify(customerRepository).save(customer);
+        assertThat(id).isEqualTo(1);
     }
 
     @Test

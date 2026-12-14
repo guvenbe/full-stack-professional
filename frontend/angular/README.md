@@ -1,27 +1,27 @@
-# Angular
+# Angular frontend
 
-This project was generated with [Angular CLI](https://github.com/angular/angular-cli) version 15.1.5.
+Angular 22 (standalone, zoneless, signals) + PrimeNG 22 (Aura theme) + primeflex.
 
-## Development server
+**Requires Node `^22.22.3 || ^24.15.0 || >=26`** (see `.nvmrc`; `nvm use`).
 
-Run `ng serve` for a dev server. Navigate to `http://localhost:4200/`. The application will automatically reload if you change any of the source files.
+| Command | What it does |
+| --- | --- |
+| `npm start` | Dev server on http://localhost:4200 (backend expected on :8080, notification service on :8081) |
+| `npm run build` | Production build (`@angular/build:application`, esbuild) into `dist/angular` |
+| `npm test` | Unit tests once, headless (Vitest + jsdom via `@angular/build:unit-test`) |
+| `npm run test:watch` | Unit tests in watch mode |
+| `npm run e2e:install` | One-time: download Playwright Chromium |
+| `npm run e2e` | Playwright e2e tests; starts `ng serve` and mocks the APIs with `page.route()` |
 
-## Code scaffolding
+E2E against a running full stack:
 
-Run `ng generate component component-name` to generate a new component. You can also use `ng generate directive|pipe|service|class|guard|interface|enum|module`.
+```bash
+E2E_BASE_URL=http://localhost:4200 E2E_REAL_BACKEND=true \
+E2E_USERNAME=jane@amigoscode.com E2E_PASSWORD=password npm run e2e
+```
 
-## Build
+API URLs live in `src/environments/*.ts` (`api.baseUrl`, `notificationApiUrl`).
 
-Run `ng build` to build the project. The build artifacts will be stored in the `dist/` directory.
-
-## Running unit tests
-
-Run `ng test` to execute the unit tests via [Karma](https://karma-runner.github.io).
-
-## Running end-to-end tests
-
-Run `ng e2e` to execute the end-to-end tests via a platform of your choice. To use this command, you need to first add a package that implements end-to-end testing capabilities.
-
-## Further help
-
-To get more help on the Angular CLI use `ng help` or go check out the [Angular CLI Overview and Command Reference](https://angular.io/cli) page.
+PrimeNG 22 is distributed under the PrimeUI license (free Community License for individuals,
+students and small organisations). Without a key a small "Invalid PrimeUI License" badge is shown;
+put your key in `environment.primeNgLicenseKey`. See https://primeui.dev/licenses.

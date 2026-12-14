@@ -1,0 +1,1440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 6: SQL workout on Postgres 19 · Full Stack Professional 2026</title>
+<meta name="claude:search" content="A hands-on SQL workout on the course's own schema in a throwaway Postgres 19 container: joins, GROUP BY and HAVING, CTEs including a recursive calendar, window functions, JSONB queries with a GIN index, EXPLAIN ANALYZE with partial and covering indexes, upserts, FOR UPDATE SKIP LOCKED in two sessions, savepoints and isolation levels. Every query was run and the real output is shown.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 6</p>
+    <h1>SQL workout on Postgres 19</h1>
+    <p class="lede">We spin up a throwaway Postgres 19, load our real schema with 20,000 fake customers, and lift some proper SQL: CTEs, window functions, JSONB, EXPLAIN, upserts and row locks. Every result on this page came from actually running the query.</p>
+    <div class="meta"><span>~90 min</span><span>Postgres 19</span><span>CTEs</span><span>window functions</span><span>JSONB</span><span>EXPLAIN</span><span>SKIP LOCKED</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The outbox_event table has 37,777 rows. Only the 40 unpublished rows, highlighted, are in the partial index outbox_event_unpublished_idx, which is 16 kB. The relay's query goes straight to the index instead of scanning the whole table.">
+      <defs><marker id="h6a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      <marker id="h6b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="20" y="40" width="230" height="270" rx="12" fill="rgb(255 255 255 / .3)"/>
+        <rect x="36" y="80" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="104" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="128" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="152" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="176" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="200" width="198" height="18" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="236" width="198" height="18" rx="4" stroke="#ff7a1a" stroke-width="2.4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="36" y="260" width="198" height="18" rx="4" stroke="#ff7a1a" stroke-width="2.4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="300" y="190" width="200" height="90" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="300" y="40" width="200" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M296 245H240" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#h6b)"/>
+        <path d="M296 268H240" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#h6b)"/>
+        <path d="M400 130V186" marker-end="url(#h6a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="135" y="66">outbox_event</text>
+        <text x="400" y="75">relay query</text>
+        <text x="400" y="222">partial index</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="135" y="228">37,737 published …</text>
+        <text x="135" y="298">40 waiting (published_at IS NULL)</text>
+        <text x="400" y="98">WHERE published_at IS NULL</text>
+        <text x="400" y="114">ORDER BY created_at</text>
+        <text x="400" y="242">WHERE published_at IS NULL</text>
+        <text x="400" y="262">16 kB · 5 buffers</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why bother with raw SQL?</h2>
+<p>We have JPA. We have <code>JdbcTemplate</code>. Why spend a chapter writing SQL by hand?</p>
+<p>Because every one of those tools ends up sending SQL to Postgres, and when something is slow or wrong at 2 a.m., what you're debugging is that SQL. Also, look at the code from <a href="05-transactions.html">Chapter 5</a>: the outbox relay's <code>FOR UPDATE SKIP LOCKED</code>, the optimistic lock's <code>WHERE id = ? AND version = ?</code>, the partial index in migration V3, <code>clock_timestamp()</code> instead of <code>now()</code>. The interesting decisions in our backend are SQL decisions. If you can read and write SQL fluently, you can review them. If you can't, you have to trust them.</p>
+<p>So here's the plan. We start a disposable Postgres 19, apply our real Flyway migrations, fill the tables with realistic fake data, and then work through a set of exercises. Each exercise has the question in plain English, the query, the real output, an explanation, and a "your turn" variation. Think of it as a gym session: warm up with joins, then the heavier lifts.</p>
+<div class="callout human">
+  <p class="t">Type, don't paste</p>
+  <p>I know, there's a copy button. Use it for the setup. For the exercises, type the queries. Your fingers learn <code>OVER (PARTITION BY … ORDER BY …)</code> much faster than your eyes do.</p>
+</div>
+
+<h2 id="setup">Set up the gym: a throwaway Postgres 19</h2>
+<ol class="steps">
+  <li><h4>Start the container</h4>
+  <p>We don't touch the compose database (that one's on port 5332 and has your dev data). This one lives in memory and disappears when you stop it. I used port 5444; pick any free port. <code>--tmpfs</code> keeps the data directory in RAM, which is faster and also dodges a full Docker disk, a problem we hit on this machine more than once.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker run --rm -d --name sql-gym -p 5444:5432 \
+  --tmpfs /var/lib/postgresql:rw \
+  -e POSTGRES_PASSWORD=password \
+  postgres:19.0-alpine
+
+docker exec sql-gym psql -U postgres -c "SELECT version();"
+</code></pre></figure>
+  <figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">                                            version
+-----------------------------------------------------------------------------------------------
+ PostgreSQL 19.0 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+</code></pre></figure>
+  <p>If it fails with "port is already allocated", something else owns that port. Try another one.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Ctrl</kbd>+<kbd>/</kbd> pops up the floating terminal: run the <code>docker run … sql-gym</code> command there without leaving the editor</li>
+    <li><kbd>Esc</kbd><kbd>Esc</kbd> drops back to normal mode inside the terminal, so you can scroll up with <kbd>k</kbd> and yank the <code>version()</code> line with <kbd>y</kbd><kbd>y</kbd></li>
+    <li><kbd>Ctrl</kbd>+<kbd>/</kbd> again hides it; the container keeps running in the background</li>
+  </ul></div></li>
+
+  <li><h4>Apply our migrations</h4>
+  <p>Same SQL files Flyway runs, applied in order. In production the customer tables and the notification tables live in two separate databases (one per service). In the gym we put them in one database called <code>gym</code>, so we can join across them for practice. Don't get used to that in real life: services shouldn't read each other's tables.</p>
+  <figure class="code"><figcaption>Terminal (from the repo root)</figcaption>
+<pre><code class="language-bash">docker exec sql-gym createdb -U postgres gym
+for f in backend/src/main/resources/db/migration/V*.sql \
+         notification-service/src/main/resources/db/migration/V*.sql; do
+  echo "== $f"
+  docker exec -i sql-gym psql -U postgres -d gym -v ON_ERROR_STOP=1 -q &lt; "$f"
+done
+docker exec sql-gym psql -U postgres -d gym -c '\dt'
+</code></pre></figure>
+  <figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">               List of tables
+ Schema |      Name       | Type  |  Owner
+--------+-----------------+-------+----------
+ public | audit_log       | table | postgres
+ public | customer        | table | postgres
+ public | notification    | table | postgres
+ public | outbox_event    | table | postgres
+ public | processed_event | table | postgres
+(5 rows)
+</code></pre></figure>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; walk down to <code>backend/src/main/resources/db/migration</code> to see <code>V1__Initial_Setup.sql</code> to <code>V7__Add_Outbox_Backoff.sql</code> in the order the loop applies them</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> and type <code>V3__Create</code> to jump straight to the outbox migration (you'll meet its partial index again in Exercise 15)</li>
+    <li><kbd>Space</kbd><kbd>/</kbd> and search <code>CREATE TABLE</code> to list every table definition across both services' migrations</li>
+  </ul></div></li>
+
+  <li><h4>Seed realistic data with generate_series</h4>
+  <p><code>generate_series(1, 20000)</code> is a function that returns a table of numbers. Join anything to it and you have 20,000 rows. The seed below builds a story: 20,000 customers sign up over the 90 days before 13 December 2026, about 60% of them edit their profile up to three times (some change their email), 2% delete their account, the notification service consumes every published event, and the newest 40 outbox rows are still waiting because Kafka "had a hiccup". The sign-up form was also "broken" on 7 and 8 December, so the seed moves those sign-ups three days earlier. That leaves a gap we'll find with a recursive CTE.</p>
+  <figure class="code"><figcaption>seed.sql (save it anywhere)</figcaption>
+<pre><code class="language-sql">SELECT setseed(0.42);   -- makes random() repeatable
+
+-- 20,000 customers
+INSERT INTO customer (name, email, password, gender, age)
+SELECT fn || ' ' || ln,
+       lower(fn) || '.' || lower(ln) || '.' || i || '@example.com',
+       '$2a$10$notarealbcrypthashjustforthegym',
+       CASE WHEN random() &lt; 0.5 THEN 'MALE' ELSE 'FEMALE' END,
+       18 + floor(random() * 63)::int
+FROM generate_series(1, 20000) AS i,
+LATERAL (SELECT (ARRAY['Jamila','Ana','Ali','Mariam','Bora','Chen','Lena','Omar','Priya','Tom','Sara','Yusuf'])[1 + floor(random() * 12)::int + (i * 0)] AS fn,
+                (ARRAY['Silva','Khan','Guven','Smith','Novak','Okafor','Rossi','Tanaka','Garcia','Berg'])[1 + floor(random() * 10)::int + (i * 0)] AS ln) AS names;
+
+-- When did each customer sign up? Last 90 days. Nobody on 7 and 8 December.
+CREATE TEMP TABLE signup AS
+SELECT c.id, c.name, c.email,
+       CASE WHEN t::date IN ('2026-12-07', '2026-12-08') THEN t - interval '3 days' ELSE t END AS at
+FROM customer c,
+LATERAL (SELECT timestamptz '2026-12-13 12:00:00+00' - random() * interval '90 days' + (c.id * interval '0') AS t) x;
+
+-- Events: one CUSTOMER_REGISTERED per customer...
+CREATE TEMP TABLE ev (id uuid, customer_id bigint, type text, name text, email text, at timestamptz);
+INSERT INTO ev SELECT gen_random_uuid(), id, 'CUSTOMER_REGISTERED', name, email, at FROM signup;
+
+-- ...0-3 CUSTOMER_UPDATED per customer, some of which change the email
+INSERT INTO ev
+SELECT gen_random_uuid(), s.id, 'CUSTOMER_UPDATED', s.name, s.email, s.at + (n * random() * interval '5 days')
+FROM signup s, LATERAL generate_series(1, floor(random() * 4)::int + (s.id * 0)) AS n
+WHERE random() &lt; 0.6;
+
+WITH ordered AS (
+    SELECT id, row_number() OVER (PARTITION BY customer_id ORDER BY at) AS k
+    FROM ev WHERE type = 'CUSTOMER_UPDATED'
+), chosen AS (SELECT id, k FROM ordered WHERE random() &lt; 0.4)
+UPDATE ev SET email = 'v' || chosen.k || '.' || ev.email FROM chosen WHERE ev.id = chosen.id;
+
+-- an update without an email change carries the previous email forward
+WITH x AS (
+    SELECT id, customer_id, at,
+           count(*) FILTER (WHERE email LIKE 'v_.%' OR type = 'CUSTOMER_REGISTERED')
+               OVER (PARTITION BY customer_id ORDER BY at) AS grp, email
+    FROM ev
+), y AS (
+    SELECT id, first_value(email) OVER (PARTITION BY customer_id, grp ORDER BY at) AS carried FROM x
+)
+UPDATE ev SET email = y.carried FROM y WHERE ev.id = y.id;
+
+-- 2% delete their account
+INSERT INTO ev
+SELECT gen_random_uuid(), customer_id, 'CUSTOMER_DELETED', name, email, at + interval '1 day'
+FROM (SELECT DISTINCT ON (customer_id) * FROM ev ORDER BY customer_id, at DESC) last
+WHERE random() &lt; 0.02 AND at + interval '1 day' &lt; timestamptz '2026-12-13 12:00:00+00';
+
+DELETE FROM ev WHERE at &gt; timestamptz '2026-12-13 12:00:00+00';
+
+-- The outbox, shaped exactly like CustomerEvent's JSON
+INSERT INTO outbox_event (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at, attempts)
+SELECT id, 'Customer', customer_id::text, type,
+       jsonb_build_object('eventId', id, 'type', type, 'customerId', customer_id,
+                          'name', name, 'email', email,
+                          'occurredAt', to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+       at, at + (20 + random() * 600) * interval '1 millisecond', 0
+FROM ev;
+
+-- the newest 40 are still waiting; 3 of them already failed twice
+UPDATE outbox_event SET published_at = NULL
+WHERE id IN (SELECT id FROM outbox_event ORDER BY created_at DESC LIMIT 40);
+UPDATE outbox_event SET attempts = 2
+WHERE id IN (SELECT id FROM outbox_event WHERE published_at IS NULL ORDER BY created_at LIMIT 3);
+
+-- current state of the customer table
+UPDATE customer c SET email = l.email, version = l.updates
+FROM (SELECT customer_id, (array_agg(email ORDER BY at DESC))[1] AS email,
+             count(*) FILTER (WHERE type = 'CUSTOMER_UPDATED') AS updates
+      FROM ev GROUP BY customer_id) l
+WHERE c.id = l.customer_id;
+DELETE FROM customer WHERE id IN (SELECT customer_id FROM ev WHERE type = 'CUSTOMER_DELETED');
+
+-- audit log: one attempt per sign-up, plus 300 duplicate attempts later on
+INSERT INTO audit_log (action, details, created_at)
+SELECT 'CUSTOMER_REGISTRATION_ATTEMPT', 'email=' || email, at - interval '40 milliseconds' FROM signup;
+INSERT INTO audit_log (action, details, created_at)
+SELECT 'CUSTOMER_REGISTRATION_ATTEMPT', 'email=' || s.email, s.at + random() * interval '10 days'
+FROM signup s WHERE s.id IN (SELECT id FROM signup ORDER BY random() LIMIT 300);
+DELETE FROM audit_log WHERE created_at &gt; timestamptz '2026-12-13 12:00:00+00';
+
+-- notification-service side: every published event consumed once
+INSERT INTO processed_event (event_id, event_type, processed_at)
+SELECT id, event_type, published_at + interval '35 milliseconds' FROM outbox_event WHERE published_at IS NOT NULL;
+
+INSERT INTO notification (event_id, customer_id, recipient_email, recipient_name, type, subject, message, sent_at)
+SELECT id, aggregate_id::bigint, payload-&gt;&gt;'email', payload-&gt;&gt;'name', event_type,
+       CASE event_type WHEN 'CUSTOMER_REGISTERED' THEN 'Welcome, ' || (payload-&gt;&gt;'name') || '!'
+                       WHEN 'CUSTOMER_UPDATED'    THEN 'Your profile was updated'
+                       ELSE 'Sorry to see you go' END,
+       'Hi ' || (payload-&gt;&gt;'name') || ', this is a notification about ' || lower(replace(event_type, '_', ' ')) || '.',
+       published_at + interval '40 milliseconds'
+FROM outbox_event WHERE published_at IS NOT NULL;
+
+ANALYZE;
+</code></pre></figure>
+  <p>One trick in there deserves a word: <code>+ (i * 0)</code> and <code>+ (c.id * interval '0')</code>. They add nothing, but they make the subquery depend on the outer row. Without them, Postgres is allowed to evaluate the <code>LATERAL</code> subquery once and reuse the result, and all 20,000 customers would be called "Priya Smith".</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker exec -i sql-gym psql -U postgres -d gym -v ON_ERROR_STOP=1 &lt; seed.sql
+docker exec -it sql-gym psql -U postgres -d gym     # your workout session
+</code></pre></figure>
+  <figure class="code"><figcaption>Output (row counts after seeding)</figcaption>
+<pre><code class="language-text">   ?column?   | count
+--------------+-------
+ customer     | 19664
+ outbox       | 37777
+ audit        | 20288
+ notification | 37737
+ unpublished  |    40
+</code></pre></figure>
+  <p><code>setseed</code> makes <code>random()</code> repeatable, so your counts should match mine. UUIDs come from <code>gen_random_uuid()</code>, which ignores the seed, so ids on your screen will differ.</p>
+  <div class="callout vim"><p class="t">In nvim: work out in vim-dadbod instead of psql</p><ul>
+    <li>Create the seed file with <code>:e seed.sql</code>, paste with <kbd>p</kbd>, save with <code>:w</code>, then run it from the floating terminal (<kbd>Ctrl</kbd>+<kbd>/</kbd>)</li>
+    <li><kbd>Space</kbd><kbd>D</kbd> toggles the DB UI (from the <code>lang.sql</code> extra). Add a connection with URL <code>postgres://postgres:password@localhost:5444/gym</code> (the gym, not the compose database on 5332) and name it <code>gym</code></li>
+    <li>Open the connection and pick <em>New query</em>: you get a SQL buffer with completion for <code>customer</code>, <code>outbox_event</code> and friends</li>
+    <li>Type a query, then <kbd>Space</kbd><kbd>S</kbd> in normal mode runs the whole buffer (that's vim-dadbod-ui's own mapping); select one statement with <kbd>V</kbd> and press <kbd>Space</kbd><kbd>S</kbd> to run just that</li>
+    <li>Results open in a split; <kbd>Ctrl</kbd>+<kbd>k</kbd> / <kbd>Ctrl</kbd>+<kbd>j</kbd> hop between the query and the output</li>
+  </ul></div></li>
+</ol>
+
+<h3>The map of our tables</h3>
+<figure class="diagram">
+<svg viewBox="0 0 900 400" role="img" aria-label="Schema of the gym database. customer has id, name, email, age, gender and version. outbox_event has id, aggregate_id as text, event_type, payload as JSONB, created_at, published_at, attempts and next_attempt_at. aggregate_id matches customer.id cast to text, with no foreign key. audit_log has action, details like email= and created_at; details matches a customer's email at sign-up time. processed_event.event_id and notification.event_id equal outbox_event.id, linked across services by value only.">
+  <defs><marker id="m6sc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <rect class="box sky" x="20" y="30" width="220" height="190" rx="10"/>
+  <text class="ttl" x="36" y="56">customer</text>
+  <text class="lbl" x="36" y="82">id  bigserial PK</text><text class="lbl" x="36" y="102">name, email, password</text><text class="lbl" x="36" y="122">gender, age</text><text class="lbl" x="36" y="142">profile_image_id  (V2)</text><text class="lbl acc" x="36" y="162">version  int  (V5)</text>
+  <text class="sm" x="36" y="200">19,664 rows</text>
+  <rect class="box hl" x="330" y="30" width="250" height="210" rx="10"/>
+  <text class="ttl" x="346" y="56">outbox_event  (V3)</text>
+  <text class="lbl" x="346" y="82">id  uuid PK  (= eventId)</text><text class="lbl" x="346" y="102">aggregate_type  'Customer'</text><text class="lbl acc" x="346" y="122">aggregate_id  text</text><text class="lbl" x="346" y="142">event_type</text><text class="lbl" x="346" y="162">payload  jsonb</text><text class="lbl" x="346" y="182">created_at, published_at, attempts</text><text class="lbl acc" x="346" y="202">next_attempt_at  (V7)</text>
+  <text class="sm" x="346" y="228">partial indexes: WHERE published_at IS NULL</text>
+  <rect class="box" x="20" y="270" width="220" height="110" rx="10"/>
+  <text class="ttl" x="36" y="296">audit_log  (V4)</text>
+  <text class="lbl" x="36" y="322">id, action</text><text class="lbl" x="36" y="342">details  'email=…'</text><text class="lbl" x="36" y="362">created_at</text>
+  <rect class="box" x="660" y="30" width="220" height="110" rx="10"/>
+  <text class="ttl" x="676" y="56">processed_event</text>
+  <text class="lbl" x="676" y="82">event_id  uuid PK</text><text class="lbl" x="676" y="102">event_type, processed_at</text>
+  <text class="sm" x="676" y="126">notification-service</text>
+  <rect class="box" x="660" y="190" width="220" height="190" rx="10"/>
+  <text class="ttl" x="676" y="216">notification</text>
+  <text class="lbl" x="676" y="242">id, event_id  (unique)</text><text class="lbl" x="676" y="262">customer_id  bigint</text><text class="lbl" x="676" y="282">recipient_email, _name</text><text class="lbl" x="676" y="302">type, subject, message</text><text class="lbl" x="676" y="322">sent_at</text>
+  <text class="sm" x="676" y="364">notification-service</text>
+  <path class="ln dash" d="M240 120H326" marker-end="url(#m6sc)"/><text class="sm" x="248" y="112">id::text</text><text class="sm" x="248" y="138">no FK!</text>
+  <path class="ln dash" d="M130 220V266" marker-end="url(#m6sc)"/><text class="sm" x="138" y="248">email at sign-up</text>
+  <path class="ln dash" d="M580 80H656" marker-end="url(#m6sc)"/><text class="sm" x="590" y="72">id = event_id</text>
+  <path class="ln dash" d="M580 200C620 200 620 240 656 240" marker-end="url(#m6sc)"/><text class="sm" x="590" y="226">id = event_id</text>
+</svg>
+<figcaption>Dashed lines are <em>logical</em> links, not foreign keys. <code>outbox_event.aggregate_id</code> is text (it becomes the Kafka key) and keeps pointing at customers who have since been deleted. The notification tables only know event ids by value, because they live in another service's database.</figcaption>
+</figure>
+
+<h2 id="joins">Warm-up: joins</h2>
+<h3>Exercise 1: one customer's event history</h3>
+<p><strong>Question:</strong> show customer 1 with every event the API recorded about them, oldest first.</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT c.id, c.name, o.event_type, o.payload-&gt;&gt;'email' AS email_in_event, o.created_at
+FROM customer c
+JOIN outbox_event o ON o.aggregate_id = c.id::text
+WHERE c.id = 1
+ORDER BY o.created_at;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> id |    name     |     event_type      |        email_in_event        |          created_at
+----+-------------+---------------------+------------------------------+-------------------------------
+  1 | Priya Smith | CUSTOMER_REGISTERED | priya.smith.1@example.com    | 2026-11-25 02:40:27.625251+00
+  1 | Priya Smith | CUSTOMER_UPDATED    | v1.priya.smith.1@example.com | 2026-11-25 17:16:35.466727+00
+  1 | Priya Smith | CUSTOMER_UPDATED    | v1.priya.smith.1@example.com | 2026-11-25 19:01:57.291826+00
+</code></pre></figure>
+<p>An inner <code>JOIN</code> keeps only rows that match on both sides. Note the <code>c.id::text</code>: <code>aggregate_id</code> is <code>TEXT</code>, <code>id</code> is <code>BIGINT</code>, and Postgres won't compare them without a cast. Which side you cast matters for indexes; we'll come back to that in the EXPLAIN section. The <code>-&gt;&gt;</code> operator pulls a field out of the JSONB payload as text. Also notice Priya changed her email once (the <code>v1.</code> prefix is the seed's way of faking a new address).</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Keep every exercise in one dadbod query buffer, separated by blank lines. <kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> then <kbd>P</kbd> duplicates a whole query as the starting point for the next one</li>
+  <li>To try another customer, put the cursor on the <code>1</code> in <code>WHERE c.id = 1</code> and type <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd><code>42</code><kbd>Esc</kbd></li>
+  <li>Run only the paragraph under the cursor: <kbd>v</kbd><kbd>i</kbd><kbd>p</kbd> then <kbd>Space</kbd><kbd>S</kbd></li>
+  <li>Finished with an experiment? <kbd>d</kbd><kbd>a</kbd><kbd>p</kbd> deletes the query and its trailing blank line in one go</li>
+</ul></div>
+
+<h3>Exercise 2: events whose customer is gone</h3>
+<p><strong>Question:</strong> which events point to customers that no longer exist? (They deleted their account.)</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT o.aggregate_id, o.event_type, o.payload-&gt;&gt;'name' AS name, o.created_at
+FROM outbox_event o
+LEFT JOIN customer c ON c.id::text = o.aggregate_id
+WHERE c.id IS NULL
+  AND o.event_type = 'CUSTOMER_DELETED'
+ORDER BY o.created_at DESC
+LIMIT 5;
+
+SELECT count(*) AS events_without_customer
+FROM outbox_event o
+WHERE NOT EXISTS (SELECT 1 FROM customer c WHERE c.id::text = o.aggregate_id);
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> aggregate_id |    event_type    |    name     |          created_at
+--------------+------------------+-------------+-------------------------------
+ 17989        | CUSTOMER_DELETED | Chen Guven  | 2026-12-13 04:24:31.509976+00
+ 19758        | CUSTOMER_DELETED | Sara Guven  | 2026-12-13 04:04:13.154545+00
+ 10667        | CUSTOMER_DELETED | Chen Tanaka | 2026-12-12 20:41:57.251842+00
+ 4018         | CUSTOMER_DELETED | Tom Berg    | 2026-12-11 22:03:28.383153+00
+ 18922        | CUSTOMER_DELETED | Ana Okafor  | 2026-12-11 13:39:40.250281+00
+
+ events_without_customer
+-------------------------
+                     968
+</code></pre></figure>
+<p>That's the <strong>anti-join</strong>, written two ways. <code>LEFT JOIN … WHERE c.id IS NULL</code> keeps every outbox row and fills the customer columns with NULL when nothing matches; then we keep only those. <code>NOT EXISTS</code> says the same thing more directly, and when I checked with <code>EXPLAIN</code>, Postgres planned both as the exact same anti join (a "Hash Right Anti Join"). 968 events (336 deletions plus those customers' earlier events) belong to ex-customers. That's fine for an event log: history doesn't get deleted when the customer does. It's also why <code>aggregate_id</code> has no foreign key.</p>
+
+<h3>Exercise 3: who tried to register twice?</h3>
+<p><strong>Question:</strong> which current customers have more than one registration attempt in <code>audit_log</code>?</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT c.id, c.name, c.email, count(a.id) AS attempts
+FROM customer c
+JOIN audit_log a ON a.details = 'email=' || c.email
+GROUP BY c.id, c.name, c.email
+HAVING count(a.id) &gt; 1
+ORDER BY attempts DESC, c.id
+LIMIT 5;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> id  |     name     |            email            | attempts
+-----+--------------+-----------------------------+----------
+  85 | Mariam Guven | mariam.guven.85@example.com |        2
+  86 | Omar Novak   | omar.novak.86@example.com   |        2
+ 351 | Chen Berg    | chen.berg.351@example.com   |        2
+ 480 | Lena Tanaka  | lena.tanaka.480@example.com |        2
+ 692 | Ana Garcia   | ana.garcia.692@example.com  |        2
+</code></pre></figure>
+<p>You can join on any expression, not just on id columns. Here it's <code>'email=' || c.email</code>, because <code>AuditLogService</code> writes <code>details</code> as <code>"email=" + email</code>. There's a catch: customers who changed their email since signing up won't match, because the audit row has the <em>old</em> address. An audit log records what was true at the time. The current table records what's true now.</p>
+<p><strong>Your turn:</strong> count how many duplicate attempts came from emails that <em>don't</em> belong to any current customer. Hint: strip the prefix with <code>substring(details FROM 7)</code> and use <code>NOT EXISTS</code>.</p>
+
+<h2 id="aggregates">Aggregates, GROUP BY, HAVING and FILTER</h2>
+<h3>Exercise 4: the outbox at a glance</h3>
+<p><strong>Question:</strong> how many events of each type, how many still waiting, and over what dates?</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT event_type, count(*) AS events,
+       count(*) FILTER (WHERE published_at IS NULL) AS waiting,
+       min(created_at)::date AS first, max(created_at)::date AS last
+FROM outbox_event
+GROUP BY event_type
+ORDER BY events DESC;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">     event_type      | events | waiting |   first    |    last
+---------------------+--------+---------+------------+------------
+ CUSTOMER_REGISTERED |  20000 |      21 | 2026-09-14 | 2026-12-13
+ CUSTOMER_UPDATED    |  17441 |      19 | 2026-09-14 | 2026-12-13
+ CUSTOMER_DELETED    |    336 |       0 | 2026-09-15 | 2026-12-13
+</code></pre></figure>
+<p><code>GROUP BY</code> collapses rows into one row per group, and aggregate functions (<code>count</code>, <code>min</code>, <code>max</code>, <code>sum</code>, <code>avg</code>) summarise each group. <code>FILTER (WHERE …)</code> is the clean way to count a subset inside the same pass. You'll see older code write <code>sum(CASE WHEN … THEN 1 ELSE 0 END)</code> for the same thing.</p>
+
+<h3>Exercise 5: customers by age band</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT width_bucket(age, 18, 81, 7) AS band,
+       min(age) || '-' || max(age) AS ages,
+       count(*) AS customers,
+       round(avg(version), 2) AS avg_updates,
+       count(*) FILTER (WHERE gender = 'FEMALE') AS female,
+       count(*) FILTER (WHERE gender = 'MALE')   AS male
+FROM customer
+GROUP BY band
+ORDER BY band;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> band | ages  | customers | avg_updates | female | male
+------+-------+-----------+-------------+--------+------
+    1 | 18-26 |      2918 |        0.85 |   1451 | 1467
+    2 | 27-35 |      2775 |        0.87 |   1371 | 1404
+    3 | 36-44 |      2873 |        0.87 |   1437 | 1436
+    4 | 45-53 |      2810 |        0.89 |   1390 | 1420
+    5 | 54-62 |      2770 |        0.87 |   1479 | 1291
+    6 | 63-71 |      2755 |        0.90 |   1368 | 1387
+    7 | 72-80 |      2763 |        0.87 |   1456 | 1307
+</code></pre></figure>
+<p><code>width_bucket</code> splits a range into equal buckets, which beats writing a seven-branch <code>CASE</code>. And since <code>version</code> is bumped on every update (V5), <code>avg(version)</code> doubles as "average number of edits". Uniform random data gives boring averages; real data wouldn't.</p>
+
+<h3>Exercise 6: HAVING, and an error worth meeting</h3>
+<p><strong>Question:</strong> which customers updated their profile three or more times?</p>
+<figure class="code"><figcaption>psql · gym (first attempt)</figcaption>
+<pre><code class="language-sql">SELECT aggregate_id AS customer_id, count(*) AS updates
+FROM outbox_event
+WHERE event_type = 'CUSTOMER_UPDATED'
+GROUP BY aggregate_id
+HAVING count(*) &gt;= 3
+ORDER BY updates DESC, customer_id::bigint
+LIMIT 5;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">ERROR:  column "customer_id" does not exist
+LINE 6: ORDER BY updates DESC, customer_id::bigint
+                               ^
+</code></pre></figure>
+<p>I really did write that, and it's a good lesson. <code>ORDER BY</code> can use an output alias on its own (<code>ORDER BY updates</code> works), but not inside an expression (<code>customer_id::bigint</code>). Use the real column instead:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT aggregate_id AS customer_id, count(*) AS updates
+FROM outbox_event
+WHERE event_type = 'CUSTOMER_UPDATED'
+GROUP BY aggregate_id
+HAVING count(*) &gt;= 3
+ORDER BY updates DESC, aggregate_id::bigint
+LIMIT 5;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> customer_id | updates
+-------------+---------
+ 55          |       3
+ 73          |       3
+ 142         |       3
+ 184         |       3
+ 188         |       3
+</code></pre></figure>
+<p>Why <code>::bigint</code> at all? Because <code>aggregate_id</code> is text, and text sorts as text: <code>'142'</code> comes before <code>'55'</code>. The difference between <code>WHERE</code> and <code>HAVING</code>: <code>WHERE</code> filters rows <em>before</em> grouping, <code>HAVING</code> filters groups <em>after</em>. You can't say <code>WHERE count(*) &gt;= 3</code>, because no count exists yet at that point. (1,013 customers clear the bar, by the way.)</p>
+<p><strong>Your turn:</strong> find the days in November with more than 250 sign-ups. You'll need <code>created_at::date</code>, a <code>WHERE</code> for the month, and a <code>HAVING</code>.</p>
+
+<h2 id="ctes">CTEs, including a recursive one</h2>
+<p>A CTE (Common Table Expression) is a named subquery introduced with <code>WITH</code>. It doesn't make queries faster, it makes them <em>readable</em>: you build the answer in named steps, top to bottom, like small functions.</p>
+
+<h3>Exercise 7: sign-ups per day, gaps included</h3>
+<p><strong>Question:</strong> how many people signed up each day from 3 to 13 December? Days with zero sign-ups must show up as 0, not vanish.</p>
+<p>First, the naive version:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">WITH signups AS (
+    SELECT created_at::date AS day, count(*) AS n
+    FROM outbox_event
+    WHERE event_type = 'CUSTOMER_REGISTERED'
+    GROUP BY 1
+)
+SELECT day, n FROM signups
+WHERE day &gt;= date '2026-12-03'
+ORDER BY day;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    day     |  n
+------------+-----
+ 2026-12-03 | 218
+ 2026-12-04 | 448
+ 2026-12-05 | 438
+ 2026-12-06 | 223
+ 2026-12-09 | 203
+ 2026-12-10 | 268
+ 2026-12-11 | 226
+ 2026-12-12 | 227
+ 2026-12-13 | 115
+</code></pre></figure>
+<p>See the problem? 7 and 8 December are simply missing. <code>GROUP BY</code> can't produce a group for rows that don't exist. A chart drawn from this would connect the 6th to the 9th with a straight line and hide the outage. (The 4th and 5th look busy because the seed moved the outage days' sign-ups there.)</p>
+<p>The fix: generate a calendar with one row per day, and <code>LEFT JOIN</code> the counts onto it. A <strong>recursive CTE</strong> can generate the calendar:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">WITH RECURSIVE calendar(day) AS (
+    SELECT date '2026-12-03'               -- anchor: the first row
+    UNION ALL
+    SELECT day + 1 FROM calendar           -- recursive step: previous row + 1 day
+    WHERE day &lt; date '2026-12-13'          -- stop condition
+),
+signups AS (
+    SELECT created_at::date AS day, count(*) AS n
+    FROM outbox_event
+    WHERE event_type = 'CUSTOMER_REGISTERED'
+    GROUP BY 1
+)
+SELECT c.day, to_char(c.day, 'Dy') AS dow, coalesce(s.n, 0) AS signups
+FROM calendar c
+LEFT JOIN signups s USING (day)
+ORDER BY c.day;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    day     | dow | signups
+------------+-----+---------
+ 2026-12-03 | Thu |     218
+ 2026-12-04 | Fri |     448
+ 2026-12-05 | Sat |     438
+ 2026-12-06 | Sun |     223
+ 2026-12-07 | Mon |       0
+ 2026-12-08 | Tue |       0
+ 2026-12-09 | Wed |     203
+ 2026-12-10 | Thu |     268
+ 2026-12-11 | Fri |     226
+ 2026-12-12 | Sat |     227
+ 2026-12-13 | Sun |     115
+</code></pre></figure>
+<div class="callout theory">
+  <p class="t">Theory: how WITH RECURSIVE runs</p>
+  <p>It's a loop, not real recursion. Postgres runs the anchor (<code>SELECT date '2026-12-03'</code>) once and puts the result in a "working table". Then it runs the recursive part against the working table only, adds the new rows to the result, and makes them the new working table. It repeats until the recursive part returns no rows. Here: 3 Dec → 4 Dec → … → 13 Dec, then <code>WHERE day &lt; '2026-12-13'</code> stops it. Forget the stop condition and it runs forever (well, until you cancel it). The same shape walks trees: org charts, folder hierarchies, comment threads.</p>
+</div>
+<p>In Postgres specifically, you don't even need recursion for a calendar. <code>generate_series</code> works on dates and timestamps too. This version also joins on a time range instead of casting <code>created_at</code>, which lets an index on <code>created_at</code> help:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT d::date AS day, count(o.id) AS signups
+FROM generate_series(date '2026-12-03', date '2026-12-13', interval '1 day') AS d
+LEFT JOIN outbox_event o
+       ON o.event_type = 'CUSTOMER_REGISTERED'
+      AND o.created_at &gt;= d AND o.created_at &lt; d + interval '1 day'
+GROUP BY d
+ORDER BY d
+LIMIT 6;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    day     | signups
+------------+---------
+ 2026-12-03 |     218
+ 2026-12-04 |     448
+ 2026-12-05 |     438
+ 2026-12-06 |     223
+ 2026-12-07 |       0
+ 2026-12-08 |       0
+</code></pre></figure>
+<p>Note <code>count(o.id)</code>, not <code>count(*)</code>. On a day with no match, the <code>LEFT JOIN</code> still produces one row with NULLs, and <code>count(*)</code> would count it as 1. <code>count(o.id)</code> skips NULLs.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: "per day" depends on the time zone</p>
+  <p><code>created_at::date</code> cuts days at midnight in the <em>session's</em> time zone. The container runs in UTC, so these are UTC days. A user in California would see different numbers. For reports, say which zone you mean: <code>(created_at AT TIME ZONE 'Europe/Istanbul')::date</code>.</p>
+</div>
+<p><strong>Your turn:</strong> make the calendar hourly for 13 December (<code>interval '1 hour'</code>) and find the quietest hour.</p>
+
+<h2 id="windows">Window functions: the heavy lifting</h2>
+<p>An aggregate collapses rows. A <strong>window function</strong> computes across a set of rows but keeps every row. That's the whole idea, and it unlocks a lot: "latest per group", rankings, running totals, the gap to the previous row. The syntax is always <code>function() OVER (PARTITION BY … ORDER BY … frame)</code>.</p>
+<figure class="diagram">
+<svg viewBox="0 0 860 270" role="img" aria-label="Window function anatomy. Rows of outbox events are split into partitions by customer. Inside each partition rows are ordered by created_at. For row_number each row gets its position. For a running sum, the frame grows from the first row of the partition to the current row.">
+  <defs><marker id="m6wf" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  <marker id="m6wfo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+  <text class="ttl" x="20" y="28">PARTITION BY aggregate_id</text>
+  <rect class="box sky" x="20" y="44" width="380" height="140" rx="10"/><text class="sm" x="32" y="62">partition: customer 1</text>
+  <rect class="box" x="36" y="72" width="348" height="28" rx="6"/><text class="lbl" x="48" y="91">REGISTERED   25 Nov 02:40</text><text class="lbl acc" x="330" y="91">rn 1</text>
+  <rect class="box" x="36" y="106" width="348" height="28" rx="6"/><text class="lbl" x="48" y="125">UPDATED      25 Nov 17:16</text><text class="lbl acc" x="330" y="125">rn 2</text>
+  <rect class="box hl" x="36" y="140" width="348" height="28" rx="6"/><text class="lbl" x="48" y="159">UPDATED      25 Nov 19:01</text><text class="lbl acc" x="330" y="159">rn 3</text>
+  <rect class="box sky" x="440" y="44" width="400" height="80" rx="10"/><text class="sm" x="452" y="62">partition: customer 3</text>
+  <rect class="box" x="456" y="76" width="368" height="28" rx="6"/><text class="lbl" x="468" y="95">REGISTERED   26 Oct 12:47</text><text class="lbl acc" x="770" y="95">rn 1</text>
+  <path class="ln" d="M408 72V168" marker-end="url(#m6wf)"/><text class="sm" x="414" y="150">ORDER BY</text><text class="sm" x="414" y="164">created_at</text>
+  <path class="ln acc" d="M20 214H384" marker-end="url(#m6wfo)"/>
+  <text class="lbl acc" x="20" y="236">frame for a running sum: first row … current row</text>
+  <text class="sm" x="20" y="256">Rows stay rows. Each one just gets an extra column computed over its window.</text>
+  <text class="sm" x="440" y="160">The numbering restarts in every partition.</text>
+  <text class="sm" x="440" y="178">No PARTITION BY = one window over all rows.</text>
+</svg>
+<figcaption>PARTITION BY says which rows belong together, ORDER BY says the order inside each partition, and the frame says which of those rows a running calculation can see.</figcaption>
+</figure>
+
+<h3>Exercise 8: the latest event per customer (ROW_NUMBER)</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT customer_id, event_type, created_at FROM (
+    SELECT aggregate_id AS customer_id, event_type, created_at,
+           row_number() OVER (PARTITION BY aggregate_id ORDER BY created_at DESC) AS rn
+    FROM outbox_event
+) t
+WHERE rn = 1
+ORDER BY customer_id::bigint
+LIMIT 5;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> customer_id |     event_type      |          created_at
+-------------+---------------------+-------------------------------
+ 1           | CUSTOMER_UPDATED    | 2026-11-25 19:01:57.291826+00
+ 2           | CUSTOMER_UPDATED    | 2026-09-29 22:58:36.472262+00
+ 3           | CUSTOMER_REGISTERED | 2026-10-26 12:47:26.217705+00
+ 4           | CUSTOMER_REGISTERED | 2026-10-01 10:03:05.183367+00
+ 5           | CUSTOMER_UPDATED    | 2026-12-03 18:33:12.460583+00
+</code></pre></figure>
+<p>"Latest row per group" is probably the single most useful window query. You can't filter on a window function in the same <code>SELECT</code> (windows are computed after <code>WHERE</code>), hence the subquery. Postgres also has a shortcut, <code>SELECT DISTINCT ON (aggregate_id) … ORDER BY aggregate_id, created_at DESC</code>. The seed uses it. It's handy, but it isn't standard SQL.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Cursor on the <code>(</code> after <code>OVER</code> and press <kbd>%</kbd> to bounce to its closing paren; handy when the subquery parens and the window parens pile up</li>
+  <li>To flip the sort, <kbd>*</kbd> on <code>DESC</code>, then <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd><code>ASC</code><kbd>Esc</kbd> and you've got the <em>first</em> event per customer instead</li>
+  <li>Wondering where the seed used <code>DISTINCT ON</code>? <kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> reopens <code>seed.sql</code> from recent files, then <code>/DISTINCT ON</code> and <kbd>n</kbd> to step through matches</li>
+</ul></div>
+
+<h3>Exercise 9: ROW_NUMBER vs RANK vs DENSE_RANK</h3>
+<p><strong>Question:</strong> rank the quietest December days by sign-ups. Two days happen to have exactly 218.</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT day, n,
+       row_number() OVER (ORDER BY n) AS row_number,
+       rank()       OVER (ORDER BY n) AS rank,
+       dense_rank() OVER (ORDER BY n) AS dense_rank
+FROM (
+    SELECT created_at::date AS day, count(*) AS n
+    FROM outbox_event WHERE event_type = 'CUSTOMER_REGISTERED'
+    GROUP BY 1
+) d
+WHERE day BETWEEN date '2026-12-01' AND date '2026-12-12'
+ORDER BY n
+LIMIT 6;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    day     |  n  | row_number | rank | dense_rank
+------------+-----+------------+------+------------
+ 2026-12-09 | 203 |          1 |    1 |          1
+ 2026-12-01 | 218 |          2 |    2 |          2
+ 2026-12-03 | 218 |          3 |    2 |          2
+ 2026-12-06 | 223 |          4 |    4 |          3
+ 2026-12-11 | 226 |          5 |    5 |          4
+ 2026-12-12 | 227 |          6 |    6 |          5
+</code></pre></figure>
+<p>Read the tie: <code>row_number</code> invents an order (2 and 3, arbitrarily), <code>rank</code> gives both a 2 and then <em>skips</em> to 4 (Olympic style: two silvers, no bronze), <code>dense_rank</code> gives both a 2 and continues with 3. Pick the one whose tie behaviour matches your question.</p>
+
+<h3>Exercise 10: running total and a 7-day average</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT day, n,
+       sum(n) OVER (ORDER BY day) AS running_total,
+       round(avg(n) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 1) AS avg_7d
+FROM (
+    SELECT created_at::date AS day, count(*) AS n
+    FROM outbox_event WHERE event_type = 'CUSTOMER_REGISTERED'
+    GROUP BY 1
+) d
+WHERE day &gt;= date '2026-12-01'
+ORDER BY day;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    day     |  n  | running_total | avg_7d
+------------+-----+---------------+--------
+ 2026-12-01 | 218 |           218 |  218.0
+ 2026-12-02 | 231 |           449 |  224.5
+ 2026-12-03 | 218 |           667 |  222.3
+ 2026-12-04 | 448 |          1115 |  278.8
+ 2026-12-05 | 438 |          1553 |  310.6
+ 2026-12-06 | 223 |          1776 |  296.0
+ 2026-12-09 | 203 |          1979 |  282.7
+ 2026-12-10 | 268 |          2247 |  289.9
+ 2026-12-11 | 226 |          2473 |  289.1
+ 2026-12-12 | 227 |          2700 |  290.4
+ 2026-12-13 | 115 |          2815 |  242.9
+</code></pre></figure>
+<p>With an <code>ORDER BY</code> inside <code>OVER</code>, <code>sum</code> becomes a running sum: the default frame is "from the first row up to the current one". For the moving average we set the frame explicitly: the current row and the six before it. This output has two bugs hiding in plain sight, though. Can you spot them before reading on?</p>
+<div class="callout warn">
+  <p class="t">Two classic window bugs in one result</p>
+  <p><strong>1. The running total starts at 218.</strong> It's a running total <em>since 1 December</em>, not of all customers. <code>WHERE</code> runs before window functions, so the window never sees September to November. If you want an all-time running total shown only for December, compute the window in a subquery and filter outside it.</p>
+  <p><strong>2. The "7-day" average on the 9th isn't seven days.</strong> <code>ROWS BETWEEN 6 PRECEDING</code> counts <em>rows</em>, and the 7th and 8th have no rows. So the window on the 9th reaches all the way back to 1 December: nine calendar days. <code>RANGE BETWEEN interval '6 days' PRECEDING AND CURRENT ROW</code> counts by value instead and really stops at the 3rd (it gives 306.0 on the 9th), but it still averages only the days that <em>have</em> rows. To count the outage days as zeros, join onto the calendar from Exercise 7 first.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">You want an all-time running total of sign-ups, but displayed only for December. Which works?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Add <code>PARTITION BY day</code> to the <code>OVER</code> clause</button>
+    <button data-k="b" type="button">Compute <code>sum(n) OVER (ORDER BY day)</code> in a subquery over all days, then filter <code>WHERE day &gt;= '2026-12-01'</code> outside it</button>
+    <button data-k="c" type="button">Move the date condition from <code>WHERE</code> into <code>HAVING</code></button>
+  </div>
+  <p class="explain">Right. Window functions only see the rows that survive <code>WHERE</code> (and <code>GROUP BY</code>/<code>HAVING</code>). Let the window run over everything first, then filter in an outer query. (a) would reset the sum on every day, and (c) still filters before the window runs.</p>
+</div>
+
+<h3>Exercise 11: time between sign-ups (LAG) and percentiles</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT aggregate_id AS customer_id,
+       created_at,
+       created_at - lag(created_at) OVER (ORDER BY created_at) AS since_previous
+FROM outbox_event
+WHERE event_type = 'CUSTOMER_REGISTERED'
+  AND created_at &gt;= timestamptz '2026-12-13 11:00+00'
+ORDER BY created_at
+LIMIT 6;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> customer_id |          created_at           | since_previous
+-------------+-------------------------------+-----------------
+ 5025        | 2026-12-13 11:08:29.319364+00 |
+ 9797        | 2026-12-13 11:15:03.216455+00 | 00:06:33.897091
+ 18775       | 2026-12-13 11:18:28.748054+00 | 00:03:25.531599
+ 708         | 2026-12-13 11:20:32.153232+00 | 00:02:03.405178
+ 18676       | 2026-12-13 11:29:46.833852+00 | 00:09:14.68062
+ 8061        | 2026-12-13 11:34:59.365894+00 | 00:05:12.532042
+</code></pre></figure>
+<p><code>lag(x)</code> is "x from the previous row in the window" (<code>lead</code> is the next row). The first row has no previous one, so it gets NULL. Subtracting two <code>timestamptz</code> values gives an <code>interval</code>. Now let's summarise those gaps over the whole dataset with <strong>percentiles</strong>:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT percentile_cont(0.5)  WITHIN GROUP (ORDER BY gap) AS p50,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY gap) AS p95,
+       max(gap) AS longest_quiet_spell
+FROM (
+    SELECT created_at - lag(created_at) OVER (ORDER BY created_at) AS gap
+    FROM outbox_event
+    WHERE event_type = 'CUSTOMER_REGISTERED'
+) g;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">       p50       |       p95       |  longest_quiet_spell
+-----------------+-----------------+-----------------------
+ 00:04:23.765865 | 00:19:06.697422 | 2 days 00:04:23.94874
+</code></pre></figure>
+<p>Half of all sign-ups follow the previous one within about 4.4 minutes, 95% within 19 minutes, and the longest silence is two days: our broken form. <code>percentile_cont</code> is an <em>ordered-set aggregate</em> (note <code>WITHIN GROUP</code>, not <code>OVER</code>). It interpolates between values; <code>percentile_disc</code> returns an actual value from the data instead.</p>
+<p>Percentiles are how you should talk about latency. Here's the relay's latency, time from <code>created_at</code> to <code>published_at</code>, per event type:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT event_type,
+       count(*) AS published,
+       round(percentile_cont(0.50) WITHIN GROUP (ORDER BY ms)::numeric, 1) AS p50_ms,
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY ms)::numeric, 1) AS p95_ms,
+       round(percentile_cont(0.99) WITHIN GROUP (ORDER BY ms)::numeric, 1) AS p99_ms
+FROM (
+    SELECT event_type,
+           extract(epoch FROM published_at - created_at) * 1000 AS ms
+    FROM outbox_event
+    WHERE published_at IS NOT NULL
+) t
+GROUP BY event_type
+ORDER BY event_type;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">     event_type      | published | p50_ms | p95_ms | p99_ms
+---------------------+-----------+--------+--------+--------
+ CUSTOMER_DELETED    |       336 |  337.9 |  585.9 |  615.1
+ CUSTOMER_REGISTERED |     19979 |  322.2 |  591.3 |  613.7
+ CUSTOMER_UPDATED    |     17422 |  324.0 |  590.0 |  614.2
+</code></pre></figure>
+<p>The seed made the delay uniform between 20 and 620 ms, and the numbers agree. With the real relay polling every 500 ms (<a href="07-kafka-outbox.html">Chapter 7</a>), you'd expect something similar. If p99 ever jumped to minutes, Kafka was down, and this query is how you'd notice.</p>
+<p><strong>Your turn:</strong> use <code>lag</code> partitioned by <code>aggregate_id</code> to find the customer who updated their profile fastest after signing up.</p>
+
+<h2 id="jsonb">JSONB: querying the event payloads</h2>
+<p>Our <code>outbox_event.payload</code> is <code>JSONB</code>: JSON parsed into a binary format, with keys deduplicated and sorted. That's why the stored payload doesn't keep the field order Jackson wrote. JSON never promised order anyway, but the notes for the consumer team mention it for a reason.</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT jsonb_pretty(payload) FROM outbox_event WHERE aggregate_id = '1' ORDER BY created_at LIMIT 1;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">{
+    "name": "Priya Smith",
+    "type": "CUSTOMER_REGISTERED",
+    "email": "priya.smith.1@example.com",
+    "eventId": "da7ede5f-ee3d-4b2e-91ec-eef9bd8c94ff",
+    "customerId": 1,
+    "occurredAt": "2026-11-25T02:40:27.625Z"
+}
+</code></pre></figure>
+
+<h3>Exercise 12: the four operators you'll use daily</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT payload -&gt; 'customerId'        AS as_json,
+       payload -&gt;&gt; 'customerId'       AS as_text,
+       (payload -&gt;&gt; 'customerId')::int + 1 AS math_works,
+       pg_typeof(payload -&gt; 'customerId') AS t1,
+       pg_typeof(payload -&gt;&gt; 'customerId') AS t2
+FROM outbox_event WHERE aggregate_id = '1' LIMIT 1;
+
+SELECT count(*) FROM outbox_event WHERE payload @&gt; '{"type": "CUSTOMER_DELETED"}';
+
+SELECT payload-&gt;&gt;'name' AS name, payload-&gt;&gt;'email' AS email
+FROM outbox_event
+WHERE payload @&gt; '{"name": "Jamila Guven", "type": "CUSTOMER_REGISTERED"}'
+ORDER BY created_at
+LIMIT 3;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> as_json | as_text | math_works |  t1   |  t2
+---------+---------+------------+-------+------
+ 1       | 1       |          2 | jsonb | text
+
+ count
+-------
+   336
+
+     name     |             email
+--------------+--------------------------------
+ Jamila Guven | jamila.guven.4576@example.com
+ Jamila Guven | jamila.guven.1901@example.com
+ Jamila Guven | jamila.guven.17477@example.com
+</code></pre></figure>
+<ul>
+  <li><code>-&gt;</code> returns JSONB (good for chaining: <code>payload -&gt; 'address' -&gt; 'city'</code>).</li>
+  <li><code>-&gt;&gt;</code> returns text (good for comparing, displaying, casting). They look identical in psql, but <code>pg_typeof</code> tells the truth.</li>
+  <li><code>@&gt;</code> means "contains": does the left document contain this smaller document? It's the operator a GIN index accelerates.</li>
+  <li><code>@?</code> and <code>jsonb_path_exists</code> take a <strong>JSONPath</strong> expression, for conditions <code>@&gt;</code> can't express.</li>
+</ul>
+
+<h3>Exercise 13: JSONPath</h3>
+<p><strong>Question:</strong> find updates where the email was changed for the third time (the seed marks those with a <code>v3.</code> prefix).</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">SELECT jsonb_path_query(payload, '$.email') AS email
+FROM outbox_event
+WHERE jsonb_path_exists(payload, '$ ? (@.type == "CUSTOMER_UPDATED" &amp;&amp; @.email starts with "v3.")')
+LIMIT 3;
+
+SELECT payload-&gt;&gt;'email' AS email
+FROM outbox_event
+WHERE payload @? '$ ? (@.customerId == 1)'
+ORDER BY created_at;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">               email
+-----------------------------------
+ "v3.ana.rossi.18658@example.com"
+ "v3.ali.guven.1886@example.com"
+ "v3.omar.okafor.7972@example.com"
+
+            email
+------------------------------
+ priya.smith.1@example.com
+ v1.priya.smith.1@example.com
+ v1.priya.smith.1@example.com
+</code></pre></figure>
+<p>JSONPath reads like a tiny language of its own: <code>$</code> is the document, <code>?( … )</code> is a filter, <code>@</code> is the current item. <code>jsonb_path_query</code> returns JSONB (hence the quotes in the output). Notice <code>@.customerId == 1</code> compares a JSON <em>number</em>. Writing <code>"1"</code> would find nothing, because the payload stores the id as a number.</p>
+
+<h3>Exercise 14: make @&gt; fast with a GIN index</h3>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT count(*) FROM outbox_event WHERE payload @&gt; '{"name": "Jamila Guven"}';
+
+CREATE INDEX outbox_event_payload_gin ON outbox_event USING gin (payload jsonb_path_ops);
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT count(*) FROM outbox_event WHERE payload @&gt; '{"name": "Jamila Guven"}';
+</code></pre></figure>
+<figure class="code"><figcaption>Output (before, then after)</figcaption>
+<pre><code class="language-text"> Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=1564
+   -&gt;  Seq Scan on outbox_event (actual rows=348.00 loops=1)
+         Filter: (payload @&gt; '{"name": "Jamila Guven"}'::jsonb)
+         Rows Removed by Filter: 37429
+         Buffers: shared hit=1564
+ Execution Time: 5.867 ms
+
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=312
+   -&gt;  Bitmap Heap Scan on outbox_event (actual rows=348.00 loops=1)
+         Recheck Cond: (payload @&gt; '{"name": "Jamila Guven"}'::jsonb)
+         Heap Blocks: exact=308
+         Buffers: shared hit=312
+         -&gt;  Bitmap Index Scan on outbox_event_payload_gin (actual rows=348.00 loops=1)
+               Index Cond: (payload @&gt; '{"name": "Jamila Guven"}'::jsonb)
+               Index Searches: 1
+               Buffers: shared hit=4
+ Execution Time: 0.440 ms
+</code></pre></figure>
+<p>A GIN ("generalized inverted") index works like the index at the back of a book: for every key/value it lists which rows contain it. <code>jsonb_path_ops</code> is the compact flavour that only supports containment (<code>@&gt;</code>, <code>@?</code>, <code>@@</code>); the default <code>jsonb_ops</code> also supports key-exists operators like <code>?</code>, at a larger size. Thirteen times faster here, and it reads 312 pages instead of 1,564. The cost: this index is 7,280 kB on a 12 MB table, and every insert has to update it. Our relay never searches payloads, so the real app doesn't have this index, and that's the right call. Indexes are for the queries you actually run.</p>
+
+<h2 id="explain">Indexes and EXPLAIN: the relay's query under the microscope</h2>
+<p><code>EXPLAIN</code> shows the plan Postgres picked. <code>EXPLAIN (ANALYZE)</code> runs the query and shows what actually happened. <code>BUFFERS</code> adds how many 8 kB pages were touched, which is the honest measure of work. (Since Postgres 18, <code>ANALYZE</code> includes buffer counts by default. I still write <code>BUFFERS</code> to be explicit. <code>COSTS OFF, TIMING OFF</code> just trim the output for this page.)</p>
+<p>How to read a plan: it's a tree, read from the most indented line outwards. Each node feeds rows to its parent. For each node, compare <code>actual rows</code> with what you expected, and look for <code>Seq Scan</code> + <code>Rows Removed by Filter</code> on big tables. That combination means "I read everything and threw most of it away".</p>
+
+<h3>Exercise 15: the partial index from migration V3</h3>
+<p>Here's the relay's claim query from <code>OutboxRepository.lockUnpublishedBatch</code>, with the parameter filled in. It reads: "unpublished rows that are due (their retry backoff is over) and that are the <em>oldest</em> unpublished row of their customer". That last part is the <code>NOT EXISTS</code>; <a href="07-kafka-outbox.html">Chapter 7</a> explains why it's there (short version: so a later event for a customer can't overtake an earlier one that's waiting to be retried). Two <strong>partial indexes</strong> serve it, and only unpublished rows are in either of them: V3's <code>ON outbox_event (created_at) WHERE published_at IS NULL</code> for the <code>ORDER BY … LIMIT</code>, and V7's <code>ON outbox_event (aggregate_id, created_at) WHERE published_at IS NULL</code> for the "is there an earlier one?" probe.</p>
+<div class="callout vim"><p class="t">In nvim: find the real query and the real index</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> (workspace symbols) and type <code>lockUnpublishedBatch</code> to land in <code>OutboxRepository.java</code> on the method</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>lockUnpublishedBatch</code> shows who calls it (spoiler: <code>OutboxRelay</code>); <kbd>Ctrl</kbd>+<kbd>o</kbd> takes you back</li>
+  <li><kbd>Space</kbd><kbd>/</kbd> and grep <code>outbox_event_unpublished</code> to find both <code>CREATE INDEX</code>es, in <code>V3__Create_Outbox_Event.sql</code> and <code>V7__Add_Outbox_Backoff.sql</code></li>
+  <li><kbd>Space</kbd><kbd>|</kbd> puts the repository and your query buffer side by side, <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to switch</li>
+</ul></div>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT o.id, o.aggregate_type, o.aggregate_id, o.event_type, o.payload::text AS payload
+FROM outbox_event o
+WHERE o.published_at IS NULL
+  AND o.next_attempt_at &lt;= now()
+  AND NOT EXISTS (SELECT 1 FROM outbox_event earlier
+                  WHERE earlier.aggregate_id = o.aggregate_id
+                    AND earlier.published_at IS NULL
+                    AND earlier.created_at &lt; o.created_at)
+ORDER BY o.created_at
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (with the partial indexes)</figcaption>
+<pre><code class="language-text"> Limit (actual rows=40.00 loops=1)
+   Buffers: shared hit=49
+   -&gt;  LockRows (actual rows=40.00 loops=1)
+         Buffers: shared hit=49
+         -&gt;  Sort (actual rows=40.00 loops=1)
+               Sort Key: o.created_at
+               Sort Method: quicksort  Memory: 36kB
+               Buffers: shared hit=9
+               -&gt;  Hash Anti Join (actual rows=40.00 loops=1)
+                     Hash Cond: (o.aggregate_id = earlier.aggregate_id)
+                     Join Filter: (earlier.created_at &lt; o.created_at)
+                     Rows Removed by Join Filter: 40
+                     Buffers: shared hit=6
+                     -&gt;  Bitmap Heap Scan on outbox_event o (actual rows=40.00 loops=1)
+                           Recheck Cond: (published_at IS NULL)
+                           Filter: (next_attempt_at &lt;= now())
+                           Heap Blocks: exact=2
+                           Buffers: shared hit=3
+                           -&gt;  Bitmap Index Scan on outbox_event_unpublished_aggregate_idx (actual rows=42.00 loops=1)
+                                 Index Searches: 1
+                                 Buffers: shared hit=1
+                     -&gt;  Hash (actual rows=40.00 loops=1)
+                           Buckets: 1024  Batches: 1  Memory Usage: 11kB
+                           Buffers: shared hit=3
+                           -&gt;  Bitmap Heap Scan on outbox_event earlier (actual rows=40.00 loops=1)
+                                 Recheck Cond: (published_at IS NULL)
+                                 Heap Blocks: exact=2
+                                 Buffers: shared hit=3
+                                 -&gt;  Bitmap Index Scan on outbox_event_unpublished_aggregate_idx (actual rows=42.00 loops=1)
+                                       Index Searches: 1
+                                       Buffers: shared hit=1
+ Execution Time: 0.230 ms
+</code></pre></figure>
+<p>Read it inside out. Postgres needs "all unpublished rows" twice: once as candidates (<code>o</code>) and once as the "earlier" side of the <code>NOT EXISTS</code>. Both partial indexes contain exactly those rows, so with only 40 of them the planner just grabs one (here the V7 one, for both sides), turns the <code>NOT EXISTS</code> into a <strong>Hash Anti Join</strong> ("keep the rows that find <em>no</em> partner"), and is done in 49 buffers. In the gym every one of the 40 waiting rows belongs to a different customer, so all 40 survive; <code>Rows Removed by Join Filter: 40</code> is each row meeting itself and failing <code>earlier.created_at &lt; o.created_at</code>.</p>
+<p>Now let's see what life would be like without it. Here's a neat Postgres trick: DDL is transactional, so you can drop an index inside a transaction, look at the plan, and roll the drop back as if it never happened. (Do this on a busy production table and the <code>DROP</code> will block other queries until you roll back. In the gym it's fine.)</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">BEGIN;
+DROP INDEX outbox_event_unpublished_idx;
+DROP INDEX outbox_event_unpublished_aggregate_idx;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT o.id, o.aggregate_type, o.aggregate_id, o.event_type, o.payload::text AS payload
+FROM outbox_event o
+WHERE o.published_at IS NULL
+  AND o.next_attempt_at &lt;= now()
+  AND NOT EXISTS (SELECT 1 FROM outbox_event earlier
+                  WHERE earlier.aggregate_id = o.aggregate_id
+                    AND earlier.published_at IS NULL
+                    AND earlier.created_at &lt; o.created_at)
+ORDER BY o.created_at
+LIMIT 100
+FOR UPDATE SKIP LOCKED;
+ROLLBACK;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (without them)</figcaption>
+<pre><code class="language-text"> Limit (actual rows=40.00 loops=1)
+   Buffers: shared hit=3316
+   -&gt;  LockRows (actual rows=40.00 loops=1)
+         Buffers: shared hit=3316
+         -&gt;  Sort (actual rows=40.00 loops=1)
+               Sort Key: o.created_at
+               Sort Method: quicksort  Memory: 36kB
+               Buffers: shared hit=3276
+               -&gt;  Nested Loop Anti Join (actual rows=40.00 loops=1)
+                     Join Filter: ((earlier.created_at &lt; o.created_at) AND (earlier.aggregate_id = o.aggregate_id))
+                     Rows Removed by Join Filter: 1600
+                     Buffers: shared hit=3276
+                     -&gt;  Seq Scan on outbox_event o (actual rows=40.00 loops=1)
+                           Filter: ((published_at IS NULL) AND (next_attempt_at &lt;= now()))
+                           Rows Removed by Filter: 37737
+                           Buffers: shared hit=1638
+                     -&gt;  Materialize (actual rows=40.00 loops=40)
+                           Storage: Memory  Maximum Storage: 18kB
+                           Buffers: shared hit=1638
+                           -&gt;  Seq Scan on outbox_event earlier (actual rows=40.00 loops=1)
+                                 Filter: (published_at IS NULL)
+                                 Rows Removed by Filter: 37737
+                                 Buffers: shared hit=1638
+ Execution Time: 11.149 ms
+</code></pre></figure>
+<div class="bars">
+  <div class="row"><span>No index</span><div class="track"><div class="fill" style="width:100%">3,316 buffers · 11.1 ms</div></div></div>
+  <div class="row"><span>Partial indexes</span><div class="track"><div class="fill acc" style="width:3%">49</div></div></div>
+</div>
+<p>Without the indexes, every poll reads the whole table (1,638 pages) <em>twice</em> to find 40 rows: once for the candidates and once for the <code>NOT EXISTS</code> side. The relay polls every 500 ms, per instance, forever. And the outbox only grows until <code>OutboxCleanup</code> deletes old published rows. With the indexes, it's a handful of pages, and most of the remaining 49 buffers are the row locking itself.</p>
+<p>And why <em>partial</em> rather than a normal index on <code>created_at</code>?</p>
+<figure class="code"><figcaption>Output (index sizes)</figcaption>
+<pre><code class="language-text">              indexrelname              |  size
+----------------------------------------+---------
+ outbox_event_pkey                      | 1816 kB
+ outbox_event_unpublished_idx           | 16 kB
+ outbox_event_unpublished_aggregate_idx | 16 kB
+ full index on (created_at)             | 848 kB     (created, measured, dropped again)
+</code></pre></figure>
+<p>16 kB versus 848 kB. The partial index only holds rows the relay can ever want. Once a row is published, it drops out of the index, so the index stays tiny no matter how big the table gets. For a queue-like table, this is exactly the right tool. The planner uses a partial index only when it can prove the query's <code>WHERE</code> implies the index's <code>WHERE</code>, so the query must say <code>published_at IS NULL</code> literally.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Which of these queries can use <code>outbox_event_unpublished_idx</code> (<code>ON (created_at) WHERE published_at IS NULL</code>)?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>SELECT * FROM outbox_event ORDER BY created_at LIMIT 10</code></button>
+    <button data-k="b" type="button"><code>SELECT * FROM outbox_event WHERE published_at &gt; now() - interval '1 hour'</code></button>
+    <button data-k="c" type="button"><code>SELECT count(*) FROM outbox_event WHERE published_at IS NULL AND created_at &lt; now() - interval '5 minutes'</code></button>
+  </div>
+  <p class="explain">Right. Only (c) has a <code>WHERE</code> that implies <code>published_at IS NULL</code>, and it filters on <code>created_at</code>, the indexed column. That's a great "stuck events" alert query, by the way. (a) needs all rows, published ones included, and (b) asks for published rows, which aren't in the index at all.</p>
+</div>
+
+<h3>Exercise 16: a missing index, and a composite one</h3>
+<p>Exercise 1 looked up events by <code>aggregate_id</code>. Is that fast?</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT event_type, created_at FROM outbox_event
+WHERE aggregate_id = '1' ORDER BY created_at;
+
+CREATE INDEX outbox_event_aggregate_idx ON outbox_event (aggregate_id, created_at);
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT event_type, created_at FROM outbox_event
+WHERE aggregate_id = '1' ORDER BY created_at;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (before, then after)</figcaption>
+<pre><code class="language-text"> Sort (actual rows=3.00 loops=1)
+   Sort Key: created_at
+   Buffers: shared hit=1567
+   -&gt;  Seq Scan on outbox_event (actual rows=3.00 loops=1)
+         Filter: (aggregate_id = '1'::text)
+         Rows Removed by Filter: 37774
+ Execution Time: 6.262 ms
+
+ Sort (actual rows=3.00 loops=1)
+   Sort Key: created_at
+   Buffers: shared hit=3 read=2
+   -&gt;  Bitmap Heap Scan on outbox_event (actual rows=3.00 loops=1)
+         Recheck Cond: (aggregate_id = '1'::text)
+         -&gt;  Bitmap Index Scan on outbox_event_aggregate_idx (actual rows=3.00 loops=1)
+               Index Cond: (aggregate_id = '1'::text)
+ Execution Time: 0.074 ms
+</code></pre></figure>
+<p>From 1,567 pages to 5. Our app only ever asks "by customer" about <em>unpublished</em> rows (the relay's <code>NOT EXISTS</code>), and V7's partial index on <code>(aggregate_id, created_at) WHERE published_at IS NULL</code> covers exactly that. It can't help here: this query doesn't say <code>published_at IS NULL</code>, so the planner can't prove the partial index has every row it needs. A full index like this one is what an "event history" admin screen would want. And remember the cast question from Exercise 1? We wrote <code>o.aggregate_id = c.id::text</code>, casting the <em>customer</em> side. That keeps <code>aggregate_id</code> bare, so the index applies. With the index in place, the join's plan becomes <code>Nested Loop → Index Scan using customer_pkey → Bitmap Index Scan on outbox_event_aggregate_idx</code>: 8 buffers in total. Had we written <code>o.aggregate_id::bigint = c.id</code>, the index on <code>aggregate_id</code> couldn't be used, because the index stores text, not the result of the cast.</p>
+
+<h3>Exercise 17: a covering index for the Activity feed</h3>
+<p>The notification service's Activity page asks for "the latest notifications for this customer". Its migration already has <code>(customer_id, sent_at DESC)</code>. Let's add the subject with <code>INCLUDE</code>, so the query never has to visit the table at all:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">CREATE INDEX notification_feed_covering_idx
+    ON notification (customer_id, sent_at DESC) INCLUDE (subject);
+VACUUM (ANALYZE) notification;
+
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF)
+SELECT sent_at, subject FROM notification
+WHERE customer_id = 1 ORDER BY sent_at DESC LIMIT 20;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> Limit (actual rows=3.00 loops=1)
+   Buffers: shared hit=1 read=3
+   -&gt;  Index Only Scan using notification_feed_covering_idx on notification (actual rows=3.00 loops=1)
+         Index Cond: (customer_id = 1)
+         Heap Fetches: 0
+         Index Searches: 1
+         Buffers: shared hit=1 read=3
+ Execution Time: 0.076 ms
+</code></pre></figure>
+<p><strong>Index Only Scan</strong> with <strong>Heap Fetches: 0</strong>: everything the query needs is in the index, already in the right order, so there's no sort and no table access. <code>INCLUDE</code> columns ride along in the index leaves but aren't part of the search key, so they don't affect ordering or uniqueness. The <code>VACUUM</code> matters: an index-only scan still has to check row visibility, and the <em>visibility map</em> that lets it skip that check is maintained by vacuum. Fresh rows mean heap fetches until autovacuum catches up.</p>
+<div class="callout tip">
+  <p class="t">Should we add these to the real migrations?</p>
+  <p>For the covering index: maybe, once the Activity page shows subjects and the table is big. On a table of 3 notifications per customer, the existing index is already fast (0.068 ms in the same experiment). Measure first, index second. Every index slows down writes and takes space.</p>
+</div>
+
+<h2 id="upsert">Upserts: INSERT … ON CONFLICT</h2>
+<p>The notification service must process each event once, even if Kafka delivers it twice (<a href="08-notification-service.html">Chapter 8</a>). Today it does that in Java: <code>existsById</code> as a fast path, then <code>saveAndFlush</code>, relying on the primary key of <code>processed_event</code> to reject a concurrent duplicate with an exception. Here's how the same dedupe looks in pure SQL.</p>
+<h3>Exercise 18: dedupe with ON CONFLICT DO NOTHING</h3>
+<figure class="code"><figcaption>psql · gym (run it twice)</figcaption>
+<pre><code class="language-sql">INSERT INTO processed_event (event_id, event_type, processed_at)
+VALUES ('2b0f8c4e-6a51-4c1e-9d0b-0f5e2a7c9e11', 'CUSTOMER_REGISTERED', now())
+ON CONFLICT (event_id) DO NOTHING
+RETURNING event_id;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (first run, second run, and without ON CONFLICT)</figcaption>
+<pre><code class="language-text">               event_id
+--------------------------------------
+ 2b0f8c4e-6a51-4c1e-9d0b-0f5e2a7c9e11
+(1 row)
+INSERT 0 1
+
+ event_id
+----------
+(0 rows)
+INSERT 0 0
+
+ERROR:  duplicate key value violates unique constraint "processed_event_pkey"
+DETAIL:  Key (event_id)=(2b0f8c4e-6a51-4c1e-9d0b-0f5e2a7c9e11) already exists.
+</code></pre></figure>
+<p>No exception, just "0 rows". <code>RETURNING</code> tells you which case you're in: one row back means "you're first, do the work", zero rows means "duplicate, skip". That matters inside a transaction: in Postgres, an error <em>aborts the whole transaction</em> (you'll see that in a minute), while <code>DO NOTHING</code> leaves it healthy. It's also race-free. If two consumers insert the same id at the same moment, the second one waits for the first to commit and then quietly does nothing.</p>
+<p>You can chain the work onto it with a data-modifying CTE, so the notification is only inserted if the claim succeeded:</p>
+<figure class="code"><figcaption>psql · gym (run it twice)</figcaption>
+<pre><code class="language-sql">WITH claimed AS (
+    INSERT INTO processed_event (event_id, event_type, processed_at)
+    VALUES ('7d3c1a90-1e2f-4b6a-8c5d-3e4f5a6b7c8d', 'CUSTOMER_UPDATED', now())
+    ON CONFLICT (event_id) DO NOTHING
+    RETURNING event_id
+)
+INSERT INTO notification (event_id, customer_id, recipient_email, recipient_name, type, subject, message, sent_at)
+SELECT event_id, 1, 'v1.priya.smith.1@example.com', 'Priya Smith', 'CUSTOMER_UPDATED',
+       'Your profile was updated', 'Hi Priya Smith, ...', now()
+FROM claimed
+RETURNING id, event_id, subject;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (first run, then second run)</figcaption>
+<pre><code class="language-text">  id   |               event_id               |         subject
+-------+--------------------------------------+--------------------------
+ 37738 | 7d3c1a90-1e2f-4b6a-8c5d-3e4f5a6b7c8d | Your profile was updated
+(1 row)
+
+ id | event_id | subject
+----+----------+---------
+(0 rows)
+</code></pre></figure>
+
+<h3>Exercise 19: a real upsert with DO UPDATE</h3>
+<p>For counters and "last seen" columns, you want insert-or-update. <code>excluded</code> refers to the row you tried to insert:</p>
+<figure class="code"><figcaption>psql · gym (run the INSERT twice)</figcaption>
+<pre><code class="language-sql">CREATE TEMP TABLE login_stats (customer_id bigint PRIMARY KEY, logins int NOT NULL, last_login timestamptz);
+
+INSERT INTO login_stats VALUES (1, 1, now())
+ON CONFLICT (customer_id) DO UPDATE
+   SET logins = login_stats.logins + 1, last_login = excluded.last_login
+RETURNING *, (xmax = 0) AS inserted;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (first run, then second run)</figcaption>
+<pre><code class="language-text"> customer_id | logins |          last_login           | inserted
+-------------+--------+-------------------------------+----------
+           1 |      1 | 2026-12-14 04:55:43.009584+00 | t
+
+ customer_id | logins |          last_login           | inserted
+-------------+--------+-------------------------------+----------
+           1 |      2 | 2026-12-14 04:55:43.010178+00 | f
+</code></pre></figure>
+<p><code>(xmax = 0) AS inserted</code> is an old trick that peeks at MVCC internals from <a href="05-transactions.html">Chapter 5</a> to tell an insert from an update. It works, but it relies on an implementation detail. Postgres 18 added a proper way, <code>RETURNING old.*, new.*</code>; see the "what's new" box below.</p>
+
+<h2 id="skip-locked">FOR UPDATE SKIP LOCKED, live in two sessions</h2>
+<p>Time to watch the relay's locking with your own eyes. We'll use a trimmed version of the claim query (no <code>NOT EXISTS</code>: every waiting row in the gym belongs to a different customer anyway, and it keeps the focus on the locks). Open <strong>two terminals</strong>, each with <code>docker exec -it sql-gym psql -U postgres -d gym</code>. Session A plays relay instance 1, session B plays relay instance 2.</p>
+<div class="callout vim"><p class="t">In nvim: two sessions, one screen</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> for a vertical split, then <code>:term</code> in each half and start <code>psql</code> in both; left is session A, right is session B</li>
+  <li><kbd>i</kbd> to type in a terminal, <kbd>Esc</kbd><kbd>Esc</kbd> to leave terminal-insert, then <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to hop to the other session</li>
+  <li>The same trick works for Exercise 22's non-repeatable read later on</li>
+</ul></div>
+<figure class="diagram">
+<svg viewBox="0 0 860 260" role="img" aria-label="Timeline of two psql sessions. Session A begins and locks the five oldest unpublished rows with FOR UPDATE SKIP LOCKED. Session B runs the same query and gets the next five rows instead of waiting. Session B then tries plain FOR UPDATE and waits until lock_timeout cancels it; with NOWAIT it fails immediately. Session A commits and releases its locks.">
+  <defs><marker id="m6sl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <text class="ttl" x="14" y="62">A</text><text class="ttl" x="14" y="162">B</text>
+  <path class="ln dash" d="M40 57H840"/><path class="ln dash" d="M40 157H840"/>
+  <rect class="box hl" x="60" y="38" width="250" height="38" rx="8"/><text class="lbl" x="185" y="56" text-anchor="middle">BEGIN; … SKIP LOCKED</text><text class="sm" x="185" y="70" text-anchor="middle">locks rows 1–5 (e06b35bb …)</text>
+  <rect class="box sky" x="60" y="84" width="680" height="16" rx="4"/><text class="sm" x="400" y="96" text-anchor="middle">A holds its row locks</text>
+  <rect class="box" x="230" y="138" width="200" height="38" rx="8"/><text class="lbl" x="330" y="156" text-anchor="middle">… SKIP LOCKED</text><text class="sm" x="330" y="170" text-anchor="middle">gets rows 6–10 (8bd17766 …)</text>
+  <rect class="box" x="445" y="138" width="170" height="38" rx="8"/><text class="lbl" x="530" y="156" text-anchor="middle">plain FOR UPDATE</text><text class="sm" x="530" y="170" text-anchor="middle">waits → lock timeout</text>
+  <rect class="box" x="625" y="138" width="130" height="38" rx="8"/><text class="lbl" x="690" y="156" text-anchor="middle">NOWAIT</text><text class="sm" x="690" y="170" text-anchor="middle">fails at once</text>
+  <rect class="box hl" x="745" y="38" width="90" height="38" rx="8"/><text class="lbl" x="790" y="61" text-anchor="middle">COMMIT</text>
+  <path class="ln" d="M40 230H840" marker-end="url(#m6sl)"/><text class="sm" x="800" y="222">time</text>
+</svg>
+<figcaption>Three ways to meet a locked row: skip it, wait for it, or fail immediately. The relay skips.</figcaption>
+</figure>
+<ol class="steps">
+  <li><h4>Session A: claim a batch and hold it</h4>
+<figure class="code"><figcaption>psql · session A</figcaption>
+<pre><code class="language-sql">BEGIN;
+SELECT left(id::text, 8) AS id, aggregate_id, event_type
+FROM outbox_event
+WHERE published_at IS NULL AND next_attempt_at &lt;= now()
+ORDER BY created_at
+LIMIT 5
+FOR UPDATE SKIP LOCKED;
+-- don't COMMIT yet
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    id    | aggregate_id |     event_type
+----------+--------------+---------------------
+ e06b35bb | 17546        | CUSTOMER_REGISTERED
+ 319fb969 | 13581        | CUSTOMER_REGISTERED
+ 0b19b509 | 436          | CUSTOMER_REGISTERED
+ 49625a62 | 11013        | CUSTOMER_REGISTERED
+ d4900190 | 13469        | CUSTOMER_UPDATED
+</code></pre></figure></li>
+  <li><h4>Session B: same query, different rows</h4>
+<figure class="code"><figcaption>psql · session B</figcaption>
+<pre><code class="language-sql">BEGIN;
+SELECT left(id::text, 8) AS id, aggregate_id, event_type
+FROM outbox_event
+WHERE published_at IS NULL AND next_attempt_at &lt;= now()
+ORDER BY created_at
+LIMIT 5
+FOR UPDATE SKIP LOCKED;
+COMMIT;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    id    | aggregate_id |     event_type
+----------+--------------+---------------------
+ 8bd17766 | 9129         | CUSTOMER_UPDATED
+ 4a8d513c | 16624        | CUSTOMER_UPDATED
+ 31294fd4 | 11931        | CUSTOMER_UPDATED
+ c89c4f01 | 12427        | CUSTOMER_UPDATED
+ 488e46a5 | 4341         | CUSTOMER_REGISTERED
+</code></pre></figure>
+  <p>Instantly, no waiting, and no overlap with A. That's two relay instances sharing the work.</p></li>
+  <li><h4>Session B: now try without SKIP LOCKED</h4>
+<figure class="code"><figcaption>psql · session B</figcaption>
+<pre><code class="language-sql">SET lock_timeout = '1s';
+BEGIN;
+SELECT left(id::text, 8) AS id FROM outbox_event
+WHERE published_at IS NULL AND next_attempt_at &lt;= now()
+ORDER BY created_at LIMIT 5
+FOR UPDATE;
+ROLLBACK;
+
+BEGIN;
+SELECT left(id::text, 8) AS id FROM outbox_event
+WHERE published_at IS NULL AND next_attempt_at &lt;= now()
+ORDER BY created_at LIMIT 5
+FOR UPDATE NOWAIT;
+ROLLBACK;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">ERROR:  canceling statement due to lock timeout
+CONTEXT:  waiting for ShareLock on transaction 773
+while locking tuple (1563,5) in relation "outbox_event"
+
+ERROR:  could not obtain lock on row in relation "outbox_event"
+</code></pre></figure>
+  <p>Plain <code>FOR UPDATE</code> waits for A's locks (I capped the wait at one second with <code>lock_timeout</code>; without it, B would wait as long as A keeps its transaction open). <code>NOWAIT</code> fails immediately. Now <code>COMMIT</code> in session A and rerun B's plain <code>FOR UPDATE</code>: it goes straight through.</p></li>
+</ol>
+
+<h2 id="transactions">Transactions in raw SQL</h2>
+<h3>Exercise 20: BEGIN, SAVEPOINT, ROLLBACK TO</h3>
+<p>Spring's <code>NESTED</code> propagation from <a href="05-transactions.html">Chapter 5</a> is built on this. Here it is by hand:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">BEGIN;
+INSERT INTO audit_log (action, details) VALUES ('GYM', 'step 1: kept');
+SAVEPOINT before_risky_bit;
+INSERT INTO audit_log (action, details) VALUES ('GYM', 'step 2: will be undone');
+INSERT INTO audit_log (action, details) VALUES (NULL, 'step 3: violates NOT NULL');
+SELECT count(*) FROM audit_log WHERE action = 'GYM';
+ROLLBACK TO SAVEPOINT before_risky_bit;
+INSERT INTO audit_log (action, details) VALUES ('GYM', 'step 4: after the savepoint');
+COMMIT;
+SELECT details FROM audit_log WHERE action = 'GYM' ORDER BY id;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (trimmed to the interesting lines)</figcaption>
+<pre><code class="language-text">ERROR:  null value in column "action" of relation "audit_log" violates not-null constraint
+DETAIL:  Failing row contains (20303, null, step 3: violates NOT NULL, 2026-12-14 04:56:10.445086+00).
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+INSERT 0 1
+COMMIT
+           details
+-----------------------------
+ step 1: kept
+ step 4: after the savepoint
+</code></pre></figure>
+<p>Two lessons. First, after an error, Postgres puts the transaction in an <strong>aborted</strong> state and refuses everything (even the harmless <code>SELECT count(*)</code>) until you roll back. Some databases let you carry on after a failed statement; Postgres doesn't. That's why <code>ON CONFLICT DO NOTHING</code> beats catching a duplicate-key error inside a transaction. Second, <code>ROLLBACK TO SAVEPOINT</code> rescues the transaction: step 2 is undone, step 1 survives, and we can continue. The <code>ROLLBACK</code> line in the output is psql's confirmation of the <code>ROLLBACK TO</code>.</p>
+
+<h3>Exercise 21: now() is frozen, clock_timestamp() isn't</h3>
+<p>Migration V3 has a comment I promised to explain: <code>created_at</code> defaults to <code>clock_timestamp()</code>, "not <code>now()</code>", because "now() is frozen at transaction start". Let's check:</p>
+<figure class="code"><figcaption>psql · gym</figcaption>
+<pre><code class="language-sql">BEGIN;
+SELECT now()::time(3) AS now_1, clock_timestamp()::time(3) AS clock_1;
+SELECT pg_sleep(0.5);
+SELECT now()::time(3) AS now_2, clock_timestamp()::time(3) AS clock_2;
+COMMIT;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    now_1     |   clock_1
+--------------+--------------
+ 04:58:36.533 | 04:58:36.534
+
+    now_2     |   clock_2
+--------------+--------------
+ 04:58:36.533 | 04:58:37.036
+</code></pre></figure>
+<p><code>now()</code> (also <code>CURRENT_TIMESTAMP</code>) is the transaction's start time and stays the same for the whole transaction. If one transaction inserts several outbox rows, they'd all get the same <code>created_at</code>, and <code>ORDER BY created_at</code> could no longer tell their order. The relay depends on that order to keep per-customer events in sequence. <code>clock_timestamp()</code> is the real wall clock at the moment it's called.</p>
+
+<h3>Exercise 22: a non-repeatable read, in two sessions</h3>
+<p><a href="05-transactions.html">Chapter 5</a> described this anomaly. Now produce it yourself. Session A reads customer 3's age twice; between the two reads, session B updates it.</p>
+<figure class="code"><figcaption>psql · session A</figcaption>
+<pre><code class="language-sql">BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT age AS first_read FROM customer WHERE id = 3;
+-- now switch to session B and run its UPDATE, then come back
+SELECT age AS second_read FROM customer WHERE id = 3;
+COMMIT;
+</code></pre></figure>
+<figure class="code"><figcaption>psql · session B</figcaption>
+<pre><code class="language-sql">UPDATE customer SET age = age + 1 WHERE id = 3;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (session A, READ COMMITTED, then again with REPEATABLE READ)</figcaption>
+<pre><code class="language-text"> first_read          second_read
+------------        -------------
+         79                    80        -- READ COMMITTED: the value changed under us
+
+ first_read          second_read
+------------        -------------
+         80                    80        -- REPEATABLE READ: same snapshot, same answer
+</code></pre></figure>
+<p>(I've put the two results side by side to save space.) At READ COMMITTED, each statement takes a fresh snapshot, so the second read sees B's commit. At REPEATABLE READ, the snapshot is taken at the first query and kept for the whole transaction. Note the REPEATABLE READ run started at 80: that's B's change from the first run, already committed.</p>
+<p>The same two-session game reproduces every anomaly in <a href="05-transactions.html">Chapter 5</a>. With psql's <code>\gset</code> you can store a query result in a variable, which is perfect for the read-modify-write lost update:</p>
+<figure class="code"><figcaption>psql · both sessions (A pauses between read and write)</figcaption>
+<pre><code class="language-sql">BEGIN ISOLATION LEVEL READ COMMITTED;
+SELECT age, version FROM customer WHERE id = 4 \gset
+\echo read age=:age version=:version
+-- (A waits here while B runs the whole block)
+UPDATE customer SET age = :age + 1 WHERE id = 4;
+COMMIT;
+</code></pre></figure>
+<p>My results with customer 4 starting at age 40: at READ COMMITTED both sessions print <code>UPDATE 1</code> and the final age is 41 (one increment lost). At REPEATABLE READ, session A's update fails with <code>ERROR: could not serialize access due to concurrent update</code>. And at READ COMMITTED with the version check from our DAO (<code>… , version = version + 1 WHERE id = 4 AND version = :version</code>), session A gets <code>UPDATE 0</code>, which is exactly what <code>CustomerJDBCDataAccessService</code> turns into an <code>OptimisticLockingFailureException</code>.</p>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Inside a transaction, your INSERT fails with a duplicate-key error. You catch it in psql (or in JDBC) and run the next INSERT. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It fails with "current transaction is aborted"; you must ROLLBACK (or ROLLBACK TO a savepoint taken before the failed INSERT)</button>
+    <button data-k="b" type="button">It succeeds; only the failed statement was undone</button>
+    <button data-k="c" type="button">Postgres automatically rolls back and starts a new transaction for you</button>
+  </div>
+  <p class="explain">Correct. In Postgres, any error poisons the rest of the transaction. That's why <code>ON CONFLICT DO NOTHING</code> (no error at all) or a savepoint is the way to "try an insert" inside a larger transaction.</p>
+</div>
+
+<h2 id="whats-new">What's new in recent Postgres (checked, not guessed)</h2>
+<div class="callout theory">
+  <p class="t">Verified on postgres:19.0-alpine (and 18.7 for comparison)</p>
+  <p>I only list features I actually ran. For the "new in 19" claim, I ran the same statement on <code>postgres:18-alpine</code> (18.7) to make sure it fails there.</p>
+  <ul>
+    <li><strong><code>IGNORE NULLS</code> for <code>lag</code>/<code>lead</code> (new in 19).</strong> Works on 19.0; on 18.7 it's <code>syntax error at or near "NULLS"</code>. Example below.</li>
+    <li><strong><code>uuidv7()</code> (Postgres 18).</strong> Time-ordered UUIDs, so inserts land at the end of the primary key index instead of all over it. <code>uuid_extract_timestamp()</code> reads the time back out.</li>
+    <li><strong>Virtual generated columns (18).</strong> <code>GENERATED ALWAYS AS (…) VIRTUAL</code> computes on read and takes no storage. Virtual is now the default kind.</li>
+    <li><strong><code>RETURNING old.*, new.*</code> (18).</strong> See the value before and after an <code>UPDATE</code> or upsert, no <code>xmax</code> trick needed.</li>
+    <li><strong>Temporal primary keys, <code>WITHOUT OVERLAPS</code> (18).</strong> "No two bookings of the same room may overlap", as a constraint. Needs <code>CREATE EXTENSION btree_gist</code> for the scalar part.</li>
+    <li><strong>EXPLAIN ANALYZE shows buffers by default, fractional row counts and "Index Searches" (18).</strong> You've been reading them all chapter: <code>actual rows=40.00</code>, <code>Index Searches: 1</code>.</li>
+    <li><strong>Asynchronous I/O (18).</strong> <code>SHOW io_method</code> says <code>worker</code>, and <code>ps</code> in the container shows <code>postgres: io worker</code> processes.</li>
+  </ul>
+  <p>Things I tried on 19.0 that did <em>not</em> work, so I'm not claiming them: <code>GROUP BY ALL</code>, <code>UPDATE … FOR PORTION OF</code>, and <code>CAST(… DEFAULT … ON CONVERSION ERROR)</code> all gave syntax errors.</p>
+</div>
+<figure class="code"><figcaption>psql · gym (Postgres 19: IGNORE NULLS)</figcaption>
+<pre><code class="language-sql">-- for each outbox row: when did the relay last succeed before it?
+SELECT left(id::text, 8) AS id,
+       created_at::time(0)   AS created,
+       published_at::time(0) AS published,
+       lag(published_at::time(0)) IGNORE NULLS OVER (ORDER BY created_at) AS last_success_before
+FROM outbox_event
+WHERE created_at &gt;= timestamptz '2026-12-13 08:00+00'
+ORDER BY created_at
+OFFSET 27 LIMIT 6;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">    id    | created  | published | last_success_before
+----------+----------+-----------+---------------------
+ 480f9b23 | 09:30:07 | 09:30:08  | 09:28:41
+ 6a6f4d2b | 09:37:26 | 09:37:26  | 09:30:08
+ b8aa2f6f | 09:44:08 | 09:44:08  | 09:37:26
+ e06b35bb | 09:45:57 |           | 09:44:08
+ 319fb969 | 09:46:57 |           | 09:44:08
+ 0b19b509 | 09:51:54 |           | 09:44:08
+</code></pre></figure>
+<p>Plain <code>lag</code> would give NULL for the fifth and sixth rows (their previous row is unpublished too). <code>IGNORE NULLS</code> skips back to the last non-null value: the relay last succeeded at 09:44:08, so that's when the "hiccup" began. Before 19 you needed a gaps-and-islands trick (like the <code>count(*) FILTER … OVER</code> grouping in the seed script) to do this.</p>
+<figure class="code"><figcaption>psql · gym (Postgres 18 features on our schema)</figcaption>
+<pre><code class="language-sql">CREATE TEMP TABLE demo_ids (id uuid DEFAULT uuidv7() PRIMARY KEY, label text);
+INSERT INTO demo_ids (label) VALUES ('first'), ('second'), ('third') RETURNING *;
+
+ALTER TABLE customer ADD COLUMN age_band int GENERATED ALWAYS AS (age / 10 * 10) VIRTUAL;
+SELECT age_band, count(*) FROM customer GROUP BY age_band ORDER BY age_band LIMIT 3;
+ALTER TABLE customer DROP COLUMN age_band;
+
+UPDATE customer SET age = age + 1, version = version + 1
+WHERE id = 4 AND version = 2
+RETURNING old.age AS old_age, new.age AS new_age, old.version AS old_v, new.version AS new_v;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">                  id                  | label
+--------------------------------------+--------
+ 01a272ea-7e3f-768d-bfcd-a15a8fa04299 | first
+ 01a272ea-7e3f-79f2-9fd4-08b0e0c574eb | second
+ 01a272ea-7e3f-7a0e-b518-5a9b361717ce | third
+
+ age_band | count
+----------+-------
+       10 |   604
+       20 |  3229
+       30 |  3155
+
+ old_age | new_age | old_v | new_v
+---------+---------+-------+-------
+      42 |      43 |     2 |     3
+</code></pre></figure>
+<p>See how the three UUIDv7 values share a prefix (<code>01a272ea-7e3f</code>): that's the millisecond timestamp, which is why they sort by creation time. Our <code>CustomerEvent.of</code> uses <code>UUID.randomUUID()</code> (version 4, fully random). For an outbox primary key with heavy inserts, v7 would be kinder to the index. That one would make a nice small PR.</p>
+
+<h2 id="cleanup">Cool down: clean up</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: leave no trace</p>
+  <p>The container was started with <code>--rm</code> and its data lives in tmpfs, so removing it frees everything:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker rm -f sql-gym
+docker ps --filter name=sql-gym     # should list nothing
+</code></pre></figure>
+  <p>Need it again tomorrow? Rerun the three setup steps. They take well under a minute (most of it is Docker), and the seed gives you the same numbers.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: who changed their email twice?</p>
+  <p>Find customers whose email changed exactly twice, and list their emails in order. Where does that history live? Not in <code>audit_log</code>: in our code it only records registration attempts. The full history is in the event log. Each <code>CUSTOMER_REGISTERED</code> and <code>CUSTOMER_UPDATED</code> payload carries the email <em>as it was at that moment</em>. Return the customer id, the number of changes, and an array of the new emails. Then count how many such customers there are.</p>
+  <details><summary>Hint</summary><p>Use <code>lag(payload-&gt;&gt;'email') OVER (PARTITION BY aggregate_id ORDER BY created_at)</code> in a CTE to put each event's previous email next to its current one. A change is a row where they differ. Then <code>GROUP BY</code> customer with <code>HAVING count(*) = 2</code>, and <code>array_agg(email ORDER BY created_at)</code> for the list.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-sql">WITH history AS (
+    SELECT aggregate_id::bigint AS customer_id,
+           created_at,
+           payload-&gt;&gt;'email' AS email,
+           lag(payload-&gt;&gt;'email') OVER (PARTITION BY aggregate_id ORDER BY created_at) AS previous_email
+    FROM outbox_event
+    WHERE event_type IN ('CUSTOMER_REGISTERED', 'CUSTOMER_UPDATED')
+)
+SELECT customer_id, count(*) AS email_changes,
+       array_agg(email ORDER BY created_at) AS emails
+FROM history
+WHERE previous_email IS NOT NULL AND email &lt;&gt; previous_email
+GROUP BY customer_id
+HAVING count(*) = 2
+ORDER BY customer_id
+LIMIT 3;
+
+--  customer_id | email_changes |                            emails
+-- -------------+---------------+---------------------------------------------------------------
+--           23 |             2 | {v1.ali.novak.23@example.com,v2.ali.novak.23@example.com}
+--           65 |             2 | {v1.priya.novak.65@example.com,v2.priya.novak.65@example.com}
+--           78 |             2 | {v1.ali.smith.78@example.com,v2.ali.smith.78@example.com}
+--
+-- Wrapping the same CTE in SELECT count(*) FROM (... GROUP BY ... HAVING count(*) = 2)
+-- gives 883 customers.
+</code></pre>
+  <p>The <code>previous_email IS NOT NULL</code> check is technically redundant (<code>email &lt;&gt; NULL</code> is NULL, which <code>WHERE</code> treats as false), but it makes the intent obvious. Bonus: if you wanted this in <code>audit_log</code>, you'd add an <code>auditLogService.record("CUSTOMER_EMAIL_CHANGED", …)</code> call in <code>CustomerService.updateCustomer</code>. Should it be <code>REQUIRES_NEW</code> like the registration attempt? Think about whether a failed update should leave an audit row.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: the relay's claim, in one statement</p>
+  <p>The real relay selects a batch <code>FOR UPDATE SKIP LOCKED</code>, then updates each row in Java. Write a single SQL statement that <em>claims</em> up to 5 due, unpublished rows, bumps their <code>attempts</code>, and returns what was claimed: a CTE with <code>SELECT … FOR UPDATE SKIP LOCKED</code>, feeding an <code>UPDATE … FROM … RETURNING</code>. Run it inside <code>BEGIN … ROLLBACK</code> so the gym data stays as it is. Then run it in two sessions at once and check that they never claim the same row.</p>
+  <details><summary>Hint</summary><p>The CTE only needs the ids. In the <code>UPDATE</code>, join on <code>o.id = batch.id</code>. Put <code>LIMIT</code> and <code>FOR UPDATE SKIP LOCKED</code> inside the CTE. Put them on the <code>UPDATE</code> and you get a syntax error: <code>UPDATE</code> has neither.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-sql">BEGIN;
+WITH batch AS (
+    SELECT id
+    FROM outbox_event
+    WHERE published_at IS NULL AND next_attempt_at &lt;= now()
+    ORDER BY created_at
+    LIMIT 5
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE outbox_event o
+SET attempts = o.attempts + 1
+FROM batch
+WHERE o.id = batch.id
+RETURNING left(o.id::text, 8) AS id, o.aggregate_id, o.event_type, o.attempts;
+ROLLBACK;
+
+--     id    | aggregate_id |     event_type      | attempts
+-- ----------+--------------+---------------------+----------
+--  e06b35bb | 17546        | CUSTOMER_REGISTERED |        3
+--  319fb969 | 13581        | CUSTOMER_REGISTERED |        3
+--  0b19b509 | 436          | CUSTOMER_REGISTERED |        3
+--  49625a62 | 11013        | CUSTOMER_REGISTERED |        1
+--  d4900190 | 13469        | CUSTOMER_UPDATED    |        1
+-- (the first three had already failed twice in the seed)
+</code></pre>
+  <p>One round trip instead of 1 + N, and the locks from the CTE are held until COMMIT, just like the relay's. <code>RETURNING</code> doesn't promise any order, by the way; add an <code>ORDER BY</code> in an outer query if you need one. A production version would add a <code>claimed_until</code> lease column instead of abusing <code>attempts</code> (our <code>next_attempt_at</code> is half-way there: it's a "don't touch before" timestamp, just set after a failure instead of at claim time), so that a crashed relay's rows become claimable again after a timeout without holding a transaction open while talking to Kafka. That design trade-off (long transaction with locks vs. lease column) is a great conversation to have in <a href="07-kafka-outbox.html">Chapter 7</a>.</p>
+  </details>
+</div>
+
+<p>That's the workout. You've now written, by hand, every SQL technique our backend relies on, and a few it doesn't use yet. Next, <a href="07-kafka-outbox.html">Chapter 7</a> puts the outbox to work with Kafka.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

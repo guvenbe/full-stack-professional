@@ -1,0 +1,17 @@
+# Notification policy tree (Chapter 16): WHICH alerts go WHERE, grouped how, how often.
+# Note: provisioning a policy tree replaces the whole tree for the org.
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: local-webhook             # default for everything
+    group_by: ["grafana_folder", "alertname", "service_name"]
+    group_wait: 10s                     # wait a bit to batch alerts that fire together
+    group_interval: 1m                  # then send updates for the group at most every minute
+    repeat_interval: 1h                 # remind us if it is still firing
+    routes:
+      - receiver: local-webhook
+        object_matchers:
+          - ["severity", "=", "critical"]
+        group_wait: 0s                  # critical: don't wait
+        repeat_interval: 15m
