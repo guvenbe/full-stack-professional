@@ -35,3 +35,11 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "extra_services" {
+  description = "Additional services that get a task role reading exactly secret_arns (+ SSM config). Key = service name."
+  type = map(object({
+    secret_arns = list(string)
+  }))
+  default = {}
+}

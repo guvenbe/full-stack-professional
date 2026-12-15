@@ -1,0 +1,2810 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 13: The React app from zero · Full Stack Greenfield</title>
+<meta name="claude:search" content="Build the React 19 frontend from npm create vite: Chakra UI 3, react-router 8, an auth context with JWT in localStorage, login and signup, customer cards and drawers, profile image upload. Every piece gets a Vitest + Testing Library + MSW test written right next to it.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part C · Frontends</p>
+    <p class="kicker">Chapter 13</p>
+    <h1>A React app that talks to our API, tested one piece at a time</h1>
+    <p class="lede">We go from an empty folder to a working customer dashboard: log in, sign up, list, create, update, delete, upload a profile picture. Every component gets its test the moment it exists, and you'll know exactly what kind of test each one is.</p>
+    <div class="meta"><span>~2 h</span><span>Vite 8.4</span><span>React 19.3</span><span>Chakra UI 3.38</span><span>react-router 8.5</span><span>Vitest 5.1 + MSW 3</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The React app in layers: routes.jsx picks a page, pages and components render with Chakra UI, client.js calls the Spring API with axios. AuthContext turns the token in localStorage into the logged-in customer and every page can read it.">
+      <defs>
+        <marker id="g13h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g13h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="16" y="20" width="230" height="62" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="134" width="230" height="62" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="248" width="230" height="62" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="292" y="20" width="212" height="62" rx="12" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="292" y="134" width="212" height="62" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="292" y="248" width="212" height="62" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M131 82V130" marker-end="url(#g13h-a)"/>
+        <path d="M131 196V244" marker-end="url(#g13h-a)"/>
+        <path d="M246 165H288" marker-start="url(#g13h-a)" marker-end="url(#g13h-a)"/>
+        <path d="M398 134V86" marker-start="url(#g13h-a)" marker-end="url(#g13h-a)"/>
+        <path d="M246 279H288" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g13h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="131" y="48">routes.jsx</text>
+        <text x="131" y="162">Pages + components</text>
+        <text x="131" y="276">client.js</text>
+        <text x="398" y="48">localStorage</text>
+        <text x="398" y="162">AuthContext</text>
+        <text x="398" y="276">Spring API :8080</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="131" y="68">react-router 8 · ProtectedRoute</text>
+        <text x="131" y="182">Chakra UI 3 · Formik + Yup</text>
+        <text x="131" y="296">axios · Bearer token</text>
+        <text x="398" y="68">access_token (a JWT)</text>
+        <text x="398" y="182">token → logged-in customer</text>
+        <text x="398" y="296">/api/v1/customers, /auth</text>
+        <text x="267" y="156">useAuth</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="what-were-designing">What we're designing: a single-page app for the customer API</h2>
+
+<p>The backend is done. After Chapter 12 we have a Spring Boot API that registers customers, logs them in with a JWT, stores profile pictures in S3, and runs in a container behind an ALB. The only way to use it so far is <code>curl</code>. Nobody wants to manage customers with <code>curl</code>, so let's give it a face.</p>
+
+<p>Here's where this chapter sits in the final system. The orange box is what we build today. The dashed ones arrive later and plug into the same app.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Where the React app sits: the browser runs the React single-page app, served by the Vite dev server now and by an S3 website in Chapter 14. It calls the Spring API, which uses Postgres and S3. Later chapters add the notification service and the assistant service, which the React app will also call.">
+  <defs>
+    <marker id="g13a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g13a-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box hl" x="20" y="90" width="200" height="90" rx="10"/>
+  <text class="ttl" x="120" y="122" text-anchor="middle">React SPA</text>
+  <text class="sm" x="120" y="142" text-anchor="middle">in the browser</text>
+  <text class="sm" x="120" y="160" text-anchor="middle">dev :5173 · compose :3000</text>
+  <rect class="box" x="20" y="10" width="200" height="50" rx="10"/>
+  <text class="lbl" x="120" y="32" text-anchor="middle">static files</text>
+  <text class="sm" x="120" y="49" text-anchor="middle">Vite now · S3 website (Ch 14)</text>
+  <path class="ln" d="M120 60V86" marker-end="url(#g13a-a)"/>
+  <rect class="box sky" x="320" y="90" width="190" height="90" rx="10"/>
+  <text class="ttl" x="415" y="122" text-anchor="middle">Spring API</text>
+  <text class="sm" x="415" y="142" text-anchor="middle">JWT · CRUD · images</text>
+  <text class="sm" x="415" y="160" text-anchor="middle">:8080 (ALB on ECS)</text>
+  <path class="ln acc" d="M220 135H316" marker-end="url(#g13a-b)"/>
+  <text class="sm acc" x="268" y="126" text-anchor="middle">HTTPS + JSON</text>
+  <text class="sm" x="268" y="152" text-anchor="middle">Bearer JWT</text>
+  <rect class="box" x="590" y="60" width="150" height="50" rx="10"/>
+  <text class="lbl" x="665" y="90" text-anchor="middle">Postgres 19</text>
+  <rect class="box" x="590" y="150" width="150" height="50" rx="10"/>
+  <text class="lbl" x="665" y="180" text-anchor="middle">S3 profile images</text>
+  <path class="ln" d="M510 120L586 90" marker-end="url(#g13a-a)"/>
+  <path class="ln" d="M510 150L586 172" marker-end="url(#g13a-a)"/>
+  <rect class="box" x="250" y="215" width="160" height="44" rx="10" stroke-dasharray="5 4"/>
+  <text class="sm" x="330" y="242" text-anchor="middle">notification-service (Ch 18–19)</text>
+  <rect class="box" x="430" y="215" width="150" height="44" rx="10" stroke-dasharray="5 4"/>
+  <text class="sm" x="505" y="242" text-anchor="middle">assistant (Ch 22)</text>
+  <path class="ln dash" d="M160 180C170 236 200 237 246 237" marker-end="url(#g13a-a)"/>
+</svg>
+<figcaption>The React app is just another client of the API we already have. It runs entirely in the browser, so every call it makes is a cross-origin HTTP request.</figcaption>
+</figure>
+
+<h3>SPA: one HTML page, many screens</h3>
+
+<p>A single-page application ships one almost-empty <code>index.html</code> and a bundle of JavaScript. The JavaScript draws every screen. When you click "Customers", nothing is fetched from a server except data. The router swaps components and updates the URL with the History API, so the back button still works.</p>
+
+<p>The alternative is server-side rendering: the server builds HTML for each page. That's great for SEO and first paint, and frameworks like Next.js or React Router's framework mode do it well. But our app lives behind a login, nobody needs to find the customer list on Google, and we already have a backend. An SPA keeps the frontend a pile of static files we can host on S3 for pennies (Chapter 14). That's the decision, and it's an easy one here.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>"SPA or SSR?" gets argued like religion. Ask two questions: does anyone need this page without logging in, and do we want to run a Node server in production? For an admin dashboard the answers are "no" and "no thanks". For a public shop they're "yes" and "probably". Pick per product, not per trend.</p></div>
+
+<h3>Thinking in components</h3>
+
+<p>React apps are trees of components. A component is a function that takes props and returns UI. Data flows down as props. Events flow up as callbacks. That's it, and it's enough to build the whole dashboard. Here's the tree we'll end up with today:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 360" role="img" aria-label="Component tree: main.jsx renders Provider (Chakra and the Toaster), which wraps AuthProvider, which wraps RouterProvider. The routes are Login at slash, Signup at slash signup, and two protected routes: Home at slash dashboard and Customer at slash dashboard slash customers. The Customer page renders the sidebar layout, the create drawer and one CustomerCard per customer. Each card has an update drawer with the update form and dropzone, and a delete confirmation dialog.">
+  <defs>
+    <marker id="g13t-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="290" y="8" width="180" height="34" rx="8"/><text class="lbl" x="380" y="30" text-anchor="middle">main.jsx · StrictMode</text>
+  <rect class="box sky" x="290" y="56" width="180" height="34" rx="8"/><text class="lbl" x="380" y="78" text-anchor="middle">Provider (Chakra + Toaster)</text>
+  <rect class="box hl" x="290" y="104" width="180" height="34" rx="8"/><text class="lbl" x="380" y="126" text-anchor="middle">AuthProvider</text>
+  <rect class="box sky" x="290" y="152" width="180" height="34" rx="8"/><text class="lbl" x="380" y="174" text-anchor="middle">RouterProvider (routes)</text>
+  <path class="ln" d="M380 42V52" marker-end="url(#g13t-a)"/><path class="ln" d="M380 90V100" marker-end="url(#g13t-a)"/><path class="ln" d="M380 138V148" marker-end="url(#g13t-a)"/>
+  <rect class="box" x="10" y="214" width="130" height="40" rx="8"/><text class="lbl" x="75" y="232" text-anchor="middle">/ Login</text><text class="sm" x="75" y="247" text-anchor="middle">Formik form</text>
+  <rect class="box" x="155" y="214" width="130" height="40" rx="8"/><text class="lbl" x="220" y="232" text-anchor="middle">/signup Signup</text><text class="sm" x="220" y="247" text-anchor="middle">CreateCustomerForm</text>
+  <rect class="box" x="300" y="214" width="160" height="40" rx="8"/><text class="lbl" x="380" y="232" text-anchor="middle">/dashboard Home</text><text class="sm" x="380" y="247" text-anchor="middle">in ProtectedRoute</text>
+  <rect class="box hl" x="475" y="214" width="275" height="40" rx="8"/><text class="lbl" x="612" y="232" text-anchor="middle">/dashboard/customers Customer</text><text class="sm" x="612" y="247" text-anchor="middle">in ProtectedRoute · fetches the list</text>
+  <path class="ln" d="M330 186L80 210" marker-end="url(#g13t-a)"/><path class="ln" d="M350 186L220 210" marker-end="url(#g13t-a)"/><path class="ln" d="M380 186V210" marker-end="url(#g13t-a)"/><path class="ln" d="M420 186L600 210" marker-end="url(#g13t-a)"/>
+  <rect class="box" x="300" y="290" width="150" height="34" rx="8"/><text class="sm" x="375" y="311" text-anchor="middle">SidebarWithHeader (layout)</text>
+  <rect class="box" x="462" y="290" width="135" height="34" rx="8"/><text class="sm" x="530" y="311" text-anchor="middle">CreateCustomerDrawer</text>
+  <rect class="box hl" x="609" y="290" width="141" height="34" rx="8"/><text class="sm" x="680" y="311" text-anchor="middle">CustomerCard × n</text>
+  <path class="ln" d="M560 254L400 286" marker-end="url(#g13t-a)"/><path class="ln" d="M600 254L535 286" marker-end="url(#g13t-a)"/><path class="ln" d="M650 254L675 286" marker-end="url(#g13t-a)"/>
+  <text class="sm" x="680" y="342" text-anchor="middle">UpdateCustomerDrawer → form + dropzone</text>
+  <text class="sm" x="680" y="356" text-anchor="middle">Dialog role="alertdialog" (delete)</text>
+</svg>
+<figcaption>Providers sit at the top so everything below can use them: Chakra's styling and toasts, the logged-in customer, the router. Pages are leaves of the route table; the Customer page owns the list and hands a refresh callback down to each card.</figcaption>
+</figure>
+
+<h3>Three kinds of state, three homes</h3>
+
+<p>"Where does this piece of data live?" is the question that decides whether a React app stays pleasant or turns into spaghetti. There are three kinds, and each gets a different home:</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Kind</th><th>Example in our app</th><th>Home</th></tr></thead>
+<tbody>
+<tr><td><b>Local UI state</b></td><td>Is the delete dialog open? Is the button spinning?</td><td><code>useState</code> in the component that cares</td></tr>
+<tr><td><b>Shared app state</b></td><td>Who is logged in?</td><td>React context (<code>AuthContext</code>), read with <code>useAuth()</code></td></tr>
+<tr><td><b>Server state</b></td><td>The customer list</td><td>Fetched by the page that shows it, refreshed with a callback after every change</td></tr>
+</tbody></table></div>
+
+<p>Server state is the sneaky one. It isn't really <em>yours</em>: it's a cached copy of what the database says, and it goes stale the moment someone else edits a customer. Libraries like TanStack Query exist to manage exactly that (caching, refetching, deduping). We keep it simple: the <code>Customer</code> page fetches, and every card gets a <code>fetchCustomers</code> callback to call after a create, update or delete. It's honest, it's easy to test, and it scales fine for one list.</p>
+
+<h3>Controlled forms, and why we use Formik</h3>
+
+<p>In React, a <em>controlled</em> input gets its value from state and reports every keystroke back with <code>onChange</code>. React is the source of truth, not the DOM. That's what lets us validate as you type, disable the submit button while the form is invalid, and reset fields. Doing it by hand for five fields, plus "touched" tracking, plus error messages, is a lot of boilerplate. Formik does that bookkeeping, and Yup describes the rules as a schema we can test without rendering anything. You'll see that split pay off when we write the tests.</p>
+
+<h3>Where auth lives, and where the token sleeps</h3>
+
+<p>The backend is stateless: it hands out a signed JWT on login (Chapter 9) and expects it back in an <code>Authorization: Bearer …</code> header on every protected call. The frontend's job is to keep that token somewhere, attach it to requests, and know who is logged in. We'll put the "who" in a React context and the token in <code>localStorage</code>. That second choice deserves a real conversation, because it's a trade-off, not a free lunch:</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th><code>localStorage</code> + Bearer header (our choice)</th><th>HttpOnly cookie</th></tr></thead>
+<tbody>
+<tr><td>Readable by JavaScript</td><td>Yes. Any script on the page can steal it (XSS).</td><td>No. Scripts can't read it at all.</td></tr>
+<tr><td>Sent automatically</td><td>No. We attach it ourselves, so CSRF can't use it.</td><td>Yes, so you need CSRF protection (SameSite, tokens).</td></tr>
+<tr><td>Cross-origin API</td><td>Easy: just a header (plus CORS).</td><td>Needs <code>credentials: 'include'</code>, exact CORS origins, cookie domain care.</td></tr>
+<tr><td>Survives reload</td><td>Yes</td><td>Yes</td></tr>
+<tr><td>Backend changes</td><td>None: it already returns the token in a header</td><td>Set-Cookie on login, read the cookie in the JWT filter</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>For a public app with lots of third-party scripts, I'd push for HttpOnly cookies (or a backend-for-frontend that keeps tokens server-side). For a course app whose API already speaks Bearer, <code>localStorage</code> is a reasonable, common choice, as long as you treat XSS as the real enemy: no <code>dangerouslySetInnerHTML</code> with user data, a tight dependency list, a Content-Security-Policy in production, and short-lived tokens. The token is only as safe as the page that holds it.</p></div>
+
+<h3>CORS, one more time</h3>
+
+<p>The page comes from <code>http://localhost:5173</code>, the API is <code>http://localhost:8080</code>. Different port means different origin, so the browser enforces CORS. Two things must be true, and we set both up in Chapter 9's <code>CorsConfig</code>:</p>
+<ul>
+<li>Requests with an <code>Authorization</code> header or a JSON body trigger a <em>preflight</em> <code>OPTIONS</code>. The API must answer it and allow our origin, method and headers.</li>
+<li>The login response carries the JWT in a response header. JavaScript can only read response headers that are <em>exposed</em> with <code>Access-Control-Expose-Headers</code>. Forget that and <code>res.headers.authorization</code> is silently <code>undefined</code>.</li>
+</ul>
+<p>Our backend's <code>application.yml</code> allows and exposes <code>"*"</code> for now. That's fine for a lab; you'd pin the real origin in production.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>RFC 7519, the JWT standard, says the recommended pronunciation of "JWT" is the English word "jot". Almost nobody says it that way, but now you can be insufferable about it in code review.</p></div>
+
+<h2 id="the-plan">The plan, and the test map</h2>
+
+<p>By the end of this chapter <code>frontend/react</code> has every file the final repo has, except the Activity page (Chapter 19) and the Ask page (Chapter 22). Done looks like this:</p>
+<ul>
+<li>Scaffold with <code>npm create vite</code>, clean it, install the exact dependencies.</li>
+<li>Providers: Chakra UI 3 with a toaster, an auth context, a router.</li>
+<li>Pages: login, signup, dashboard home, customers (cards, create/update drawers, delete dialog, profile picture upload).</li>
+<li>A test harness (Vitest + Testing Library + MSW) and a test next to every piece.</li>
+<li><code>npm run test:run</code> green: <b>7 files, 41 tests</b>. The app running against the real API.</li>
+</ul>
+
+<p>Here's the map of what we'll test, how, and why. Keep it open in a tab; we'll fill it in as we go.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>What</th><th>Test file</th><th>Kind</th><th>What it proves</th></tr></thead>
+<tbody>
+<tr><td><code>services/client.js</code></td><td><code>client.test.js</code> (8)</td><td>Integration at the HTTP boundary (axios for real, server faked by MSW)</td><td>URLs, methods, bodies, the Bearer header, multipart upload, error shapes</td></tr>
+<tr><td><code>AuthContext</code></td><td><code>AuthContext.test.jsx</code> (7)</td><td>Hook test (<code>renderHook</code>)</td><td>Login stores the token, restore on reload, logout, expired and garbage tokens</td></tr>
+<tr><td><code>ProtectedRoute</code></td><td><code>ProtectedRoute.test.jsx</code> (3)</td><td>Component test with a real router</td><td>Anonymous and expired users bounce to <code>/</code>; logged-in users see the page</td></tr>
+<tr><td><code>Login</code></td><td><code>Login.test.jsx</code> (5)</td><td>Component test (Chakra + Router + Auth + MSW)</td><td>Validation, disabled button, successful login navigates, failed login toasts</td></tr>
+<tr><td><code>CreateCustomerForm</code></td><td><code>CreateCustomerForm.test.jsx</code> (11)</td><td>8 pure unit tests on the Yup schema + 3 component tests</td><td>Every validation rule; the form posts and hands the JWT up; server errors show</td></tr>
+<tr><td><code>Signup</code> + <code>routes.jsx</code></td><td><code>Signup.test.jsx</code> (2)</td><td>Page-level integration with the real route table</td><td>Register → token stored → lands on the dashboard showing who you are</td></tr>
+<tr><td><code>CustomerCard</code></td><td><code>CustomerCard.test.jsx</code> (5)</td><td>Component test</td><td>Details render; delete asks first, deletes, refreshes, or shows the error; update drawer opens prefilled</td></tr>
+</tbody></table></div>
+
+<h2 id="scaffold">Step 1: scaffold with Vite and clean it up</h2>
+
+<ol class="steps">
+<li><h4>Use Node 24 and create the project</h4>
+<p>From the repo root. The <code>frontend/</code> folder will also hold the Angular app in Chapter 15, so the React one lives in <code>frontend/react</code>. The <code>react</code> template is React with plain JavaScript, which is what the repo uses (no TypeScript on this side; Angular brings TypeScript later).</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">nvm install 24 &amp;&amp; nvm use 24
+mkdir -p frontend &amp;&amp; cd frontend
+npm create vite@latest react -- --template react --no-interactive
+cd react
+echo 24 &gt; .nvmrc</code></pre></figure>
+<p>When I ran it in December 2026 it pulled <code>create-vite v9.4.1</code> and printed:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">create-vite v9.4.1
+│
+◇  Scaffolding project in .../frontend/react...
+│
+└  Done. Now run:
+
+  cd react
+  npm install
+  npm run dev</code></pre></figure>
+<p>The extra <code>--</code> passes the flags through <code>npm create</code> to <code>create-vite</code>. <code>--no-interactive</code> skips the "install and start now?" prompt so the command is scriptable. <code>.nvmrc</code> pins Node 24 for you, CI and Docker: one file, read by <code>nvm use</code> and by <code>actions/setup-node</code> later.</p>
+</li>
+
+<li><h4>Delete the demo, keep the skeleton</h4>
+<p>The template comes with a counter demo, a linter config and some images. We don't need them. The router will be our "App", so <code>App.jsx</code> goes too.</p>
+<figure class="code"><figcaption>Terminal (in frontend/react)</figcaption>
+<pre><code class="language-bash">rm -f src/App.jsx src/App.css src/assets/hero.png public/favicon.svg public/icons.svg .oxlintrc.json README.md
+mv src/assets/vite.svg public/vite.svg
+: &gt; src/index.css          # keep the file, empty it: Chakra brings its own CSS reset</code></pre></figure>
+<p>Then set the page title and favicon. This is the whole <code>index.html</code>, and it now matches the repo:</p>
+<figure class="code"><figcaption>frontend/react/index.html</figcaption>
+<pre><code class="language-markup">&lt;!DOCTYPE html&gt;
+&lt;html lang="en"&gt;
+  &lt;head&gt;
+    &lt;meta charset="UTF-8" /&gt;
+    &lt;link rel="icon" type="image/svg+xml" href="/vite.svg" /&gt;
+    &lt;meta name="viewport" content="width=device-width, initial-scale=1.0" /&gt;
+    &lt;title&gt;Amigoscode&lt;/title&gt;
+  &lt;/head&gt;
+  &lt;body&gt;
+    &lt;div id="root"&gt;&lt;/div&gt;
+    &lt;script type="module" src="/src/main.jsx"&gt;&lt;/script&gt;
+  &lt;/body&gt;
+&lt;/html&gt;</code></pre></figure>
+<p>And a short <code>.gitignore</code> that covers what our tools will generate (the Playwright folders are for Chapter 14):</p>
+<figure class="code"><figcaption>frontend/react/.gitignore</figcaption>
+<pre><code class="language-bash">node_modules
+dist
+coverage
+playwright-report
+test-results
+blob-report
+/playwright/.cache</code></pre></figure>
+</li>
+
+<li><h4>Install the exact dependencies</h4>
+<p>Runtime first, then the test toolchain. Then remove what the template added that we won't use (TypeScript types and the linter).</p>
+<figure class="code"><figcaption>Terminal (in frontend/react)</figcaption>
+<pre><code class="language-bash">npm install @chakra-ui/react@^3.38.0 @emotion/react@^11.14.0 react-router@^8.5.4 \
+  axios@^1.22.0 formik@^2.4.9 yup@^1.7.1 jwt-decode@^4.0.0 \
+  react-dropzone@^20.2.2 react-icons@^5.7.0
+
+npm install -D vitest@^5.1.2 @vitest/coverage-v8@^5.1.2 jsdom@^31.3.0 msw@^3.0.10 \
+  @testing-library/react@^16.3.3 @testing-library/dom@^10.4.2 \
+  @testing-library/user-event@^14.6.15 @testing-library/jest-dom@^8.0.0
+
+npm uninstall oxlint @types/react @types/react-dom</code></pre></figure>
+<p>What each one is for, in one line:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Package</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>@chakra-ui/react</code> 3 + <code>@emotion/react</code></td><td>Component library. v3 is built on Ark UI state machines; Emotion is still its styling engine (a peer dependency).</td></tr>
+<tr><td><code>react-router</code> 8</td><td>Client-side routing. In v8 everything is in this one package; <code>react-router-dom</code> no longer exists.</td></tr>
+<tr><td><code>axios</code></td><td>HTTP client: JSON by default, readable errors with <code>err.response</code>, easy multipart.</td></tr>
+<tr><td><code>formik</code> + <code>yup</code></td><td>Form state and validation schemas.</td></tr>
+<tr><td><code>jwt-decode</code> 4</td><td>Reads the claims of our JWT (the UI never verifies signatures; the backend does).</td></tr>
+<tr><td><code>react-dropzone</code></td><td>Drag-and-drop file picker for the profile picture.</td></tr>
+<tr><td><code>react-icons</code></td><td>Feather icons (<code>FiUsers</code>, <code>FiPlus</code>, …).</td></tr>
+<tr><td><code>vitest</code>, <code>@vitest/coverage-v8</code></td><td>Test runner that shares Vite's config and transforms; V8-native coverage.</td></tr>
+<tr><td><code>jsdom</code></td><td>A browser-ish DOM in Node, so components can render in tests.</td></tr>
+<tr><td><code>@testing-library/*</code></td><td>Render, query the screen like a user, simulate real typing and clicking, plus DOM matchers like <code>toBeDisabled()</code>.</td></tr>
+<tr><td><code>msw</code></td><td>Mock Service Worker: fakes the backend at the network level so our real axios code runs.</td></tr>
+</tbody></table></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>npm i</code> is <code>npm install</code>, <code>-D</code> is <code>--save-dev</code>, <code>npm un</code> is <code>npm uninstall</code>. And <code>npm outdated</code> tells you, at a glance, which of these have a newer major. On the finished repo it prints nothing.</p></div>
+</li>
+
+<li><h4>Scripts and engines in package.json</h4>
+<p>Edit the <code>scripts</code> block and add <code>engines</code>. <code>vite --host</code> listens on all interfaces, which the Docker container needs in Chapter 14. The three e2e scripts come in Chapter 14 with Playwright; that's when this file reaches its final form.</p>
+<figure class="code"><figcaption>frontend/react/package.json (scripts and engines, for now)</figcaption>
+<pre><code class="language-json">"scripts": {
+  "dev": "vite --host",
+  "build": "vite build",
+  "preview": "vite preview",
+  "test": "vitest",
+  "test:run": "vitest run",
+  "coverage": "vitest run --coverage"
+},
+"engines": {
+  "node": "&gt;=24",
+  "npm": "&gt;=11"
+}</code></pre></figure>
+<p><code>npm test</code> runs Vitest in watch mode: it re-runs only the tests affected by the file you just saved. <code>test:run</code> runs once and exits, which is what CI wants.</p>
+</li>
+
+<li><h4>One config for building and testing</h4>
+<p>Vitest reads <code>vite.config.js</code>, so the test settings go right next to the build settings. This now matches the repo:</p>
+<figure class="code"><figcaption>frontend/react/vite.config.js</figcaption>
+<pre><code class="language-javascript">/// &lt;reference types="vitest/config" /&gt;
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+
+// https://vite.dev/config/
+export default defineConfig({
+    plugins: [react()],
+    build: {
+        // Vite 8 bundles with Rolldown: split vendor code so no chunk exceeds 500 kB
+        rolldownOptions: {
+            output: {
+                codeSplitting: {
+                    groups: [
+                        { name: 'chakra', test: /node_modules[\\/](@chakra-ui|@ark-ui|@zag-js|@emotion|@pandacss)/ },
+                        { name: 'vendor', test: /node_modules/ },
+                    ],
+                },
+            },
+        },
+    },
+    // Vitest reads the same config file - one place for both tools.
+    test: {
+        environment: 'jsdom',
+        globals: true,
+        setupFiles: ['./src/test/setup.js'],
+        include: ['src/**/*.{test,spec}.{js,jsx}'],
+        // Playwright specs live in e2e/ and must not be picked up by Vitest
+        exclude: ['node_modules', 'dist', 'e2e/**'],
+        css: false,
+        coverage: {
+            provider: 'v8',
+            reporter: ['text', 'html', 'lcov'],
+            include: ['src/**/*.{js,jsx}'],
+            exclude: ['src/test/**', 'src/main.jsx', 'src/**/*.test.{js,jsx}'],
+        },
+    },
+})</code></pre></figure>
+<p>Line by line, the parts that matter:</p>
+<ul>
+<li><code>rolldownOptions…codeSplitting.groups</code>: Vite 8 bundles with Rolldown. Without these groups you get one 900 kB chunk and a size warning. With them, Chakra and the rest of <code>node_modules</code> land in their own long-cacheable chunks and our code stays small.</li>
+<li><code>environment: 'jsdom'</code>: tests get a <code>document</code> and <code>window</code>.</li>
+<li><code>globals: true</code>: <code>describe</code>/<code>it</code>/<code>expect</code> exist without imports (we still import them explicitly; it's clearer).</li>
+<li><code>setupFiles</code>: runs before every test file. That's where MSW starts and the browser polyfills live.</li>
+<li><code>exclude: ['e2e/**']</code>: Playwright specs (Chapter 14) must never be picked up by Vitest. Different runner, different world.</li>
+<li><code>css: false</code>: don't process CSS in tests. Faster, and we never assert on styles.</li>
+</ul>
+</li>
+
+<li><h4>Point the app at the API</h4>
+<p>Vite exposes env vars that start with <code>VITE_</code> as <code>import.meta.env.VITE_…</code>, and it bakes them into the bundle <em>at build time</em>. Create <code>.env</code>:</p>
+<figure class="code"><figcaption>frontend/react/.env (for now — Chapters 19 and 22 add two more URLs)</figcaption>
+<pre><code class="language-properties">VITE_API_BASE_URL=http://localhost:8080</code></pre></figure>
+<div class="callout warn"><p class="t">Gotcha: VITE_ variables are public</p><p>Everything in <code>import.meta.env.VITE_*</code> ends up as a plain string in the JavaScript that every visitor downloads. A base URL is fine. An API key, a secret or a password is not, ever. If the browser needs a secret, the design is wrong; put the secret behind the backend. Also, "build time" means the URL is fixed when you run <code>vite build</code>. We'll lean on that in Chapter 14, when the deploy script builds with the ALB's address.</p></div>
+<p>Tests read the same <code>.env</code>, so in tests <code>import.meta.env.VITE_API_BASE_URL</code> is <code>http://localhost:8080</code> too, and that's the host MSW will pretend to be.</p>
+</li>
+</ol>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><code>:LazyExtras</code>, enable <code>lang.typescript</code> (its LSP also understands plain <code>.js</code>/<code>.jsx</code>), <code>lang.json</code> and <code>test.core</code>, then restart</li>
+<li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; <kbd>d</kbd> on <code>App.css</code> deletes it if you'd rather clean up visually than with <code>rm</code></li>
+<li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>vite.config</code>, then <code>/setupFiles</code> <kbd>Enter</kbd> to jump straight to the test block</li>
+<li><kbd>K</kbd> on <code>defineConfig</code> shows the typed docs for every option, even in a <code>.js</code> file</li>
+</ul></div>
+
+<h2 id="providers">Step 2: Chakra UI 3, a toaster, and notification helpers</h2>
+
+<p>Chakra v3 has no implicit theme. You pass it a <em>system</em> (tokens plus component recipes). <code>defaultSystem</code> is the stock one; <code>createSystem(defaultConfig, {...})</code> customises it later if you want brand colours. We wrap it in our own <code>Provider</code> so <code>main.jsx</code> and the tests render exactly the same thing:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/ui/provider.jsx</figcaption>
+<pre><code class="language-jsx">// Chakra UI v3: no more &lt;ChakraProvider theme={...}&gt; with an implicit theme.
+// You pass a "system" (tokens + recipes). `defaultSystem` is the stock one;
+// use createSystem(defaultConfig, {...}) to customise it.
+import { ChakraProvider, defaultSystem } from '@chakra-ui/react'
+import { Toaster } from './toaster.jsx'
+
+export const Provider = ({ children }) =&gt; (
+    &lt;ChakraProvider value={defaultSystem}&gt;
+        {children}
+        &lt;Toaster /&gt;
+    &lt;/ChakraProvider&gt;
+)</code></pre></figure>
+
+<p>Toasts in v3 are a store you create once and render once. The neat part: <code>toaster.create(...)</code> works from anywhere, even outside a component, so our API error handling doesn't need hooks.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/ui/toaster.jsx</figcaption>
+<pre><code class="language-jsx">// Chakra UI v3 replaced `useToast` / `createStandaloneToast` with a
+// "toaster" store you create once and render once (see main.jsx).
+// You can call `toaster.create(...)` from anywhere - even outside React.
+import {
+    Toaster as ChakraToaster,
+    Portal,
+    Spinner,
+    Stack,
+    Toast,
+    createToaster,
+} from '@chakra-ui/react'
+
+export const toaster = createToaster({
+    placement: 'bottom-end',
+    pauseOnPageIdle: true,
+})
+
+export const Toaster = () =&gt; (
+    &lt;Portal&gt;
+        &lt;ChakraToaster toaster={toaster} insetInline={{ mdDown: '4' }}&gt;
+            {(toast) =&gt; (
+                &lt;Toast.Root width={{ md: 'sm' }} data-testid="toast"&gt;
+                    {toast.type === 'loading' ? (
+                        &lt;Spinner size="sm" color="blue.solid" /&gt;
+                    ) : (
+                        &lt;Toast.Indicator /&gt;
+                    )}
+                    &lt;Stack gap="1" flex="1" maxWidth="100%"&gt;
+                        {toast.title &amp;&amp; &lt;Toast.Title&gt;{toast.title}&lt;/Toast.Title&gt;}
+                        {toast.description &amp;&amp; (
+                            &lt;Toast.Description&gt;{toast.description}&lt;/Toast.Description&gt;
+                        )}
+                    &lt;/Stack&gt;
+                    {toast.closable &amp;&amp; &lt;Toast.CloseTrigger /&gt;}
+                &lt;/Toast.Root&gt;
+            )}
+        &lt;/ChakraToaster&gt;
+    &lt;/Portal&gt;
+)</code></pre></figure>
+
+<p>Two small helpers every page will use: show a success or error toast, and pull a human message out of an axios error. Look at <code>errorMessage</code>: a network error (server down, CORS blocked) has <em>no</em> <code>err.response</code>, so <code>err.response.data.message</code> would crash with a <code>TypeError</code> right when the user needs a helpful message. Optional chaining with fallbacks makes it safe.</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/notification.js</figcaption>
+<pre><code class="language-javascript">// Toast helpers used across the app (unchanged public API: successNotification / errorNotification).
+// Chakra v3: `status` -&gt; `type`, `isClosable` -&gt; `closable`.
+import { toaster } from '../components/ui/toaster.jsx'
+
+const notification = (title, description, type) =&gt; {
+    toaster.create({
+        title,
+        description,
+        type,
+        closable: true,
+        duration: 4000,
+    })
+}
+
+export const successNotification = (title, description) =&gt;
+    notification(title, description, 'success')
+
+export const errorNotification = (title, description) =&gt;
+    notification(title, description, 'error')
+
+/** Pull a human readable message out of an axios error (network errors have no response!). */
+export const errorMessage = (err) =&gt;
+    err?.response?.data?.message ?? err?.message ?? 'Something went wrong'</code></pre></figure>
+
+<div class="callout tip"><p class="t">Why <code>data-testid="toast"</code>?</p><p>Most of the time we find things by role or text, like a user would. A toast has no meaningful role, and in Playwright (Chapter 14) we want "the toast that says Bad credentials". One stable test id is cheaper than a clever selector that breaks when Chakra changes its markup.</p></div>
+
+<h2 id="test-harness">Step 3: the test harness, before the first component</h2>
+
+<p>We're going to write a test next to every component, so the harness comes first. Five small files in <code>src/test/</code>. I'll explain just enough to use them here; Chapter 14 takes them apart properly.</p>
+
+<ol class="steps">
+<li><h4>A setup file that runs before every test file</h4>
+<figure class="code"><figcaption>frontend/react/src/test/setup.js</figcaption>
+<pre><code class="language-javascript">// Runs before every test file (see `test.setupFiles` in vite.config.js).
+import '@testing-library/jest-dom/vitest';
+import { afterAll, afterEach, beforeAll, vi } from 'vitest';
+import { cleanup } from '@testing-library/react';
+import axios from 'axios';
+import { server } from './server.js';
+
+// ---- axios adapter ---------------------------------------------------------
+// In jsdom, axios picks the XMLHttpRequest adapter, and jsdom's XHR enforces
+// CORS like a real browser. Our MSW mocks don't send CORS headers (the real
+// Spring backend does), so every call would fail with "Network Error".
+// Tests aren't about CORS -&gt; use Node's fetch (no CORS) which MSW intercepts.
+axios.defaults.adapter = 'fetch';
+
+// ---- MSW lifecycle --------------------------------------------------------
+// 'error' makes a test fail loudly if the app calls an endpoint we forgot to mock.
+beforeAll(() =&gt; server.listen({ onUnhandledRequest: 'error' }));
+afterEach(() =&gt; {
+    server.resetHandlers(); // drop per-test overrides
+    cleanup();
+    localStorage.clear();
+    vi.useRealTimers();
+});
+afterAll(() =&gt; server.close());
+
+// ---- Browser APIs jsdom doesn't implement but Chakra v3 / Ark UI use ------
+if (!window.matchMedia) {
+    window.matchMedia = (query) =&gt; ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () =&gt; {},
+        removeListener: () =&gt; {},
+        addEventListener: () =&gt; {},
+        removeEventListener: () =&gt; {},
+        dispatchEvent: () =&gt; false,
+    });
+}
+
+class NoopObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+}
+window.ResizeObserver ??= NoopObserver;
+window.IntersectionObserver ??= NoopObserver;
+
+window.scrollTo = () =&gt; {};
+Element.prototype.scrollTo ??= () =&gt; {};
+Element.prototype.scrollIntoView ??= () =&gt; {};
+Element.prototype.getAnimations ??= () =&gt; [];
+// Chakra Image / Avatar call URL.createObjectURL in some paths
+URL.createObjectURL ??= () =&gt; 'blob:mock';
+URL.revokeObjectURL ??= () =&gt; {};</code></pre></figure>
+<p>Three jobs. First, <b>jest-dom matchers</b> (<code>toBeInTheDocument</code>, <code>toBeDisabled</code>, <code>toHaveValue</code>). Second, the <b>MSW lifecycle</b>: start the fake server once, reset per-test overrides after each test, and wipe <code>localStorage</code> so one test's login never leaks into the next. Third, <b>polyfills</b> for browser APIs Chakra uses that jsdom doesn't have.</p>
+<div class="callout warn"><p class="t">Gotcha: "Network Error" and nothing else</p><p>Leave out <code>axios.defaults.adapter = 'fetch'</code> and every request in every test fails with <code>AxiosError: Network Error</code>. In jsdom, axios picks its XMLHttpRequest adapter, and jsdom's XHR enforces CORS like a real browser. MSW's fake responses don't carry CORS headers, so jsdom blocks them, and the error says nothing useful. Node's <code>fetch</code> has no CORS and MSW intercepts it. Our tests aren't about CORS (the backend's tests and Playwright cover that), so this is the right trade.</p></div>
+</li>
+
+<li><h4>The fake backend: MSW handlers and a server</h4>
+<p>A handler says "when a request matches this method and URL, answer like this". These are the happy paths for every endpoint our app calls. Individual tests override them for errors and edge cases.</p>
+<figure class="code"><figcaption>frontend/react/src/test/handlers.js (for now — Chapter 19 adds the notification-service handler and a shared fixture)</figcaption>
+<pre><code class="language-javascript">// MSW request handlers = a fake backend shared by every test.
+// Individual tests override a handler with `server.use(...)` for error/empty cases.
+import { http, HttpResponse } from 'msw';
+import { makeJwt } from './jwt.js';
+
+export const API = import.meta.env.VITE_API_BASE_URL;                       // http://localhost:8080
+
+export const customers = [
+    { id: 1, name: 'Jamila', email: 'jamila@amigoscode.com', age: 22, gender: 'FEMALE' },
+    { id: 2, name: 'Ali', email: 'ali@amigoscode.com', age: 30, gender: 'MALE' },
+];
+
+export const handlers = [
+    http.post(`${API}/api/v1/auth/login`, async ({ request }) =&gt; {
+        const { username, password } = await request.json();
+        if (password !== 'password') {
+            return HttpResponse.json({ message: 'Bad credentials' }, { status: 401 });
+        }
+        return HttpResponse.json(
+            { token: 'ignored', customerDTO: { email: username } },
+            { headers: { Authorization: makeJwt({ sub: username }) } }
+        );
+    }),
+
+    http.get(`${API}/api/v1/customers`, () =&gt; HttpResponse.json(customers)),
+
+    http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+        const body = await request.json();
+        return new HttpResponse(null, {
+            status: 201,
+            headers: { Authorization: makeJwt({ sub: body.email }) },
+        });
+    }),
+
+    http.put(`${API}/api/v1/customers/:id`, () =&gt; new HttpResponse(null, { status: 200 })),
+    http.delete(`${API}/api/v1/customers/:id`, () =&gt; new HttpResponse(null, { status: 200 })),
+    http.post(`${API}/api/v1/customers/:id/profile-image`, () =&gt; new HttpResponse(null, { status: 200 })),
+];</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/test/server.js</figcaption>
+<pre><code class="language-javascript">import { setupServer } from 'msw/node';
+import { handlers } from './handlers.js';
+
+// One Node "server" (really: a request interceptor) for the whole test run.
+export const server = setupServer(...handlers);</code></pre></figure>
+<p>Notice the login handler mirrors the real API: the JWT comes back in the <code>Authorization</code> <em>response header</em>, just like our Spring <code>AuthenticationController</code> sends it. A fake that lies about the contract is worse than no fake.</p>
+</li>
+
+<li><h4>Fake JWTs and a "log me in" helper</h4>
+<figure class="code"><figcaption>frontend/react/src/test/jwt.js</figcaption>
+<pre><code class="language-javascript">// Build an *unsigned* JWT that jwt-decode can read. Good enough for the UI,
+// which only decodes the token (the backend is the one that verifies signatures).
+const base64Url = (obj) =&gt;
+    btoa(JSON.stringify(obj)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+
+export const makeJwt = ({
+    sub = 'jamila@amigoscode.com',
+    scopes = ['ROLE_USER'],
+    expiresInSeconds = 60 * 60,
+} = {}) =&gt; {
+    const now = Math.floor(Date.now() / 1000);
+    return [
+        base64Url({ alg: 'HS256', typ: 'JWT' }),
+        base64Url({ sub, scopes, iat: now, exp: now + expiresInSeconds }),
+        'test-signature',
+    ].join('.');
+};
+
+/** Put a valid token in localStorage, i.e. "be logged in" before rendering. */
+export const loginAs = (claims) =&gt; {
+    const token = makeJwt(claims);
+    localStorage.setItem('access_token', token);
+    return token;
+};</code></pre></figure>
+<p>The frontend only <em>decodes</em> tokens; it can't verify the HS256 signature (it doesn't have the secret, and must never have it). So an unsigned token with the right claims is a perfectly honest test input. <code>loginAs()</code> is "a returning user whose token is already in storage".</p>
+</li>
+
+<li><h4>A custom render that wraps components like the real app</h4>
+<figure class="code"><figcaption>frontend/react/src/test/renderWithProviders.jsx</figcaption>
+<pre><code class="language-jsx">// Render a component the way the real app does: Chakra + Auth + Router.
+import { render } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { createMemoryRouter } from 'react-router';
+import { RouterProvider } from 'react-router/dom';
+import { Provider } from '../components/ui/provider.jsx';
+import AuthProvider from '../components/context/AuthContext.jsx';
+
+/**
+ * @param ui            element to render at `path`
+ * @param options.route initial URL (default "/")
+ * @param options.path  route pattern the ui is mounted at (default = route)
+ * @param options.routes full route table instead of `ui` (e.g. the app's `routes`)
+ * @param options.extraRoutes additional routes, e.g. a fake "/dashboard" to land on
+ * @param options.userEventOptions passed to userEvent.setup (e.g. { advanceTimers })
+ * @returns RTL render result + `user` (userEvent instance) + `router` (assert on router.state.location)
+ */
+export function renderWithProviders(
+    ui,
+    { route = '/', path, routes, extraRoutes = [], userEventOptions } = {}
+) {
+    const routeTable = routes ?? [
+        { path: path ?? route, element: ui },
+        ...extraRoutes,
+        // anything we navigate to that isn't declared renders a marker we can assert on
+        { path: '*', element: &lt;div data-testid="not-found-route" /&gt; },
+    ];
+
+    const router = createMemoryRouter(routeTable, { initialEntries: [route] });
+
+    const result = render(
+        &lt;Provider&gt;
+            &lt;AuthProvider&gt;
+                &lt;RouterProvider router={router} /&gt;
+            &lt;/AuthProvider&gt;
+        &lt;/Provider&gt;
+    );
+
+    return { ...result, router, user: userEvent.setup(userEventOptions) };
+}
+
+export * from '@testing-library/react';</code></pre></figure>
+<p>Our components call <code>useAuth()</code>, <code>useNavigate()</code> and Chakra hooks. Rendered bare, they crash. This wrapper gives them the same providers as <code>main.jsx</code>, uses an in-memory router (no real URL bar in jsdom), and hands back a <code>user</code> for typing and clicking plus the <code>router</code> so we can assert where we ended up. It also re-exports everything from Testing Library, so tests import <code>screen</code>, <code>waitFor</code> and friends from one place.</p>
+</li>
+</ol>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>The harness is the most valuable code in a frontend test suite and the least glamorous. When a new teammate writes their first test, it should take one import and one line to render anything in the app. If it takes twenty lines of mocking, they won't write the test. I've watched that exact thing kill test culture on two teams.</p></div>
+
+<h2 id="api-client">Step 4: the API client and its first test</h2>
+
+<p>All HTTP lives in one module. Components call functions like <code>getCustomers()</code>; they never build URLs. That gives us one place to change if the API moves, and one place to test the wire format.</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.js</figcaption>
+<pre><code class="language-javascript">import axios from 'axios';
+
+const API_BASE_URL = () =&gt; import.meta.env.VITE_API_BASE_URL;
+
+export const getAuthConfig = () =&gt; ({
+    headers: {
+        Authorization: `Bearer ${localStorage.getItem("access_token")}`
+    }
+})
+
+export const getCustomers = () =&gt;
+    axios.get(`${API_BASE_URL()}/api/v1/customers`, getAuthConfig())
+
+export const saveCustomer = (customer) =&gt;
+    axios.post(`${API_BASE_URL()}/api/v1/customers`, customer)
+
+export const updateCustomer = (id, update) =&gt;
+    axios.put(`${API_BASE_URL()}/api/v1/customers/${id}`, update, getAuthConfig())
+
+export const deleteCustomer = (id) =&gt;
+    axios.delete(`${API_BASE_URL()}/api/v1/customers/${id}`, getAuthConfig())
+
+export const login = (usernameAndPassword) =&gt;
+    axios.post(`${API_BASE_URL()}/api/v1/auth/login`, usernameAndPassword)
+
+// Don't set Content-Type yourself: for FormData axios/the browser adds
+// "multipart/form-data; boundary=..." - a hand-written header loses the boundary.
+export const uploadCustomerProfilePicture = (id, formData) =&gt;
+    axios.post(
+        `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`,
+        formData,
+        getAuthConfig()
+    )
+
+export const customerProfilePictureUrl = (id) =&gt;
+    `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;</code></pre></figure>
+
+<p>A few decisions worth saying out loud:</p>
+<ul>
+<li><b>The token is attached per call</b> with <code>getAuthConfig()</code>, and only on calls that need it. <code>saveCustomer</code> (signup) and <code>login</code> are public, so they send no header. Many apps use an axios <em>interceptor</em> instead; we'll compare the two in the exercise below.</li>
+<li><b><code>getAuthConfig</code> reads <code>localStorage</code> at call time</b>, not at import time, so a login that happens after the module loaded is picked up. Same for <code>API_BASE_URL()</code>, a function rather than a constant, so tests and builds always see the current env.</li>
+<li><b>No hand-written <code>Content-Type</code> for the upload.</b> Multipart bodies need a boundary string in the header (<code>multipart/form-data; boundary=…</code>). Pass a <code>FormData</code> and axios/the browser generates both. Set it yourself and you lose the boundary, and Spring rejects the upload.</li>
+<li><b><code>customerProfilePictureUrl</code> is just a URL.</b> The backend's <code>GET /profile-image</code> is public (Chapter 10's <code>permitAll</code>), so an <code>&lt;img src&gt;</code> can load it without a header. Uploading needs the token.</li>
+</ul>
+
+<p>Now the test. Read it once top to bottom before we dissect it:</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js</figcaption>
+<pre><code class="language-javascript">import { describe, expect, it } from 'vitest';
+import { File as NodeFile } from 'node:buffer';
+import { http, HttpResponse } from 'msw';
+import { server } from '../test/server.js';
+import { API, customers } from '../test/handlers.js';
+import {
+    customerProfilePictureUrl,
+    deleteCustomer,
+    getCustomers,
+    login,
+    saveCustomer,
+    updateCustomer,
+    uploadCustomerProfilePicture,
+} from './client.js';
+
+describe('client.js (customer API)', () =&gt; {
+    it('getCustomers returns the list and sends the bearer token', async () =&gt; {
+        localStorage.setItem('access_token', 'abc.def.ghi');
+        let authHeader;
+        server.use(
+            http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
+                authHeader = request.headers.get('Authorization');
+                return HttpResponse.json(customers);
+            })
+        );
+
+        const res = await getCustomers();
+
+        expect(res.status).toBe(200);
+        expect(res.data).toHaveLength(2);
+        expect(authHeader).toBe('Bearer abc.def.ghi');
+    });
+
+    it('saveCustomer POSTs the body without auth (signup is public)', async () =&gt; {
+        let received, authHeader;
+        server.use(
+            http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+                received = await request.json();
+                authHeader = request.headers.get('Authorization');
+                return new HttpResponse(null, { status: 201, headers: { Authorization: 'tok' } });
+            })
+        );
+
+        const res = await saveCustomer({ name: 'Jane', email: 'jane@x.com' });
+
+        expect(res.status).toBe(201);
+        expect(res.headers.authorization).toBe('tok');
+        expect(received).toEqual({ name: 'Jane', email: 'jane@x.com' });
+        expect(authHeader).toBeNull();
+    });
+
+    it('updateCustomer PUTs to /customers/:id', async () =&gt; {
+        let params, body;
+        server.use(
+            http.put(`${API}/api/v1/customers/:id`, async ({ request, params: p }) =&gt; {
+                params = p;
+                body = await request.json();
+                return HttpResponse.json({});
+            })
+        );
+
+        await updateCustomer(7, { age: 40 });
+
+        expect(params.id).toBe('7');
+        expect(body).toEqual({ age: 40 });
+    });
+
+    it('deleteCustomer DELETEs /customers/:id', async () =&gt; {
+        let deletedId;
+        server.use(
+            http.delete(`${API}/api/v1/customers/:id`, ({ params }) =&gt; {
+                deletedId = params.id;
+                return new HttpResponse(null, { status: 204 });
+            })
+        );
+
+        const res = await deleteCustomer(42);
+
+        expect(res.status).toBe(204);
+        expect(deletedId).toBe('42');
+    });
+
+    it('login returns the JWT in the Authorization response header', async () =&gt; {
+        const res = await login({ username: 'jamila@amigoscode.com', password: 'password' });
+        expect(res.headers.authorization).toMatch(/^[\w-]+\.[\w-]+\.[\w-]+$/);
+    });
+
+    it('login rejects with the server message on 401', async () =&gt; {
+        await expect(login({ username: 'a@b.com', password: 'wrong' }))
+            .rejects.toMatchObject({ response: { status: 401, data: { message: 'Bad credentials' } } });
+    });
+
+    it('uploadCustomerProfilePicture sends multipart form data', async () =&gt; {
+        let body, contentType;
+        server.use(
+            http.post(`${API}/api/v1/customers/:id/profile-image`, async ({ request }) =&gt; {
+                contentType = request.headers.get('Content-Type');
+                // read the raw multipart body (undici's request.formData() parser
+                // trips over jsdom's global File class inside the jsdom environment)
+                body = await request.text();
+                return new HttpResponse(null, { status: 200 });
+            })
+        );
+        // Workaround: Vitest 5.1.2 can't read the bytes of a *jsdom* Blob/File with jsdom 31
+        // ("Vitest cannot read the bytes of a jsdom Blob"). Use Node's native FormData/File here;
+        // Node's FormData is reachable through Node's Response (jsdom has no fetch API).
+        const NodeFormData = (await new Response(new URLSearchParams('x=1')).formData()).constructor;
+        const formData = new NodeFormData();
+        formData.append('file', new NodeFile(['img'], 'me.png', { type: 'image/png' }));
+
+        await uploadCustomerProfilePicture(1, formData);
+
+        expect(contentType).toMatch(/^multipart\/form-data; boundary=/);
+        expect(body).toContain('name="file"; filename="me.png"');
+        expect(body).toContain('Content-Type: image/png');
+        expect(body).toContain('img');
+    });
+
+    it('customerProfilePictureUrl builds the image URL', () =&gt; {
+        expect(customerProfilePictureUrl(5)).toBe(`${API}/api/v1/customers/5/profile-image`);
+    });
+});</code></pre></figure>
+
+<h3>Dissecting it</h3>
+<ul>
+<li><b>Kind of test:</b> an integration test at the HTTP boundary. The real <code>client.js</code> and the real axios run; only the server is fake. A pure unit test would mock axios (<code>vi.mock('axios')</code>) and assert "axios.get was called with X". That proves you called a function, not that the request is right. Here we look at what actually went over the (fake) wire: method, path, headers, body.</li>
+<li><b>Arrange:</b> <code>server.use(...)</code> adds a one-off handler <em>in front of</em> the default ones for this test only. It captures what the request looked like into a local variable. <code>setup.js</code> removes it after the test with <code>resetHandlers()</code>.</li>
+<li><b>Act:</b> call the client function, exactly as a component would.</li>
+<li><b>Assert:</b> on the response and on what the handler captured. <code>expect(authHeader).toBeNull()</code> in the signup test is a security assertion: public calls must not leak the token.</li>
+<li><b><code>rejects.toMatchObject</code></b>: axios rejects on non-2xx. We assert on the parts of the error our UI uses (<code>response.status</code>, <code>response.data.message</code>), nothing more.</li>
+<li><b>The upload test looks odd</b>, with Node's own <code>File</code> and <code>FormData</code>. That's a workaround for a real Vitest 5.1 + jsdom 31 incompatibility: Vitest can't read the bytes of a jsdom <code>Blob</code> when it goes through Node's <code>fetch</code>. In the browser the app is fine. Chapter 14 reproduces the bug and explains it; for now, trust the comment.</li>
+</ul>
+
+<div class="checkpoint"><p class="t">Checkpoint: the first green tests</p><p>Run just this file. You should see 8 tests pass:</p>
+<figure class="code"><figcaption>Terminal (in frontend/react)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/services/client.test.js --reporter=verbose
+
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; getCustomers returns the list and sends the bearer token 28ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; saveCustomer POSTs the body without auth (signup is public) 9ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; updateCustomer PUTs to /customers/:id 4ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; deleteCustomer DELETEs /customers/:id 3ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; login returns the JWT in the Authorization response header 3ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; login rejects with the server message on 401 4ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; uploadCustomerProfilePicture sends multipart form data 4ms
+ ✓ src/services/client.test.js &gt; client.js (customer API) &gt; customerProfilePictureUrl builds the image URL 0ms</code></pre></figure></div>
+
+<div class="callout vim"><p class="t">In nvim: neotest with Vitest</p><ul>
+<li>Add the adapter once: a file <code>lua/plugins/vitest.lua</code> returning <code>{ "nvim-neotest/neotest", dependencies = { "marilari88/neotest-vitest" }, opts = { adapters = { ["neotest-vitest"] = {} } } }</code></li>
+<li>In <code>client.test.js</code>, put the cursor inside the upload test and press <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> to run just that one</li>
+<li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file; <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the output of the test under the cursor</li>
+<li><kbd>g</kbd><kbd>d</kbd> on <code>uploadCustomerProfilePicture</code> jumps into <code>client.js</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+</ul></div>
+
+<div class="exercise"><p class="t">Interceptor or per-call header?</p><p>Many tutorials attach the token with an axios request interceptor instead of <code>getAuthConfig()</code>. Write <code>src/services/authAxios.js</code> exporting an axios instance <code>api</code> (with <code>baseURL</code> from the env) whose interceptor adds <code>Authorization: Bearer …</code> when a token is stored. Then write two tests: header present when logged in, absent when logged out. Finally, decide: would you switch the app to it?</p>
+<details><summary>Hint</summary><p><code>axios.create({ baseURL })</code> returns an instance; <code>instance.interceptors.request.use(config =&gt; …)</code> runs before every request made through that instance. Put the interceptor on an instance, not on the global <code>axios</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-javascript">// src/services/authAxios.js  (exercise; not in the repo)
+import axios from 'axios';
+
+// One axios instance for calls that need the JWT. The interceptor runs
+// before every request made through `api` - and ONLY through `api`.
+export const api = axios.create({
+    baseURL: import.meta.env.VITE_API_BASE_URL,
+});
+
+api.interceptors.request.use((config) =&gt; {
+    const token = localStorage.getItem('access_token');
+    if (token) {
+        config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+});</code></pre>
+<pre><code class="language-javascript">// src/services/authAxios.test.js  (exercise; not in the repo)
+import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { server } from '../test/server.js';
+import { API } from '../test/handlers.js';
+import { api } from './authAxios.js';
+
+describe('api (axios instance with an auth interceptor)', () =&gt; {
+    it('adds the bearer token when one is stored', async () =&gt; {
+        localStorage.setItem('access_token', 'abc.def.ghi');
+        let auth;
+        server.use(http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
+            auth = request.headers.get('Authorization');
+            return HttpResponse.json([]);
+        }));
+
+        await api.get('/api/v1/customers');
+
+        expect(auth).toBe('Bearer abc.def.ghi');
+    });
+
+    it('sends no Authorization header when logged out', async () =&gt; {
+        let auth = 'not-called';
+        server.use(http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
+            auth = request.headers.get('Authorization');
+            return HttpResponse.json([]);
+        }));
+
+        await api.get('/api/v1/customers');
+
+        expect(auth).toBeNull();
+    });
+});</code></pre>
+<p>I ran it: <code>2 passed</code>. Should you switch? An interceptor removes repetition and is the right call once you have dozens of endpoints. The per-call version is explicit about which calls are public, which is a nice property for a security-sensitive header. The trap to avoid is putting the interceptor on the <em>global</em> <code>axios</code>: then the token rides along to every URL you ever call, including the notification and assistant services (fine) and any third-party API (not fine). Also note that the instance captures <code>axios.defaults</code> when it's created, so the test's <code>adapter = 'fetch'</code> setting still applies because <code>setup.js</code> runs first.</p>
+</details></div>
+
+<h2 id="auth-context">Step 5: the auth context</h2>
+
+<p>The auth context answers "who is logged in?" for the whole app and owns the token's life cycle: store on login, restore on reload, delete on logout or expiry.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 330" role="img" aria-label="Login sequence: the Login form calls login on AuthContext, which calls client.js, which posts to the Spring API. The API answers 200 with the JWT in the Authorization header. AuthContext stores it in localStorage under access_token, decodes it into the customer, and the form navigates to slash dashboard. Later, getCustomers reads the token from localStorage and sends Authorization Bearer.">
+  <defs>
+    <marker id="g13s-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g13s-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="10" width="120" height="32" rx="8"/><text class="lbl" x="80" y="31" text-anchor="middle">Login form</text>
+  <rect class="box hl" x="170" y="10" width="130" height="32" rx="8"/><text class="lbl" x="235" y="31" text-anchor="middle">AuthContext</text>
+  <rect class="box" x="330" y="10" width="120" height="32" rx="8"/><text class="lbl" x="390" y="31" text-anchor="middle">client.js</text>
+  <rect class="box sky" x="480" y="10" width="130" height="32" rx="8"/><text class="lbl" x="545" y="31" text-anchor="middle">Spring API</text>
+  <rect class="box" x="635" y="10" width="115" height="32" rx="8"/><text class="lbl" x="692" y="31" text-anchor="middle">localStorage</text>
+  <path class="ln dash" d="M80 42V320M235 42V320M390 42V320M545 42V320M692 42V320"/>
+  <path class="ln" d="M80 70H231" marker-end="url(#g13s-a)"/><text class="sm" x="157" y="64" text-anchor="middle">login(values)</text>
+  <path class="ln" d="M235 96H386" marker-end="url(#g13s-a)"/><text class="sm" x="312" y="90" text-anchor="middle">performLogin()</text>
+  <path class="ln" d="M390 122H541" marker-end="url(#g13s-a)"/><text class="sm" x="467" y="116" text-anchor="middle">POST /api/v1/auth/login</text>
+  <path class="ln acc" d="M545 150H239" marker-end="url(#g13s-b)"/><text class="sm acc" x="392" y="144" text-anchor="middle">200 · Authorization: eyJ… (JWT)</text>
+  <path class="ln" d="M235 178H688" marker-end="url(#g13s-a)"/><text class="sm" x="462" y="172" text-anchor="middle">setItem("access_token", jwt)</text>
+  <text class="sm" x="235" y="204" text-anchor="middle">setCustomer(jwtDecode(jwt))</text>
+  <path class="ln" d="M231 222H84" marker-end="url(#g13s-a)"/><text class="sm" x="157" y="216" text-anchor="middle">resolves</text>
+  <text class="sm" x="80" y="246" text-anchor="middle">navigate("/dashboard")</text>
+  <path class="ln" d="M688 274H394" marker-end="url(#g13s-a)"/><text class="sm" x="541" y="268" text-anchor="middle">later: getAuthConfig() reads the token</text>
+  <path class="ln acc" d="M390 302H541" marker-end="url(#g13s-b)"/><text class="sm acc" x="467" y="296" text-anchor="middle">GET /customers · Bearer eyJ…</text>
+</svg>
+<figcaption>The token goes from a response header into <code>localStorage</code>, the decoded claims go into React state, and every later call reads the token back from storage.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx</figcaption>
+<pre><code class="language-jsx">import { createContext, useContext, useState } from "react";
+import { login as performLogin } from "../../services/client.js";
+// jwt-decode v4: the default export is gone - use the named export.
+import { jwtDecode } from "jwt-decode";
+
+const AuthContext = createContext({});
+
+const TOKEN_KEY = "access_token";
+
+const customerFromToken = (token) =&gt; {
+    if (!token) return null;
+    try {
+        const decoded = jwtDecode(token);
+        return { username: decoded.sub, roles: decoded.scopes ?? [] };
+    } catch {
+        // a garbage token in localStorage should not crash the app
+        return null;
+    }
+};
+
+const AuthProvider = ({ children }) =&gt; {
+
+    // Lazy initial state: read the token once on first render (no effect + extra render).
+    const [customer, setCustomer] = useState(
+        () =&gt; customerFromToken(localStorage.getItem(TOKEN_KEY))
+    );
+
+    const setCustomerFromToken = () =&gt; {
+        setCustomer(customerFromToken(localStorage.getItem(TOKEN_KEY)));
+    };
+
+    const login = async (usernameAndPassword) =&gt; {
+        const res = await performLogin(usernameAndPassword);
+        const jwtToken = res.headers["authorization"];
+        localStorage.setItem(TOKEN_KEY, jwtToken);
+        setCustomer(customerFromToken(jwtToken));
+        return res;
+    };
+
+    const logOut = () =&gt; {
+        localStorage.removeItem(TOKEN_KEY);
+        setCustomer(null);
+    };
+
+    const isCustomerAuthenticated = () =&gt; {
+        const token = localStorage.getItem(TOKEN_KEY);
+        if (!token) {
+            return false;
+        }
+        try {
+            const { exp: expiration } = jwtDecode(token);
+            if (expiration &amp;&amp; Date.now() &gt; expiration * 1000) {
+                logOut();
+                return false;
+            }
+            return true;
+        } catch {
+            logOut();
+            return false;
+        }
+    };
+
+    // React 19: &lt;Context&gt; can be rendered directly as a provider.
+    return (
+        &lt;AuthContext value={{
+            customer,
+            login,
+            logOut,
+            isCustomerAuthenticated,
+            setCustomerFromToken
+        }}&gt;
+            {children}
+        &lt;/AuthContext&gt;
+    );
+};
+
+export const useAuth = () =&gt; useContext(AuthContext);
+
+export default AuthProvider;</code></pre></figure>
+
+<p>What to notice:</p>
+<ul>
+<li><b>Lazy initial state.</b> <code>useState(() =&gt; customerFromToken(...))</code> reads storage once, during the first render. Using a <code>useEffect</code> instead would render once with <code>customer === null</code> and then again, and a protected page would briefly think you're logged out.</li>
+<li><b>Garbage tokens don't crash.</b> <code>jwtDecode</code> throws on anything that isn't a JWT. Someone with DevTools open (or an old app version) can put anything in <code>localStorage</code>; the app should shrug and log them out, not white-screen.</li>
+<li><b>Expiry is checked on demand.</b> <code>isCustomerAuthenticated()</code> compares the <code>exp</code> claim (seconds) with <code>Date.now()</code> (milliseconds, hence <code>* 1000</code>) and logs out if it's past.</li>
+<li><b>React 19 syntax.</b> <code>&lt;AuthContext value={...}&gt;</code> renders the context directly; <code>.Provider</code> still works but isn't needed any more.</li>
+<li><b><code>jwtDecode</code> is a named import</b> in jwt-decode 4. The old default import gives you <code>undefined</code> and a crash at runtime, not at build time.</li>
+</ul>
+
+<div class="callout theory"><p class="t">Theory: decoding is not verifying</p><p>A JWT is three base64url chunks: header, payload, signature. Anyone can decode the first two, which is all <code>jwtDecode</code> does. Only someone with the HS256 secret can check the signature, and that's the backend's job on every request. So the frontend uses the claims for <em>display and routing</em> (show the email, hide pages), never for security decisions. A user who edits their token to say <code>ROLE_ADMIN</code> gets a prettier sidebar and a wall of 401s.</p></div>
+
+<p>The test uses <code>renderHook</code>: it renders a hook inside a tiny invisible component, with <code>AuthProvider</code> as the wrapper, and gives us <code>result.current</code>, the hook's latest return value. No fake UI needed.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import AuthProvider, { useAuth } from './AuthContext.jsx';
+import { loginAs, makeJwt } from '../../test/jwt.js';
+
+// renderHook lets us test a hook (and its provider) without writing a fake component
+const renderAuth = () =&gt; renderHook(() =&gt; useAuth(), { wrapper: AuthProvider });
+
+describe('AuthContext', () =&gt; {
+    it('starts logged out when there is no token', () =&gt; {
+        const { result } = renderAuth();
+        expect(result.current.customer).toBeNull();
+        expect(result.current.isCustomerAuthenticated()).toBe(false);
+    });
+
+    it('restores the customer from a token already in localStorage', () =&gt; {
+        loginAs({ sub: 'ali@amigoscode.com', scopes: ['ROLE_ADMIN'] });
+        const { result } = renderAuth();
+        expect(result.current.customer).toEqual({ username: 'ali@amigoscode.com', roles: ['ROLE_ADMIN'] });
+        expect(result.current.isCustomerAuthenticated()).toBe(true);
+    });
+
+    it('login stores the token from the Authorization header and sets the customer', async () =&gt; {
+        const { result } = renderAuth();
+
+        await act(() =&gt; result.current.login({ username: 'jamila@amigoscode.com', password: 'password' }));
+
+        expect(localStorage.getItem('access_token')).toMatch(/\./);
+        await waitFor(() =&gt;
+            expect(result.current.customer?.username).toBe('jamila@amigoscode.com')
+        );
+    });
+
+    it('login rejects and stores nothing on bad credentials', async () =&gt; {
+        const { result } = renderAuth();
+        await expect(
+            act(() =&gt; result.current.login({ username: 'jamila@amigoscode.com', password: 'nope' }))
+        ).rejects.toMatchObject({ response: { status: 401 } });
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(result.current.customer).toBeNull();
+    });
+
+    it('logOut clears the token and the customer', () =&gt; {
+        loginAs();
+        const { result } = renderAuth();
+        expect(result.current.customer).not.toBeNull();
+
+        act(() =&gt; result.current.logOut());
+
+        expect(localStorage.getItem('access_token')).toBeNull();
+        expect(result.current.customer).toBeNull();
+    });
+
+    it('treats an expired token as logged out and removes it', () =&gt; {
+        localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -60 }));
+        const { result } = renderAuth();
+
+        let authenticated;
+        act(() =&gt; { authenticated = result.current.isCustomerAuthenticated(); });
+
+        expect(authenticated).toBe(false);
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('does not crash on a malformed token', () =&gt; {
+        localStorage.setItem('access_token', 'not-a-jwt');
+        const { result } = renderAuth();
+        expect(result.current.customer).toBeNull();
+        act(() =&gt; { expect(result.current.isCustomerAuthenticated()).toBe(false); });
+    });
+});</code></pre></figure>
+
+<p>This is still an integration-ish test: <code>login</code> goes through the real <code>client.js</code> and axios to MSW, and the token comes back in a header exactly like production. <code>act(...)</code> wraps anything that updates React state, so the test sees the state after React has processed it. Chapter 14 has a whole section on hook tests; for now notice the cases: no token, a good token, a successful and a failed login, logout, an expired token, a garbage token. Edge cases are where auth bugs live.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>React was open-sourced at JSConf US in May 2013, and the first reaction from much of the audience was horror at JSX: "HTML in my JavaScript?" Thirteen years later, here we are, writing it all day and testing it with a library whose motto is to use it like a human would.</p></div>
+
+<h2 id="protected-routes">Step 6: protected routes</h2>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx</figcaption>
+<pre><code class="language-jsx">import { Navigate } from "react-router";
+import { useAuth } from "../context/AuthContext.jsx";
+
+// Before: useEffect + navigate("/") and render "" meanwhile.
+// After: declarative &lt;Navigate&gt;, which redirects during render (no flash, no effect).
+const ProtectedRoute = ({ children }) =&gt; {
+    const { isCustomerAuthenticated } = useAuth();
+
+    if (!isCustomerAuthenticated()) {
+        return &lt;Navigate to="/" replace /&gt;;
+    }
+    return children;
+};
+
+export default ProtectedRoute;</code></pre></figure>
+
+<p>Declarative and tiny. <code>&lt;Navigate replace&gt;</code> redirects <em>during render</em>, so the protected page never flashes on screen. <code>replace</code> swaps the history entry, so the back button doesn't bounce you into the redirect again. The alternative you'll see in older code, <code>useEffect(() =&gt; navigate("/"))</code>, renders the protected content first and redirects a moment later. That flash is a bug and occasionally a data leak.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { loginAs, makeJwt } from '../../test/jwt.js';
+import ProtectedRoute from './ProtectedRoute.jsx';
+
+const renderProtected = () =&gt;
+    renderWithProviders(
+        &lt;ProtectedRoute&gt;&lt;h1&gt;Secret dashboard&lt;/h1&gt;&lt;/ProtectedRoute&gt;,
+        {
+            route: '/dashboard',
+            extraRoutes: [{ path: '/', element: &lt;h1&gt;Login page&lt;/h1&gt; }],
+        }
+    );
+
+describe('&lt;ProtectedRoute&gt;', () =&gt; {
+    it('redirects anonymous users to the login page', async () =&gt; {
+        const { router } = renderProtected();
+
+        expect(await screen.findByRole('heading', { name: 'Login page' })).toBeInTheDocument();
+        expect(screen.queryByText('Secret dashboard')).not.toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+
+    it('redirects when the token is expired', async () =&gt; {
+        localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -1 }));
+        renderProtected();
+        expect(await screen.findByRole('heading', { name: 'Login page' })).toBeInTheDocument();
+    });
+
+    it('renders the children for an authenticated user', async () =&gt; {
+        loginAs();
+        const { router } = renderProtected();
+
+        expect(await screen.findByRole('heading', { name: 'Secret dashboard' })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard');
+    });
+});</code></pre></figure>
+
+<p>Here the custom render earns its keep. We mount the guard at <code>/dashboard</code>, add a fake <code>/</code> route with a "Login page" heading as the landing spot, and assert both on the screen and on <code>router.state.location.pathname</code>. The router is real; only the pages are stand-ins.</p>
+
+<div class="callout warn"><p class="t">A warning you'll see, and what it means</p><p>Run this file and the expired-token test prints, on stderr: <code>Cannot update a component (`AuthProvider`) while rendering a different component (`ProtectedRoute`)</code>. The test passes, but React is right to complain: <code>isCustomerAuthenticated()</code> calls <code>logOut()</code>, which calls <code>setCustomer</code>, and <code>ProtectedRoute</code> calls it <em>during render</em>. It works because React re-renders, but it's a side effect in render. The clean fix is to make the check pure and clear the expired token in an effect. It's left as it is in the repo; I'm telling you because a passing test with a warning is still a message worth reading.</p></div>
+
+<h2 id="login">Step 7: shared form fields and the login page</h2>
+
+<p>Every form field in the app is "label, input, error". Chakra v3's <code>Field</code> compound component wires the label to the input (so <code>getByLabelText('Email')</code> works) and shows the error text when invalid. Formik's <code>useField</code> gives us the value, handlers and validation meta for a field by name. Together, one helper per input type:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/FormFields.jsx</figcaption>
+<pre><code class="language-jsx">// Formik + Chakra v3 field helpers (were copy-pasted in 3 files before).
+// v2 FormLabel / Alert+AlertIcon  -&gt;  v3 Field.Root / Field.Label / Field.ErrorText
+// v2 &lt;Select&gt;                     -&gt;  v3 &lt;NativeSelect.Root&gt;&lt;NativeSelect.Field&gt;
+import { useField } from 'formik';
+import { Field, Input, NativeSelect } from '@chakra-ui/react';
+
+export const MyTextInput = ({ label, ...props }) =&gt; {
+    // useField() returns [formik.getFieldProps(), formik.getFieldMeta()]
+    const [field, meta] = useField(props);
+    const invalid = Boolean(meta.touched &amp;&amp; meta.error);
+    return (
+        &lt;Field.Root invalid={invalid}&gt;
+            &lt;Field.Label&gt;{label}&lt;/Field.Label&gt;
+            &lt;Input className="text-input" {...field} {...props} /&gt;
+            &lt;Field.ErrorText role="alert"&gt;{meta.error}&lt;/Field.ErrorText&gt;
+        &lt;/Field.Root&gt;
+    );
+};
+
+export const MySelect = ({ label, children, ...props }) =&gt; {
+    const [field, meta] = useField(props);
+    const invalid = Boolean(meta.touched &amp;&amp; meta.error);
+    return (
+        &lt;Field.Root invalid={invalid}&gt;
+            &lt;Field.Label&gt;{label}&lt;/Field.Label&gt;
+            &lt;NativeSelect.Root&gt;
+                &lt;NativeSelect.Field {...field} {...props}&gt;
+                    {children}
+                &lt;/NativeSelect.Field&gt;
+                &lt;NativeSelect.Indicator /&gt;
+            &lt;/NativeSelect.Root&gt;
+            &lt;Field.ErrorText role="alert"&gt;{meta.error}&lt;/Field.ErrorText&gt;
+        &lt;/Field.Root&gt;
+    );
+};</code></pre></figure>
+
+<p><code>invalid</code> only when <code>touched</code>: nobody likes a form that yells "Required!" before you've typed anything. <code>role="alert"</code> on the error text makes screen readers announce it.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/login/Login.jsx (trimmed: the AuthHero banner, lines 76–100, is pure layout — copy it from the repo)</figcaption>
+<pre><code class="language-jsx">import {
+    Button,
+    Flex,
+    Heading,
+    Image,
+    Link,
+    Stack,
+    Text,
+} from '@chakra-ui/react';
+import { Formik, Form } from "formik";
+import * as Yup from 'yup';
+import { useAuth } from "../context/AuthContext.jsx";
+import { errorMessage, errorNotification } from "../../services/notification.js";
+import { Link as RouterLink, useNavigate } from "react-router";
+import { useEffect } from "react";
+import { MyTextInput } from "../shared/FormFields.jsx";
+
+export const loginSchema = Yup.object({
+    username: Yup.string()
+        .email("Must be valid email")
+        .required("Email is required"),
+    password: Yup.string()
+        .max(20, "Password cannot be more than 20 characters")
+        .required("Password is required")
+});
+
+const LoginForm = () =&gt; {
+    const { login } = useAuth();
+    const navigate = useNavigate();
+
+    return (
+        &lt;Formik
+            validateOnMount={true}
+            validationSchema={loginSchema}
+            initialValues={{ username: '', password: '' }}
+            onSubmit={(values, { setSubmitting }) =&gt; {
+                setSubmitting(true);
+                login(values).then(() =&gt; {
+                    navigate("/dashboard");
+                }).catch(err =&gt; {
+                    errorNotification(err.code, errorMessage(err));
+                }).finally(() =&gt; {
+                    setSubmitting(false);
+                });
+            }}&gt;
+
+            {({ isValid, isSubmitting }) =&gt; (
+                &lt;Form&gt;
+                    &lt;Stack mt={15} gap={15}&gt;
+                        &lt;MyTextInput
+                            label="Email"
+                            name="username"
+                            type="email"
+                            placeholder="hello@amigoscode.com"
+                        /&gt;
+                        &lt;MyTextInput
+                            label="Password"
+                            name="password"
+                            type="password"
+                            placeholder="Type your password"
+                        /&gt;
+                        &lt;Button
+                            type="submit"
+                            colorPalette="blue"
+                            disabled={!isValid || isSubmitting}
+                            loading={isSubmitting}&gt;
+                            Login
+                        &lt;/Button&gt;
+                    &lt;/Stack&gt;
+                &lt;/Form&gt;
+            )}
+        &lt;/Formik&gt;
+    );
+};
+
+export const AuthHero = () =&gt; ( /* gradient panel with an "Enrol Now" link and an image */ );
+
+const Login = () =&gt; {
+    const { customer } = useAuth();
+    const navigate = useNavigate();
+
+    // already logged in? skip the login page
+    useEffect(() =&gt; {
+        if (customer) {
+            navigate("/dashboard", { replace: true });
+        }
+    }, [customer, navigate]);
+
+    return (
+        &lt;Stack minH="100vh" direction={{ base: 'column', md: 'row' }}&gt;
+            &lt;Flex p={8} flex={1} alignItems="center" justifyContent="center"&gt;
+                &lt;Stack gap={4} w="full" maxW="md"&gt;
+                    &lt;Image
+                        src="https://user-images.githubusercontent.com/40702606/210880158-e7d698c2-b19a-4057-b415-09f48a746753.png"
+                        boxSize="200px"
+                        alt="Amigoscode Logo"
+                        alignSelf="center"
+                    /&gt;
+                    &lt;Heading fontSize="2xl" mb={15}&gt;Sign in to your account&lt;/Heading&gt;
+                    &lt;LoginForm /&gt;
+                    &lt;Link asChild color="blue.500"&gt;
+                        &lt;RouterLink to="/signup"&gt;Dont have an account? Signup now.&lt;/RouterLink&gt;
+                    &lt;/Link&gt;
+                &lt;/Stack&gt;
+            &lt;/Flex&gt;
+            &lt;AuthHero /&gt;
+        &lt;/Stack&gt;
+    );
+};
+
+export default Login;</code></pre></figure>
+
+<p>The form posts <code>{ username, password }</code>, exactly what Chapter 9's <code>AuthenticationRequest</code> record expects. <code>validateOnMount</code> makes the empty form invalid from the start, so the button begins disabled. The "already logged in?" effect sends a returning user straight to the dashboard. <code>AuthHero</code> is exported because the signup page reuses it.</p>
+
+<p>Now the test. This is the one to read slowly, because it shows the Testing Library way of thinking:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/login/Login.test.jsx (the first four tests; the fifth is your exercise below)</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen, waitFor } from '../../test/renderWithProviders.jsx';
+import { server } from '../../test/server.js';
+import { API } from '../../test/handlers.js';
+import Login from './Login.jsx';
+
+const renderLogin = () =&gt;
+    renderWithProviders(&lt;Login /&gt;, {
+        route: '/',
+        extraRoutes: [{ path: '/dashboard', element: &lt;h1&gt;Dashboard&lt;/h1&gt; }],
+    });
+
+describe('&lt;Login&gt;', () =&gt; {
+    it('renders the form', async () =&gt; {
+        renderLogin();
+        expect(screen.getByRole('heading', { name: /sign in to your account/i })).toBeInTheDocument();
+        expect(screen.getByLabelText('Email')).toBeInTheDocument();
+        expect(screen.getByLabelText('Password')).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: /signup now/i })).toHaveAttribute('href', '/signup');
+    });
+
+    it('keeps the Login button disabled until the form is valid', async () =&gt; {
+        const { user } = renderLogin();
+        const button = screen.getByRole('button', { name: 'Login' });
+
+        // validateOnMount -&gt; empty form is invalid from the start
+        await waitFor(() =&gt; expect(button).toBeDisabled());
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'password');
+
+        await waitFor(() =&gt; expect(button).toBeEnabled());
+    });
+
+    it('shows validation messages after the user leaves a field', async () =&gt; {
+        const { user } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'not-an-email');
+        await user.click(screen.getByLabelText('Password'));   // blur email
+        await user.tab();                                         // blur password
+
+        expect(await screen.findByText('Must be valid email')).toBeInTheDocument();
+        expect(await screen.findByText('Password is required')).toBeInTheDocument();
+    });
+
+    it('logs in and navigates to /dashboard', async () =&gt; {
+        const { user, router } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'password');
+        await user.click(screen.getByRole('button', { name: 'Login' }));
+
+        expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard');
+        expect(localStorage.getItem('access_token')).not.toBeNull();
+    });
+
+    // ...test 5 goes here (exercise)
+});</code></pre></figure>
+
+<h3>render, screen, userEvent, and the three query families</h3>
+<ul>
+<li><b><code>render</code></b> (inside our <code>renderWithProviders</code>) mounts the component into jsdom's <code>document.body</code>.</li>
+<li><b><code>screen</code></b> is "the whole page". Queries on it search everything rendered, including portals like Chakra's toasts and drawers, which live outside the component's own DOM node.</li>
+<li><b><code>user</code></b> (from <code>userEvent.setup()</code>) types and clicks like a person: focus, keydown, input, keyup, blur, in order. The older <code>fireEvent</code> fires one synthetic event and skips the rest, which is how you get tests that pass while the real form is broken. Every <code>user.*</code> call returns a promise, so <code>await</code> it.</li>
+</ul>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Query</th><th>Not found</th><th>Waits?</th><th>Use it when</th></tr></thead>
+<tbody>
+<tr><td><code>getBy…</code></td><td>Throws immediately</td><td>No</td><td>The thing must be there right now (the heading on first render)</td></tr>
+<tr><td><code>queryBy…</code></td><td>Returns <code>null</code></td><td>No</td><td>Asserting something is <em>absent</em>: <code>expect(queryBy…).not.toBeInTheDocument()</code></td></tr>
+<tr><td><code>findBy…</code></td><td>Rejects after a timeout (1 s by default)</td><td>Yes, retries</td><td>It appears after something async: a response, a toast, a navigation</td></tr>
+</tbody></table></div>
+
+<p>And <em>what</em> to query by, in order of preference: <code>ByRole</code> (with an accessible name), <code>ByLabelText</code>, <code>ByText</code>, and only then <code>ByTestId</code>. That order isn't arbitrary: it's how users and assistive tech find things. A test that finds the login button by role and name will fail if the button stops being a button, which is a real bug. A test that finds it by a CSS class fails when someone renames the class, which is noise.</p>
+
+<p><code>waitFor(() =&gt; expect(...))</code> retries the assertion until it passes or times out. Use it for "eventually true" states that aren't an element appearing, like the button becoming enabled after Formik's async validation.</p>
+
+<div class="quiz" data-answer="c"><p class="q">After clicking Login with a wrong password, the API answers 401 and a toast says "Bad credentials". Which assertion is right?</p><div class="opts">
+<button data-k="a" type="button"><code>expect(screen.getByText('Bad credentials')).toBeInTheDocument()</code></button>
+<button data-k="b" type="button"><code>expect(screen.queryByText('Bad credentials')).toBeInTheDocument()</code></button>
+<button data-k="c" type="button"><code>expect(await screen.findByText('Bad credentials')).toBeInTheDocument()</code></button>
+</div><p class="explain">The toast appears only after the request resolves, which is asynchronous. <code>getBy</code> and <code>queryBy</code> look once, right now, and would miss it (one throws, the other returns null and fails the matcher). <code>findBy</code> retries until the text shows up.</p></div>
+
+<div class="exercise"><p class="t">Write the failing-login test</p><p>The repo's <code>Login.test.jsx</code> has a fifth test you haven't seen: a wrong password. Write it yourself before peeking. It must prove three things: the API's 401 message reaches the user, the user stays on <code>/</code>, and nothing is stored. Which kind of test is it, and why can't a unit test with a mocked <code>useAuth</code> prove the same?</p>
+<details><summary>Hint</summary><p>The default handler already answers 401 for any password other than <code>password</code>, but override it with <code>server.use(...)</code> anyway: the test should say what it depends on, not lean on a fixture defined in another file.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-jsx">    it('shows an error toast and stays on the page when the API rejects', async () =&gt; {
+        server.use(
+            http.post(`${API}/api/v1/auth/login`, () =&gt;
+                HttpResponse.json({ message: 'Bad credentials' }, { status: 401 })
+            )
+        );
+        const { user, router } = renderLogin();
+
+        await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+        await user.type(screen.getByLabelText('Password'), 'wrong');
+        await user.click(screen.getByRole('button', { name: 'Login' }));
+
+        expect(await screen.findByText('Bad credentials')).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+});</code></pre>
+<p>That's the repo's test, word for word (and <code>expect(localStorage.getItem('access_token')).toBeNull()</code> is a good line to add). It's an integration-ish component test: the 401 travels through real axios, gets rejected, is caught in <code>LoginForm</code>, turned into text by <code>errorMessage</code>, and rendered by the real toaster. A unit test with a mocked <code>login</code> that rejects would skip axios's error shape entirely, so it would pass even if <code>errorMessage</code> read the wrong field.</p>
+</details></div>
+
+<div class="exercise"><p class="t">MSW overrides for a 500 and a dead server</p><p>Production fails in more ways than "wrong password". Write <code>src/components/login/Login.errors.test.jsx</code> with two tests: (1) the login endpoint answers <code>500</code> with <code>{ message: 'Database is on fire' }</code>: the user sees that message, stays on <code>/</code>, and no token is stored; (2) the server is unreachable: the user still gets a readable toast instead of a crash.</p>
+<details><summary>Hint</summary><p><code>HttpResponse.error()</code> makes MSW simulate a network failure (no response at all), which is what a stopped backend or a CORS block looks like to axios. Then <code>err.response</code> is undefined, which is exactly why <code>errorMessage</code> uses optional chaining. The toast title is <code>err.code</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { server } from '../../test/server.js';
+import { API } from '../../test/handlers.js';
+import Login from './Login.jsx';
+
+const submitLogin = async () =&gt; {
+    const { user, router } = renderWithProviders(&lt;Login /&gt;);
+    await user.type(screen.getByLabelText('Email'), 'jamila@amigoscode.com');
+    await user.type(screen.getByLabelText('Password'), 'password');
+    await user.click(screen.getByRole('button', { name: 'Login' }));
+    return { router };
+};
+
+describe('&lt;Login&gt; when the server misbehaves', () =&gt; {
+    it('shows the server message on a 500', async () =&gt; {
+        server.use(http.post(`${API}/api/v1/auth/login`, () =&gt;
+            HttpResponse.json({ message: 'Database is on fire' }, { status: 500 })));
+        const { router } = await submitLogin();
+        expect(await screen.findByText('Database is on fire')).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+
+    it('shows a readable message when the server is unreachable', async () =&gt; {
+        server.use(http.post(`${API}/api/v1/auth/login`, () =&gt; HttpResponse.error()));
+        await submitLogin();
+        expect(await screen.findByText('Network Error')).toBeInTheDocument();
+        expect(screen.getByText('ERR_NETWORK')).toBeInTheDocument();
+    });
+});</code></pre>
+<p>I ran it on a copy of the finished repo: 2 passed. Axios gives a network failure the message <code>Network Error</code> and the code <code>ERR_NETWORK</code>, and our toast shows both. I also tried the sabotage: change <code>errorMessage</code> to read <code>err.response.data.message</code> without the <code>?.</code> and test 2 fails with <code>TypeError: Cannot read properties of undefined (reading 'data')</code>, no toast at all: the test pins down the exact bug we designed against in step 2. This is why I like error-path tests more than happy-path ones: the happy path gets clicked through by everyone, every day; the 500 path is the one that's broken in production when you find out.</p>
+</details></div>
+
+<h2 id="integration-ish">Why these are "integration-ish component tests", not unit tests</h2>
+
+<p>Look at what actually runs when the login test clicks the button: Formik, Yup, our <code>MyTextInput</code>, Chakra's <code>Field</code> and <code>Button</code>, the real <code>AuthContext</code>, the real <code>client.js</code>, real axios, a real (in-memory) router. The only fake is the network. That's a lot of real code for something called a "component test".</p>
+
+<p>A strict unit test of <code>Login</code> would mock <code>useAuth</code> and <code>useNavigate</code> and assert "<code>login</code> was called with these values, then <code>navigate('/dashboard')</code>". It would be fast and tiny, and it would keep passing if the login endpoint changed, if the token header name changed, or if the context stopped storing the token. All the bugs that actually happen in a frontend live in those seams between pieces.</p>
+
+<p>So we test at the seam users care about, the screen, and fake only the one thing we can't run in a unit test run: the backend. Kent C. Dodds calls this shape the <em>testing trophy</em>: a fat middle of integration tests, a thin layer of unit tests for pure logic, a few end-to-end tests on top. Chapter 3 introduced it; here's what it costs and buys us:</p>
+
+<div class="bars">
+<div class="row"><span>Pure unit (Yup schema)</span><div class="track"><div class="fill" style="width:15%">~1 ms each</div></div></div>
+<div class="row"><span>Component + MSW (Login)</span><div class="track"><div class="fill acc" style="width:45%">~100–600 ms, most confidence per minute</div></div></div>
+<div class="row"><span>Playwright, mocked (Ch 14)</span><div class="track"><div class="fill" style="width:70%">~1–2 s each, real browser</div></div></div>
+<div class="row"><span>Full stack e2e (Ch 20)</span><div class="track"><div class="fill" style="width:95%">many seconds, real everything</div></div></div>
+</div>
+
+<p>We still write true unit tests where the logic is pure: the Yup schema below gets eight of them, no rendering at all. Pure logic deserves pure tests. Wiring deserves integration tests. That's the whole philosophy.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>Testing Library's guiding principle is one sentence from its author, Kent C. Dodds: "The more your tests resemble the way your software is used, the more confidence they can give you." The whole API (no access to component state, queries by role and label) is built to make the right thing the easy thing.</p></div>
+
+<h2 id="layout">Step 8: the dashboard layout and home page</h2>
+
+<p>Every logged-in page shares a sidebar and a header with the account menu. One layout component, <code>SidebarWithHeader</code>, wraps page content as <code>children</code>. Here's its interim form: the final file adds an "Activity" link and a bell icon (Chapter 19) and an "Ask" link (Chapter 22). Everything shown here stays exactly as is.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (for now — Chapters 19 and 22 add Activity, the bell, and Ask)</figcaption>
+<pre><code class="language-jsx">import {
+    Avatar,
+    Box,
+    CloseButton,
+    Drawer,
+    Flex,
+    HStack,
+    Icon,
+    IconButton,
+    Image,
+    Link,
+    Menu,
+    Portal,
+    Text,
+    useDisclosure,
+    VStack,
+} from '@chakra-ui/react';
+import { NavLink, useNavigate } from 'react-router';
+import {
+    FiChevronDown,
+    FiHome,
+    FiMenu,
+    FiSettings,
+    FiUsers
+} from 'react-icons/fi';
+import { useAuth } from "../context/AuthContext.jsx";
+
+const LOGO_URL = 'https://user-images.githubusercontent.com/40702606/210880158-e7d698c2-b19a-4057-b415-09f48a746753.png';
+
+export const LinkItems = [
+    { name: 'Home', route: '/dashboard', icon: FiHome },
+    { name: 'Customers', route: '/dashboard/customers', icon: FiUsers },
+    // Chapter 19: { name: 'Activity', route: '/notifications', icon: FiActivity },
+    // Chapter 22: { name: 'Ask', route: '/ask', icon: FiMessageCircle },
+    { name: 'Settings', route: '/dashboard/settings', icon: FiSettings },
+];
+
+export default function SidebarWithHeader({ children }) {
+    // useDisclosure still exists in v3, but returns `open` (not `isOpen`)
+    const { open, onOpen, onClose, setOpen } = useDisclosure();
+    return (
+        &lt;Box minH="100vh" bg="bg.muted"&gt;
+            &lt;SidebarContent
+                onClose={onClose}
+                display={{ base: 'none', md: 'block' }}
+            /&gt;
+            &lt;Drawer.Root
+                open={open}
+                placement="start"
+                onOpenChange={(e) =&gt; setOpen(e.open)}
+                size="full"
+            &gt;
+                &lt;Portal&gt;
+                    &lt;Drawer.Positioner&gt;
+                        &lt;Drawer.Content&gt;
+                            &lt;SidebarContent onClose={onClose} /&gt;
+                        &lt;/Drawer.Content&gt;
+                    &lt;/Drawer.Positioner&gt;
+                &lt;/Portal&gt;
+            &lt;/Drawer.Root&gt;
+            &lt;MobileNav onOpen={onOpen} /&gt;
+            &lt;Box as="main" ml={{ base: 0, md: 60 }} p="4"&gt;
+                {children}
+            &lt;/Box&gt;
+        &lt;/Box&gt;
+    );
+}
+
+// SidebarContent and NavItem: identical to the final file (shown in full below)
+
+const MobileNav = ({ onOpen, ...rest }) =&gt; {
+    const { logOut, customer } = useAuth();
+    const navigate = useNavigate();
+
+    return (
+        &lt;Flex
+            ml={{ base: 0, md: 60 }}
+            px={{ base: 4, md: 4 }}
+            height="20"
+            alignItems="center"
+            bg="bg.panel"
+            borderBottomWidth="1px"
+            borderBottomColor="border"
+            justifyContent={{ base: 'space-between', md: 'flex-end' }}
+            {...rest}&gt;
+            {/* v2 &lt;IconButton icon={&lt;FiMenu/&gt;}/&gt; -&gt; v3 icon goes in children */}
+            &lt;IconButton
+                display={{ base: 'flex', md: 'none' }}
+                onClick={onOpen}
+                variant="outline"
+                aria-label="open menu"&gt;
+                &lt;FiMenu /&gt;
+            &lt;/IconButton&gt;
+
+            &lt;Text
+                display={{ base: 'flex', md: 'none' }}
+                fontSize="2xl"
+                fontFamily="monospace"
+                fontWeight="bold"&gt;
+                Logo
+            &lt;/Text&gt;
+
+            &lt;HStack gap={{ base: '0', md: '6' }}&gt;
+                {/* Chapter 19 puts a bell IconButton linking to /notifications here */}
+                &lt;Flex alignItems="center"&gt;
+                    &lt;Menu.Root&gt;
+                        &lt;Menu.Trigger
+                            py={2}
+                            transition="all 0.3s"
+                            _focus={{ boxShadow: 'none' }}
+                            aria-label="Account menu"
+                            data-testid="account-menu"&gt;
+                            {/* avatar, email, roles: identical to the final file (below) */}
+                        &lt;/Menu.Trigger&gt;
+                        {/* Portal &gt; Menu.Positioner &gt; Menu.Content with "Sign out": identical to the final file */}
+                    &lt;/Menu.Root&gt;
+                &lt;/Flex&gt;
+            &lt;/HStack&gt;
+        &lt;/Flex&gt;
+    );
+};</code></pre></figure>
+
+<p>Hmm, that's a lot of "identical to the final file". Here are those parts, straight from the repo, so you type each line once. First the sidebar and its links:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (SidebarContent and NavItem — final)</figcaption>
+<pre><code class="language-jsx">    return (
+        &lt;Box
+            as="nav"
+            aria-label="Main navigation"
+            transition="3s ease"
+            bg="bg.panel"
+            borderRightWidth="1px"
+            borderRightColor="border"
+            w={{ base: 'full', md: 60 }}
+            pos="fixed"
+            h="full"
+            {...rest}&gt;
+            &lt;Flex h="20" flexDirection="column" alignItems="center" mx="8" mb={75} mt={2} justifyContent="space-between"&gt;
+                &lt;Text fontSize="2xl" fontFamily="monospace" fontWeight="bold" mb={5}&gt;
+                    Dashboard
+                &lt;/Text&gt;
+                &lt;Image borderRadius="full" boxSize="75px" src={LOGO_URL} alt="Amigoscode" /&gt;
+                &lt;CloseButton display={{ base: 'flex', md: 'none' }} onClick={onClose} /&gt;
+            &lt;/Flex&gt;
+            {LinkItems.map((link) =&gt; (
+                &lt;NavItem key={link.name} route={link.route} icon={link.icon}&gt;
+                    {link.name}
+                &lt;/NavItem&gt;
+            ))}
+        &lt;/Box&gt;
+    );
+};
+
+// Client-side navigation: Chakra &lt;Link asChild&gt; wrapping react-router's &lt;NavLink&gt;
+// (the old code used href= which caused a full page reload on every click).
+const NavItem = ({ icon, route, children, ...rest }) =&gt; {
+    return (
+        &lt;Link asChild textDecoration="none" _focus={{ boxShadow: 'none' }} display="block"&gt;
+            &lt;NavLink to={route} end&gt;
+                {({ isActive }) =&gt; (
+                    &lt;Flex
+                        align="center"
+                        p="4"
+                        mx="4"
+                        borderRadius="lg"
+                        className="group"
+                        cursor="pointer"
+                        bg={isActive ? 'blue.500' : undefined}
+                        color={isActive ? 'white' : undefined}
+                        _hover={{ bg: 'blue.400', color: 'white' }}
+                        {...rest}&gt;
+                        {icon &amp;&amp; (
+                            &lt;Icon mr="4" fontSize="16" _groupHover={{ color: 'white' }} as={icon} /&gt;
+                        )}
+                        {children}
+                    &lt;/Flex&gt;
+                )}
+            &lt;/NavLink&gt;
+        &lt;/Link&gt;
+    );
+};
+</code></pre></figure>
+
+<p>And the account menu inside <code>Menu.Root</code>:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (inside Menu.Root — final)</figcaption>
+<pre><code class="language-jsx">                            py={2}
+                            transition="all 0.3s"
+                            _focus={{ boxShadow: 'none' }}
+                            aria-label="Account menu"
+                            data-testid="account-menu"&gt;
+                            &lt;HStack&gt;
+                                &lt;Avatar.Root size="sm"&gt;
+                                    &lt;Avatar.Fallback name={customer?.username} /&gt;
+                                &lt;/Avatar.Root&gt;
+                                &lt;VStack
+                                    display={{ base: 'none', md: 'flex' }}
+                                    alignItems="flex-start"
+                                    gap="1px"
+                                    ml="2"&gt;
+                                    &lt;Text fontSize="sm"&gt;{customer?.username}&lt;/Text&gt;
+                                    {customer?.roles?.map((role) =&gt; (
+                                        &lt;Text key={role} fontSize="xs" color="fg.muted"&gt;
+                                            {role}
+                                        &lt;/Text&gt;
+                                    ))}
+                                &lt;/VStack&gt;
+                                &lt;Box display={{ base: 'none', md: 'flex' }}&gt;
+                                    &lt;FiChevronDown /&gt;
+                                &lt;/Box&gt;
+                            &lt;/HStack&gt;
+                        &lt;/Menu.Trigger&gt;
+                        &lt;Portal&gt;
+                            &lt;Menu.Positioner&gt;
+                                &lt;Menu.Content&gt;
+                                    &lt;Menu.Item value="profile"&gt;Profile&lt;/Menu.Item&gt;
+                                    &lt;Menu.Item value="settings"&gt;Settings&lt;/Menu.Item&gt;
+                                    &lt;Menu.Item value="billing"&gt;Billing&lt;/Menu.Item&gt;
+                                    &lt;Menu.Separator /&gt;
+                                    &lt;Menu.Item
+                                        value="sign-out"
+                                        onSelect={() =&gt; {
+                                            logOut();
+                                            navigate("/");
+                                        }}&gt;
+                                        Sign out
+                                    &lt;/Menu.Item&gt;
+                                &lt;/Menu.Content&gt;
+                            &lt;/Menu.Positioner&gt;
+                        &lt;/Portal&gt;
+                    &lt;/Menu.Root&gt;
+                &lt;/Flex&gt;</code></pre></figure>
+
+<p>The important line in <code>NavItem</code> is <code>&lt;Link asChild&gt;&lt;NavLink …&gt;</code>. Chakra's <code>Link</code> gives the styling, react-router's <code>NavLink</code> does the navigation, and <code>asChild</code> merges them into one <code>&lt;a&gt;</code>. If you write <code>&lt;Link href="/dashboard/customers"&gt;</code> instead, it works, but every click is a full page reload: the bundle downloads again and React state is gone. <code>NavLink</code>'s render-prop child gets <code>isActive</code>, which highlights the current page; <code>end</code> makes <code>/dashboard</code> not count as active on <code>/dashboard/customers</code>.</p>
+
+<p>The <code>aria-label="Main navigation"</code> and <code>data-testid="account-menu"</code> are for tests: Playwright will find the sidebar by its landmark role and name, and the menu by its id.</p>
+
+<figure class="code"><figcaption>frontend/react/src/Home.jsx</figcaption>
+<pre><code class="language-jsx">import SidebarWithHeader from "./components/shared/SideBar.jsx";
+import { Heading } from "@chakra-ui/react";
+
+const Home = () =&gt; {
+    return (
+        &lt;SidebarWithHeader&gt;
+            &lt;Heading as="h1" fontSize="6xl" lineHeight="1.2"&gt;Dashboard&lt;/Heading&gt;
+        &lt;/SidebarWithHeader&gt;
+    );
+};
+
+export default Home;</code></pre></figure>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>See the "Settings" link? There's no Settings page. Real codebases are full of these: a link added for a demo, a page that never came. Clicking it in the browser shows react-router's default error screen. I've left it exactly as the repo has it, because the mission at the end of this chapter is to fix it, test first.</p></div>
+
+<h2 id="signup">Step 9: the customer form and signup</h2>
+
+<p>The same form serves two places: the public signup page, and the "Create customer" drawer on the dashboard. The schema is exported so we can unit-test it without rendering.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.jsx</figcaption>
+<pre><code class="language-jsx">import { Form, Formik } from 'formik';
+import * as Yup from 'yup';
+import { Button, Stack } from "@chakra-ui/react";
+import { saveCustomer } from "../../services/client.js";
+import { successNotification, errorNotification, errorMessage } from "../../services/notification.js";
+import { MySelect, MyTextInput } from "./FormFields.jsx";
+
+// Exported so the validation rules can be unit-tested without rendering anything.
+export const createCustomerSchema = Yup.object({
+    name: Yup.string()
+        .max(15, 'Must be 15 characters or less')
+        .required('Required'),
+    email: Yup.string()
+        .email('Invalid email address')
+        .required('Required'),
+    age: Yup.number()
+        .min(16, 'Must be at least 16 years of age')
+        .max(100, 'Must be less than 100 years of age')
+        .required('Required'),
+    password: Yup.string()
+        .min(4, 'Must be 4 characters or more')
+        .max(15, 'Must be 15 characters or less')
+        .required('Required'),
+    gender: Yup.string()
+        .oneOf(['MALE', 'FEMALE'], 'Invalid gender')
+        .required('Required'),
+});
+
+const CreateCustomerForm = ({ onSuccess }) =&gt; {
+    return (
+        &lt;Formik
+            initialValues={{
+                name: '',
+                email: '',
+                age: 0,
+                gender: '',
+                password: ''
+            }}
+            validationSchema={createCustomerSchema}
+            onSubmit={(customer, { setSubmitting }) =&gt; {
+                setSubmitting(true);
+                saveCustomer(customer)
+                    .then(res =&gt; {
+                        successNotification(
+                            "Customer saved",
+                            `${customer.name} was successfully saved`
+                        )
+                        onSuccess(res.headers["authorization"]);
+                    }).catch(err =&gt; {
+                        errorNotification(err.code, errorMessage(err))
+                    }).finally(() =&gt; {
+                        setSubmitting(false);
+                    })
+            }}
+        &gt;
+            {({ isValid, isSubmitting }) =&gt; (
+                &lt;Form&gt;
+                    &lt;Stack gap="24px"&gt;
+                        &lt;MyTextInput label="Name" name="name" type="text" placeholder="Jane" /&gt;
+                        &lt;MyTextInput label="Email Address" name="email" type="email" placeholder="jane@formik.com" /&gt;
+                        &lt;MyTextInput label="Age" name="age" type="number" placeholder="20" /&gt;
+                        &lt;MyTextInput label="Password" name="password" type="password" placeholder="pick a secure password" /&gt;
+                        &lt;MySelect label="Gender" name="gender"&gt;
+                            &lt;option value=""&gt;Select gender&lt;/option&gt;
+                            &lt;option value="MALE"&gt;Male&lt;/option&gt;
+                            &lt;option value="FEMALE"&gt;Female&lt;/option&gt;
+                        &lt;/MySelect&gt;
+                        &lt;Button
+                            type="submit"
+                            colorPalette="teal"
+                            disabled={!isValid || isSubmitting}
+                            loading={isSubmitting}
+                        &gt;
+                            Submit
+                        &lt;/Button&gt;
+                    &lt;/Stack&gt;
+                &lt;/Form&gt;
+            )}
+        &lt;/Formik&gt;
+    );
+};
+
+export default CreateCustomerForm;</code></pre></figure>
+
+<p>Be honest about what these rules are: a courtesy for fast feedback. Our backend's <code>CustomerRegistrationRequest</code> is a plain record with no Bean Validation annotations; the server only rejects duplicates (409, Chapter 5). Anyone can call the API without our form, so a 200-character name sails straight through <code>curl</code>. In a real team I'd add <code>@Size</code>/<code>@Email</code>/<code>@Min</code> to the record so both sides agree; for now the form is the only gate, and the tests below are what keep it shut. On success, the backend returns 201 with a JWT in the <code>Authorization</code> header (signup logs you in), and the form hands that token to <code>onSuccess</code>. What to do with it is the caller's business.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen, waitFor } from '../../test/renderWithProviders.jsx';
+import { server } from '../../test/server.js';
+import { API } from '../../test/handlers.js';
+import CreateCustomerForm, { createCustomerSchema } from './CreateCustomerForm.jsx';
+
+const valid = { name: 'Jane', email: 'jane@amigoscode.com', age: 25, password: 'secret', gender: 'FEMALE' };
+
+// Part 1: the Yup schema is plain JS - test it directly, no rendering needed.
+describe('createCustomerSchema (Yup)', () =&gt; {
+    it('accepts a valid customer', async () =&gt; {
+        await expect(createCustomerSchema.validate(valid)).resolves.toEqual(valid);
+    });
+
+    it.each([
+        ['name', '', 'Required'],
+        ['name', 'A very very long name', 'Must be 15 characters or less'],
+        ['email', 'nope', 'Invalid email address'],
+        ['age', 15, 'Must be at least 16 years of age'],
+        ['age', 101, 'Must be less than 100 years of age'],
+        ['password', 'abc', 'Must be 4 characters or more'],
+        ['gender', 'OTHER', 'Invalid gender'],
+    ])('rejects %s=%j with "%s"', async (field, value, message) =&gt; {
+        await expect(
+            createCustomerSchema.validateAt(field, { ...valid, [field]: value })
+        ).rejects.toThrow(message);
+    });
+});
+
+// Part 2: the form wiring - labels, error messages, submit.
+describe('&lt;CreateCustomerForm&gt;', () =&gt; {
+    const fillForm = async (user, values = valid) =&gt; {
+        await user.type(screen.getByLabelText('Name'), values.name);
+        await user.type(screen.getByLabelText('Email Address'), values.email);
+        const age = screen.getByLabelText('Age');
+        await user.clear(age);
+        await user.type(age, String(values.age));
+        await user.type(screen.getByLabelText('Password'), values.password);
+        await user.selectOptions(screen.getByLabelText('Gender'), values.gender);
+    };
+
+    it('shows "Required" errors when submitting an empty form', async () =&gt; {
+        const { user } = renderWithProviders(&lt;CreateCustomerForm onSuccess={vi.fn()} /&gt;);
+
+        await user.click(screen.getByRole('button', { name: 'Submit' }));
+
+        // name, email, password, gender are all required; age=0 fails "min 16"
+        expect(await screen.findAllByText('Required')).toHaveLength(4);
+        expect(screen.getByText('Must be at least 16 years of age')).toBeInTheDocument();
+    });
+
+    it('saves the customer and hands the JWT to onSuccess', async () =&gt; {
+        let posted;
+        server.use(
+            http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+                posted = await request.json();
+                return new HttpResponse(null, { status: 201, headers: { Authorization: 'jwt-from-server' } });
+            })
+        );
+        const onSuccess = vi.fn();
+        const { user } = renderWithProviders(&lt;CreateCustomerForm onSuccess={onSuccess} /&gt;);
+
+        await fillForm(user);
+        await user.click(screen.getByRole('button', { name: 'Submit' }));
+
+        await waitFor(() =&gt; expect(onSuccess).toHaveBeenCalledWith('jwt-from-server'));
+        expect(posted).toEqual(valid);
+        expect(await screen.findByText('Jane was successfully saved')).toBeInTheDocument();
+    });
+
+    it('shows the server error message and does not call onSuccess', async () =&gt; {
+        server.use(
+            http.post(`${API}/api/v1/customers`, () =&gt;
+                HttpResponse.json({ message: 'email already taken' }, { status: 409 })
+            )
+        );
+        const onSuccess = vi.fn();
+        const { user } = renderWithProviders(&lt;CreateCustomerForm onSuccess={onSuccess} /&gt;);
+
+        await fillForm(user);
+        await user.click(screen.getByRole('button', { name: 'Submit' }));
+
+        expect(await screen.findByText('email already taken')).toBeInTheDocument();
+        expect(onSuccess).not.toHaveBeenCalled();
+    });
+});</code></pre></figure>
+
+<p>Two halves, two kinds of test, on purpose:</p>
+<ul>
+<li><b>Part 1 is a true unit test.</b> The schema is plain JavaScript. <code>it.each</code> turns a table into seven tests, and <code>validateAt(field, values)</code> checks one rule in isolation. The test names come from the table (<code>%s</code>, <code>%j</code>), so a failure reads like "rejects age=15 with Must be at least 16 years of age". Microseconds each.</li>
+<li><b>Part 2 tests the wiring</b>: are labels connected, do errors appear, does submit post the right JSON and pass the token up? Note <code>user.clear(age)</code> before typing: the age field starts at <code>0</code>, and typing "25" into it would give "025".</li>
+</ul>
+<p>Why <code>findAllByText('Required')</code> with length 4? Name, email, password and gender are empty; age is <code>0</code>, which fails "min 16" with a different message. The test pins that exact behaviour.</p>
+
+<p>Now the signup page. It's thin, on purpose: render the form, and on success store the token, tell the context, go to the dashboard.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/signup/Signup.jsx</figcaption>
+<pre><code class="language-jsx">import { useAuth } from "../context/AuthContext.jsx";
+import { Link as RouterLink, useNavigate } from "react-router";
+import { useEffect } from "react";
+import { Flex, Heading, Image, Link, Stack } from "@chakra-ui/react";
+import CreateCustomerForm from "../shared/CreateCustomerForm.jsx";
+import { AuthHero } from "../login/Login.jsx";
+
+const Signup = () =&gt; {
+    const { customer, setCustomerFromToken } = useAuth();
+    const navigate = useNavigate();
+
+    useEffect(() =&gt; {
+        if (customer) {
+            navigate("/dashboard", { replace: true });
+        }
+    }, [customer, navigate]);
+
+    return (
+        &lt;Stack minH="100vh" direction={{ base: 'column', md: 'row' }}&gt;
+            &lt;Flex p={8} flex={1} alignItems="center" justifyContent="center"&gt;
+                &lt;Stack gap={4} w="full" maxW="md"&gt;
+                    &lt;Image
+                        src="https://user-images.githubusercontent.com/40702606/210880158-e7d698c2-b19a-4057-b415-09f48a746753.png"
+                        boxSize="200px"
+                        alt="Amigoscode Logo"
+                        alignSelf="center"
+                    /&gt;
+                    &lt;Heading fontSize="2xl" mb={15}&gt;Register for an account&lt;/Heading&gt;
+                    &lt;CreateCustomerForm onSuccess={(token) =&gt; {
+                        localStorage.setItem("access_token", token);
+                        setCustomerFromToken();
+                        navigate("/dashboard");
+                    }} /&gt;
+                    &lt;Link asChild color="blue.500"&gt;
+                        &lt;RouterLink to="/"&gt;Have an account? Login now.&lt;/RouterLink&gt;
+                    &lt;/Link&gt;
+                &lt;/Stack&gt;
+            &lt;/Flex&gt;
+            &lt;AuthHero /&gt;
+        &lt;/Stack&gt;
+    );
+};
+
+export default Signup;</code></pre></figure>
+
+<div class="exercise"><p class="t">One more validation row</p><p>The schema says passwords are at most 15 characters, but the <code>it.each</code> table only tests the minimum. Add a row that proves the maximum.</p>
+<details><summary>Hint</summary><p><code>'a'.repeat(16)</code> is a 16-character string. The message is in the schema.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-javascript">['password', 'a'.repeat(16), 'Must be 15 characters or less'],</code></pre>
+<p>Add it to the table and the suite grows to 12 tests in that file. Boundary values (15 passes, 16 fails) are where off-by-one bugs live; if you have time, add an <code>accepts</code> test with exactly 15 characters too.</p>
+</details></div>
+
+<h2 id="routes-main">Step 10: routes.jsx and main.jsx</h2>
+
+<p>The route table gets its own module so tests can build a memory router from the <em>same</em> table the app uses. If routes lived inside <code>main.jsx</code>, tests would need a copy, and copies drift.</p>
+
+<figure class="code"><figcaption>frontend/react/src/routes.jsx (for now — step 11 adds Customers; Chapter 19 adds /notifications, Chapter 22 /ask)</figcaption>
+<pre><code class="language-jsx">// Route table lives in its own module so tests can build a MemoryRouter from it.
+import Login from "./components/login/Login.jsx";
+import Signup from "./components/signup/Signup.jsx";
+import ProtectedRoute from "./components/shared/ProtectedRoute.jsx";
+import Home from "./Home.jsx";
+
+export const routes = [
+    { path: "/", element: &lt;Login /&gt; },
+    { path: "/signup", element: &lt;Signup /&gt; },
+    { path: "/dashboard", element: &lt;ProtectedRoute&gt;&lt;Home /&gt;&lt;/ProtectedRoute&gt; },
+];</code></pre></figure>
+
+<figure class="code"><figcaption>frontend/react/src/main.jsx (final)</figcaption>
+<pre><code class="language-jsx">import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+// react-router v8: RouterProvider comes from "react-router/dom" (it wires up react-dom's flushSync),
+// everything else from "react-router". The react-router-dom package no longer exists.
+import { createBrowserRouter } from "react-router";
+import { RouterProvider } from "react-router/dom";
+import { Provider } from "./components/ui/provider.jsx";
+import AuthProvider from "./components/context/AuthContext.jsx";
+import { routes } from "./routes.jsx";
+import './index.css'
+
+const router = createBrowserRouter(routes);
+
+createRoot(document.getElementById('root')).render(
+    &lt;StrictMode&gt;
+        &lt;Provider&gt;
+            &lt;AuthProvider&gt;
+                &lt;RouterProvider router={router} /&gt;
+            &lt;/AuthProvider&gt;
+        &lt;/Provider&gt;
+    &lt;/StrictMode&gt;,
+)</code></pre></figure>
+
+<p>The provider order matters. <code>Provider</code> (Chakra) is outermost, so the toaster exists for everything. <code>AuthProvider</code> wraps the router, so every route can call <code>useAuth()</code>. Why not the other way round? Because then the auth context couldn't be used by anything outside the routes, and our tests' <code>renderWithProviders</code> mirrors this order exactly. <code>StrictMode</code> renders components twice in development to flush out impure renders; it does nothing in production.</p>
+
+<div class="callout warn"><p class="t">Gotcha: two RouterProviders</p><p>In react-router 8, <code>RouterProvider</code> for the browser comes from <code>react-router/dom</code>. The plain <code>react-router</code> package also exports one, and it even works, but it's the non-DOM variant that doesn't wire up react-dom's <code>flushSync</code>. Use <code>react-router/dom</code> in the app <em>and</em> in tests, so they behave the same. (And if a tutorial says <code>react-router-dom</code>: that package doesn't exist in v8.)</p></div>
+
+<p>Now we can test signup end to end <em>inside the app</em>: real route table, start at <code>/signup</code>, fill the form, land on the real dashboard.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/signup/Signup.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { routes } from '../../routes.jsx';
+
+describe('&lt;Signup&gt; (full app routes)', () =&gt; {
+    it('registers, stores the token and lands on the dashboard', async () =&gt; {
+        // render the *real* route table, starting at /signup
+        const { user, router } = renderWithProviders(null, { routes, route: '/signup' });
+
+        await user.type(screen.getByLabelText('Name'), 'Jane');
+        await user.type(screen.getByLabelText('Email Address'), 'jane@amigoscode.com');
+        const age = screen.getByLabelText('Age');
+        await user.clear(age);
+        await user.type(age, '25');
+        await user.type(screen.getByLabelText('Password'), 'secret');
+        await user.selectOptions(screen.getByLabelText('Gender'), 'FEMALE');
+        await user.click(screen.getByRole('button', { name: 'Submit' }));
+
+        expect(await screen.findByRole('heading', { name: 'Dashboard', level: 1 })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard');
+        expect(localStorage.getItem('access_token')).toBeTruthy();
+        // the header shows who is logged in (decoded from the JWT)
+        expect(screen.getAllByText('jane@amigoscode.com').length).toBeGreaterThan(0);
+    });
+
+    it('links back to the login page', async () =&gt; {
+        const { user, router } = renderWithProviders(null, { routes, route: '/signup' });
+        await user.click(screen.getByRole('link', { name: /login now/i }));
+        expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+});</code></pre></figure>
+
+<p>This is the widest test in the chapter: route table, signup page, form, client, MSW, token storage, context, protected route, sidebar layout, header decoding the JWT. It's the closest thing to an end-to-end test you can run in jsdom in under a second. Why <code>getAllByText(...).length &gt; 0</code>? The email appears in the header's account menu, and the test only cares that the logged-in user is shown somewhere.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in <code>SideBar.jsx</code> lists its symbols: jump to <code>MobileNav</code> or <code>NavItem</code> without scrolling</li>
+<li><kbd>g</kbd><kbd>r</kbd> on <code>routes</code> in <code>routes.jsx</code> shows every user: <code>main.jsx</code> and the tests, proof there's one table</li>
+<li>In a JSX tag, <kbd>v</kbd><kbd>i</kbd><kbd>t</kbd> selects the tag's inner content and <kbd>d</kbd><kbd>a</kbd><kbd>t</kbd> deletes the whole tag: handy when trimming Chakra trees</li>
+<li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on an unknown component name offers "Add import from @chakra-ui/react"</li>
+</ul></div>
+
+<div class="exercise"><p class="t">Test the sign-out menu</p><p>Nothing tests "Sign out" yet. Write <code>src/components/shared/SideBar.test.jsx</code>: log in as <code>ali@amigoscode.com</code>, render the real routes at <code>/dashboard</code>, check the account menu shows the email, open it, click "Sign out", and assert you're on the login page with no token left.</p>
+<details><summary>Hint</summary><p>The trigger has <code>data-testid="account-menu"</code>. Menu items render in a portal after the click, so find the item with <code>findByRole('menuitem', { name: 'Sign out' })</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-jsx">// src/components/shared/SideBar.test.jsx  (exercise; not in the repo)
+import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { loginAs } from '../../test/jwt.js';
+import { routes } from '../../routes.jsx';
+
+describe('&lt;SidebarWithHeader&gt;', () =&gt; {
+    it('shows who is logged in and signs out from the account menu', async () =&gt; {
+        loginAs({ sub: 'ali@amigoscode.com' });
+        const { user, router } = renderWithProviders(null, { routes, route: '/dashboard' });
+
+        const menu = screen.getByTestId('account-menu');
+        expect(menu).toHaveTextContent('ali@amigoscode.com');
+
+        await user.click(menu);
+        await user.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+
+        expect(await screen.findByRole('heading', { name: /sign in to your account/i })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+});</code></pre>
+<p>I ran it against the finished repo: 1 passed in about 0.4 s. It covers <code>MobileNav</code>'s <code>onSelect</code>, <code>logOut</code>, and the navigation in one go, which is exactly the kind of seam a unit test would miss.</p>
+</details></div>
+
+<h2 id="customers">Step 11: the customer list, cards and drawers</h2>
+
+<p>The <code>Customer</code> page owns the list (server state) and handles the four states every data screen has: loading, error, empty, and data.</p>
+
+<figure class="code"><figcaption>frontend/react/src/Customer.jsx</figcaption>
+<pre><code class="language-jsx">import { Spinner, Text, Wrap, WrapItem } from '@chakra-ui/react';
+import SidebarWithHeader from "./components/shared/SideBar.jsx";
+import { useCallback, useEffect, useState } from 'react';
+import { getCustomers } from "./services/client.js";
+import CardWithImage from "./components/customer/CustomerCard.jsx";
+import CreateCustomerDrawer from "./components/customer/CreateCustomerDrawer.jsx";
+import { errorMessage, errorNotification } from "./services/notification.js";
+
+const Customer = () =&gt; {
+    const [customers, setCustomers] = useState([]);
+    const [loading, setLoading] = useState(false);
+    const [err, setError] = useState("");
+
+    const fetchCustomers = useCallback(() =&gt; {
+        setLoading(true);
+        setError("");
+        getCustomers().then(res =&gt; {
+            setCustomers(res.data);
+        }).catch(err =&gt; {
+            setError(errorMessage(err));
+            errorNotification(err.code, errorMessage(err));
+        }).finally(() =&gt; {
+            setLoading(false);
+        });
+    }, []);
+
+    useEffect(() =&gt; {
+        fetchCustomers();
+    }, [fetchCustomers]);
+
+    if (loading) {
+        return (
+            &lt;SidebarWithHeader&gt;
+                {/* v2 thickness/emptyColor props are gone; use borderWidth + colorPalette */}
+                &lt;Spinner borderWidth="4px" animationDuration="0.65s" color="blue.500" size="xl" /&gt;
+            &lt;/SidebarWithHeader&gt;
+        );
+    }
+
+    if (err) {
+        return (
+            &lt;SidebarWithHeader&gt;
+                &lt;CreateCustomerDrawer fetchCustomers={fetchCustomers} /&gt;
+                &lt;Text mt={5}&gt;Ooops there was an error&lt;/Text&gt;
+            &lt;/SidebarWithHeader&gt;
+        );
+    }
+
+    if (customers.length &lt;= 0) {
+        return (
+            &lt;SidebarWithHeader&gt;
+                &lt;CreateCustomerDrawer fetchCustomers={fetchCustomers} /&gt;
+                &lt;Text mt={5}&gt;No customers available&lt;/Text&gt;
+            &lt;/SidebarWithHeader&gt;
+        );
+    }
+
+    return (
+        &lt;SidebarWithHeader&gt;
+            &lt;CreateCustomerDrawer fetchCustomers={fetchCustomers} /&gt;
+            &lt;Wrap justify="center" gap="30px"&gt;
+                {customers.map((customer) =&gt; (
+                    &lt;WrapItem key={customer.id}&gt;
+                        &lt;CardWithImage {...customer} fetchCustomers={fetchCustomers} /&gt;
+                    &lt;/WrapItem&gt;
+                ))}
+            &lt;/Wrap&gt;
+        &lt;/SidebarWithHeader&gt;
+    );
+};
+
+export default Customer;</code></pre></figure>
+
+<p><code>fetchCustomers</code> is wrapped in <code>useCallback</code> with no dependencies, so it's the same function on every render. That matters twice: the <code>useEffect</code> depends on it (a new function each render would refetch forever), and it's passed down to every card. <code>key={customer.id}</code>, never the array index: with index keys, deleting the first card makes React reuse the first card's DOM and state for the second customer, and you get open dialogs attached to the wrong person.</p>
+
+<p>Now the drawer that creates a customer. It reuses <code>CreateCustomerForm</code>, and on success refreshes the list and closes itself. It's a <em>controlled</em> drawer: we own <code>open</code> in state so we can close it from code.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/customer/CreateCustomerDrawer.jsx</figcaption>
+<pre><code class="language-jsx">// Chakra v3 Drawer is a compound component built on Ark UI / Zag state machines:
+//   v2: &lt;Drawer isOpen onClose&gt;&lt;DrawerOverlay/&gt;&lt;DrawerContent&gt;...&lt;/DrawerContent&gt;&lt;/Drawer&gt;
+//   v3: &lt;Drawer.Root open onOpenChange&gt;&lt;Drawer.Trigger/&gt;&lt;Portal&gt;&lt;Drawer.Backdrop/&gt;
+//         &lt;Drawer.Positioner&gt;&lt;Drawer.Content&gt;...&lt;/Drawer.Content&gt;&lt;/Drawer.Positioner&gt;&lt;/Portal&gt;&lt;/Drawer.Root&gt;
+import { useState } from "react";
+import { Button, CloseButton, Drawer, Portal } from "@chakra-ui/react";
+import { FiPlus, FiX } from "react-icons/fi";
+import CreateCustomerForm from "../shared/CreateCustomerForm.jsx";
+
+const CreateCustomerDrawer = ({ fetchCustomers }) =&gt; {
+    const [open, setOpen] = useState(false);
+
+    return (
+        &lt;Drawer.Root open={open} onOpenChange={(e) =&gt; setOpen(e.open)} size="xl"&gt;
+            &lt;Drawer.Trigger asChild&gt;
+                &lt;Button colorPalette="teal"&gt;
+                    &lt;FiPlus /&gt; Create customer
+                &lt;/Button&gt;
+            &lt;/Drawer.Trigger&gt;
+            &lt;Portal&gt;
+                &lt;Drawer.Backdrop /&gt;
+                &lt;Drawer.Positioner&gt;
+                    &lt;Drawer.Content&gt;
+                        &lt;Drawer.Header&gt;
+                            &lt;Drawer.Title&gt;Create new customer&lt;/Drawer.Title&gt;
+                        &lt;/Drawer.Header&gt;
+                        &lt;Drawer.Body&gt;
+                            &lt;CreateCustomerForm
+                                onSuccess={() =&gt; {
+                                    fetchCustomers();
+                                    setOpen(false);
+                                }}
+                            /&gt;
+                        &lt;/Drawer.Body&gt;
+                        &lt;Drawer.Footer&gt;
+                            &lt;Drawer.ActionTrigger asChild&gt;
+                                &lt;Button colorPalette="teal" variant="outline"&gt;
+                                    &lt;FiX /&gt; Close
+                                &lt;/Button&gt;
+                            &lt;/Drawer.ActionTrigger&gt;
+                        &lt;/Drawer.Footer&gt;
+                        &lt;Drawer.CloseTrigger asChild&gt;
+                            &lt;CloseButton size="sm" /&gt;
+                        &lt;/Drawer.CloseTrigger&gt;
+                    &lt;/Drawer.Content&gt;
+                &lt;/Drawer.Positioner&gt;
+            &lt;/Portal&gt;
+        &lt;/Drawer.Root&gt;
+    );
+};
+
+export default CreateCustomerDrawer;</code></pre></figure>
+
+<div class="callout warn"><p class="t">Gotcha: the drawer that renders in the page</p><p>Forget <code>Portal</code> or <code>Drawer.Positioner</code> and the drawer renders inline, in the middle of your page, looking broken. Chakra v3's overlays are compound components: Root (state), Trigger, Portal, Backdrop, Positioner (placement), Content. All of them, in that order. And <code>onOpenChange</code> receives <code>{ open }</code>, an object, not a boolean.</p></div>
+
+<p>The card shows one customer, with the avatar loaded from our S3-backed endpoint, an update drawer, and a delete button guarded by a confirmation dialog.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/customer/CustomerCard.jsx</figcaption>
+<pre><code class="language-jsx">import {
+    Avatar,
+    Box,
+    Button,
+    Center,
+    Dialog,
+    Flex,
+    Heading,
+    Image,
+    Portal,
+    Stack,
+    Tag,
+    Text,
+} from '@chakra-ui/react';
+import { useState } from 'react';
+import { customerProfilePictureUrl, deleteCustomer } from "../../services/client.js";
+import { errorMessage, errorNotification, successNotification } from "../../services/notification.js";
+import UpdateCustomerDrawer from "./UpdateCustomerDrawer.jsx";
+
+export default function CardWithImage({ id, name, email, age, gender, fetchCustomers }) {
+    const [confirmOpen, setConfirmOpen] = useState(false);
+    const [deleting, setDeleting] = useState(false);
+
+    const handleDelete = () =&gt; {
+        setDeleting(true);
+        deleteCustomer(id)
+            .then(() =&gt; {
+                successNotification('Customer deleted', `${name} was successfully deleted`);
+                fetchCustomers();
+            })
+            .catch(err =&gt; {
+                errorNotification(err.code, errorMessage(err));
+            })
+            .finally(() =&gt; {
+                setDeleting(false);
+                setConfirmOpen(false);
+            });
+    };
+
+    return (
+        &lt;Center py={6}&gt;
+            &lt;Box
+                data-testid="customer-card"
+                maxW="300px"
+                minW="300px"
+                w="full"
+                m={2}
+                // v2 useColorModeValue('white','gray.800') -&gt; v3 semantic token
+                bg="bg.panel"
+                boxShadow="lg"
+                rounded="md"
+                overflow="hidden"&gt;
+                &lt;Image
+                    h="120px"
+                    w="full"
+                    alt=""
+                    src="https://images.unsplash.com/photo-1612865547334-09cb8cb455da?ixid=MXwxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHw%3D&amp;ixlib=rb-1.2.1&amp;auto=format&amp;fit=crop&amp;w=634&amp;q=80"
+                    objectFit="cover"
+                /&gt;
+                &lt;Flex justify="center" mt={-12}&gt;
+                    {/* v2 &lt;Avatar src name/&gt; -&gt; v3 Avatar.Root + Image + Fallback */}
+                    &lt;Avatar.Root size="2xl" css={{ border: '2px solid white' }}&gt;
+                        &lt;Avatar.Fallback name={name} /&gt;
+                        &lt;Avatar.Image src={customerProfilePictureUrl(id)} alt={`${name} avatar`} /&gt;
+                    &lt;/Avatar.Root&gt;
+                &lt;/Flex&gt;
+
+                &lt;Box p={6}&gt;
+                    &lt;Stack gap={2} align="center" mb={5}&gt;
+                        &lt;Tag.Root borderRadius="full"&gt;
+                            &lt;Tag.Label&gt;{id}&lt;/Tag.Label&gt;
+                        &lt;/Tag.Root&gt;
+                        &lt;Heading fontSize="2xl" fontWeight={500} fontFamily="body"&gt;
+                            {name}
+                        &lt;/Heading&gt;
+                        &lt;Text color="fg.muted"&gt;{email}&lt;/Text&gt;
+                        &lt;Text color="fg.muted"&gt;Age {age} | {gender}&lt;/Text&gt;
+                    &lt;/Stack&gt;
+                &lt;/Box&gt;
+                &lt;Stack direction="row" justify="center" gap={6} p={4}&gt;
+                    &lt;UpdateCustomerDrawer
+                        initialValues={{ name, email, age }}
+                        customerId={id}
+                        fetchCustomers={fetchCustomers}
+                    /&gt;
+                    {/* v2 AlertDialog -&gt; v3 Dialog with role="alertdialog" */}
+                    &lt;Dialog.Root
+                        role="alertdialog"
+                        open={confirmOpen}
+                        onOpenChange={(e) =&gt; setConfirmOpen(e.open)}
+                    &gt;
+                        &lt;Dialog.Trigger asChild&gt;
+                            &lt;Button
+                                bg="red.400"
+                                color="white"
+                                rounded="full"
+                                _hover={{ transform: 'translateY(-2px)', boxShadow: 'lg' }}
+                            &gt;
+                                Delete
+                            &lt;/Button&gt;
+                        &lt;/Dialog.Trigger&gt;
+                        &lt;Portal&gt;
+                            &lt;Dialog.Backdrop /&gt;
+                            &lt;Dialog.Positioner&gt;
+                                &lt;Dialog.Content&gt;
+                                    &lt;Dialog.Header&gt;
+                                        &lt;Dialog.Title&gt;Delete Customer&lt;/Dialog.Title&gt;
+                                    &lt;/Dialog.Header&gt;
+                                    &lt;Dialog.Body&gt;
+                                        Are you sure you want to delete {name}? You can't undo this action afterwards.
+                                    &lt;/Dialog.Body&gt;
+                                    &lt;Dialog.Footer&gt;
+                                        &lt;Dialog.ActionTrigger asChild&gt;
+                                            &lt;Button variant="outline"&gt;Cancel&lt;/Button&gt;
+                                        &lt;/Dialog.ActionTrigger&gt;
+                                        &lt;Button colorPalette="red" loading={deleting} onClick={handleDelete}&gt;
+                                            Delete
+                                        &lt;/Button&gt;
+                                    &lt;/Dialog.Footer&gt;
+                                &lt;/Dialog.Content&gt;
+                            &lt;/Dialog.Positioner&gt;
+                        &lt;/Portal&gt;
+                    &lt;/Dialog.Root&gt;
+                &lt;/Stack&gt;
+            &lt;/Box&gt;
+        &lt;/Center&gt;
+    );
+}</code></pre></figure>
+
+<p>Two things. <code>Avatar.Image</code> loads <code>GET /api/v1/customers/{id}/profile-image</code>, which streams the object from S3 (Chapter 10). If the customer has no picture, the backend answers 404, the image fails, and <code>Avatar.Fallback</code> shows their initials. No special-case code needed. And the delete confirmation is a <code>Dialog</code> with <code>role="alertdialog"</code>: semantically "this interrupts you and needs an answer", and it's also how the test finds it.</p>
+
+<h3>The update drawer and the profile picture upload</h3>
+
+<p>The update drawer is <em>uncontrolled</em>: <code>Drawer.Root</code> manages its own open state, and the triggers open and close it. We don't need to close it from code, so we don't own the state. Less state, fewer bugs.</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/customer/UpdateCustomerDrawer.jsx</figcaption>
+<pre><code class="language-jsx">import { Button, CloseButton, Drawer, Portal } from "@chakra-ui/react";
+import { FiX } from "react-icons/fi";
+import UpdateCustomerForm from "./UpdateCustomerForm.jsx";
+
+// Uncontrolled variant: Drawer.Root manages its own open state;
+// Drawer.Trigger opens it and Drawer.ActionTrigger / CloseTrigger close it.
+const UpdateCustomerDrawer = ({ fetchCustomers, initialValues, customerId }) =&gt; {
+    return (
+        &lt;Drawer.Root size="xl"&gt;
+            &lt;Drawer.Trigger asChild&gt;
+                &lt;Button
+                    bg="gray.200"
+                    color="black"
+                    rounded="full"
+                    _hover={{ transform: 'translateY(-2px)', boxShadow: 'lg' }}
+                &gt;
+                    Update
+                &lt;/Button&gt;
+            &lt;/Drawer.Trigger&gt;
+            &lt;Portal&gt;
+                &lt;Drawer.Backdrop /&gt;
+                &lt;Drawer.Positioner&gt;
+                    &lt;Drawer.Content&gt;
+                        &lt;Drawer.Header&gt;
+                            &lt;Drawer.Title&gt;Update customer&lt;/Drawer.Title&gt;
+                        &lt;/Drawer.Header&gt;
+                        &lt;Drawer.Body&gt;
+                            &lt;UpdateCustomerForm
+                                fetchCustomers={fetchCustomers}
+                                initialValues={initialValues}
+                                customerId={customerId}
+                            /&gt;
+                        &lt;/Drawer.Body&gt;
+                        &lt;Drawer.Footer&gt;
+                            &lt;Drawer.ActionTrigger asChild&gt;
+                                &lt;Button colorPalette="teal" variant="outline"&gt;
+                                    &lt;FiX /&gt; Close
+                                &lt;/Button&gt;
+                            &lt;/Drawer.ActionTrigger&gt;
+                        &lt;/Drawer.Footer&gt;
+                        &lt;Drawer.CloseTrigger asChild&gt;
+                            &lt;CloseButton size="sm" /&gt;
+                        &lt;/Drawer.CloseTrigger&gt;
+                    &lt;/Drawer.Content&gt;
+                &lt;/Drawer.Positioner&gt;
+            &lt;/Portal&gt;
+        &lt;/Drawer.Root&gt;
+    );
+};
+
+export default UpdateCustomerDrawer;</code></pre></figure>
+
+<figure class="code"><figcaption>frontend/react/src/components/customer/UpdateCustomerForm.jsx</figcaption>
+<pre><code class="language-jsx">import { Form, Formik } from 'formik';
+import * as Yup from 'yup';
+import { Box, Button, Image, Stack, Text, VStack } from "@chakra-ui/react";
+import { customerProfilePictureUrl, updateCustomer, uploadCustomerProfilePicture } from "../../services/client.js";
+import { errorNotification, errorMessage, successNotification } from "../../services/notification.js";
+import { useCallback } from "react";
+import { useDropzone } from "react-dropzone";
+import { MyTextInput } from "../shared/FormFields.jsx";
+
+const MyDropzone = ({ customerId, fetchCustomers }) =&gt; {
+    const onDrop = useCallback(acceptedFiles =&gt; {
+        const formData = new FormData();
+        formData.append("file", acceptedFiles[0])
+
+        uploadCustomerProfilePicture(customerId, formData)
+            .then(() =&gt; {
+                successNotification("Success", "Profile picture uploaded")
+                fetchCustomers()
+            }).catch(() =&gt; {
+                errorNotification("Error", "Profile picture failed upload")
+            })
+    }, [customerId, fetchCustomers])
+
+    const { getRootProps, getInputProps, isDragActive } = useDropzone({
+        onDrop,
+        accept: { 'image/*': [] },
+        multiple: false,
+    })
+
+    return (
+        &lt;Box {...getRootProps()}
+             w="100%"
+             textAlign="center"
+             borderWidth="2px"
+             borderStyle="dashed"
+             borderColor="border"
+             rounded="md"
+             p={6}
+             cursor="pointer"
+             data-testid="profile-dropzone"&gt;
+            &lt;input {...getInputProps()} /&gt;
+            &lt;Text&gt;
+                {isDragActive
+                    ? "Drop the picture here ..."
+                    : "Drag 'n' drop picture here, or click to select picture"}
+            &lt;/Text&gt;
+        &lt;/Box&gt;
+    )
+}
+
+const UpdateCustomerForm = ({ fetchCustomers, initialValues, customerId }) =&gt; {
+    return (
+        &lt;&gt;
+            &lt;VStack gap="5" mb="5"&gt;
+                &lt;Image
+                    borderRadius="full"
+                    boxSize="150px"
+                    objectFit="cover"
+                    alt="Profile picture"
+                    src={customerProfilePictureUrl(customerId)}
+                /&gt;
+                &lt;MyDropzone customerId={customerId} fetchCustomers={fetchCustomers} /&gt;
+            &lt;/VStack&gt;
+            &lt;Formik
+                initialValues={initialValues}
+                validationSchema={Yup.object({
+                    name: Yup.string()
+                        .max(15, 'Must be 15 characters or less')
+                        .required('Required'),
+                    email: Yup.string()
+                        .email('Invalid email address')
+                        .required('Required'),
+                    age: Yup.number()
+                        .min(16, 'Must be at least 16 years of age')
+                        .max(100, 'Must be less than 100 years of age')
+                        .required('Required'),
+                })}
+                onSubmit={(updatedCustomer, { setSubmitting }) =&gt; {
+                    setSubmitting(true);
+                    updateCustomer(customerId, updatedCustomer)
+                        .then(() =&gt; {
+                            successNotification(
+                                "Customer updated",
+                                `${updatedCustomer.name} was successfully updated`
+                            )
+                            fetchCustomers();
+                        }).catch(err =&gt; {
+                            errorNotification(err.code, errorMessage(err))
+                        }).finally(() =&gt; {
+                            setSubmitting(false);
+                        })
+                }}
+            &gt;
+                {({ isValid, isSubmitting, dirty }) =&gt; (
+                    &lt;Form&gt;
+                        &lt;Stack gap="24px"&gt;
+                            &lt;MyTextInput label="Name" name="name" type="text" placeholder="Jane" /&gt;
+                            &lt;MyTextInput label="Email Address" name="email" type="email" placeholder="jane@formik.com" /&gt;
+                            &lt;MyTextInput label="Age" name="age" type="number" placeholder="20" /&gt;
+                            &lt;Button
+                                type="submit"
+                                colorPalette="teal"
+                                disabled={!(isValid &amp;&amp; dirty) || isSubmitting}
+                                loading={isSubmitting}
+                            &gt;
+                                Submit
+                            &lt;/Button&gt;
+                        &lt;/Stack&gt;
+                    &lt;/Form&gt;
+                )}
+            &lt;/Formik&gt;
+        &lt;/&gt;
+    );
+};
+
+export default UpdateCustomerForm;</code></pre></figure>
+
+<p>The upload path, end to end: the dropzone hands us a <code>File</code>; we put it in a <code>FormData</code> under the key <code>file</code>, which must match the backend's <code>@RequestParam("file") MultipartFile</code> from Chapter 10; <code>uploadCustomerProfilePicture</code> posts it with the token; Spring streams it into S3 under <code>profile-images/{customerId}/{imageId}</code>; we refresh the list. <code>accept: { 'image/*': [] }</code> filters the file picker, and <code>multiple: false</code> keeps it to one picture. The submit button needs <code>isValid &amp;&amp; dirty</code>: no point sending an update that changes nothing.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>After an upload we call <code>fetchCustomers()</code>, but the avatar URL is the same string as before, so the browser may happily show the cached old picture. If that bites you, add a cache-buster (<code>?v=</code> plus the customer's <code>profileImageId</code> from the API) to the URL. Small thing, and exactly the kind of bug users report as "upload doesn't work".</p></div>
+
+<p>Now let the Customer page actually be reachable. One line in the route table:</p>
+
+<figure class="code"><figcaption>frontend/react/src/routes.jsx (add the import and the route)</figcaption>
+<pre><code class="language-jsx">import Customer from "./Customer.jsx";
+// ...
+    { path: "/dashboard/customers", element: &lt;ProtectedRoute&gt;&lt;Customer /&gt;&lt;/ProtectedRoute&gt; },</code></pre></figure>
+
+<p>And the card's test. It's the best example of per-test MSW overrides in the chapter:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/customer/CustomerCard.test.jsx</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it, vi } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderWithProviders, screen, waitFor, within } from '../../test/renderWithProviders.jsx';
+import { server } from '../../test/server.js';
+import { API } from '../../test/handlers.js';
+import CustomerCard from './CustomerCard.jsx';
+
+const jamila = { id: 1, name: 'Jamila', email: 'jamila@amigoscode.com', age: 22, gender: 'FEMALE' };
+
+const renderCard = (props = {}) =&gt; {
+    const fetchCustomers = vi.fn();
+    const utils = renderWithProviders(&lt;CustomerCard {...jamila} fetchCustomers={fetchCustomers} {...props} /&gt;);
+    return { ...utils, fetchCustomers };
+};
+
+describe('&lt;CustomerCard&gt;', () =&gt; {
+    it('renders the customer details', () =&gt; {
+        renderCard();
+        const card = screen.getByTestId('customer-card');
+        expect(within(card).getByRole('heading', { name: 'Jamila' })).toBeInTheDocument();
+        expect(within(card).getByText('jamila@amigoscode.com')).toBeInTheDocument();
+        expect(within(card).getByText('Age 22 | FEMALE')).toBeInTheDocument();
+        expect(within(card).getByText('1')).toBeInTheDocument();
+    });
+
+    it('asks for confirmation and can be cancelled', async () =&gt; {
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+
+        const dialog = await screen.findByRole('alertdialog');
+        expect(within(dialog).getByText(/are you sure you want to delete jamila/i)).toBeInTheDocument();
+
+        await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+        await waitFor(() =&gt; expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+        expect(fetchCustomers).not.toHaveBeenCalled();
+    });
+
+    it('deletes the customer after confirming, then refreshes the list', async () =&gt; {
+        let deletedId;
+        server.use(
+            http.delete(`${API}/api/v1/customers/:id`, ({ params }) =&gt; {
+                deletedId = params.id;
+                return new HttpResponse(null, { status: 204 });
+            })
+        );
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        const dialog = await screen.findByRole('alertdialog');
+        await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+        await waitFor(() =&gt; expect(fetchCustomers).toHaveBeenCalledTimes(1));
+        expect(deletedId).toBe('1');
+        expect(await screen.findByText('Jamila was successfully deleted')).toBeInTheDocument();
+        await waitFor(() =&gt; expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    });
+
+    it('shows an error toast when the delete fails', async () =&gt; {
+        server.use(
+            http.delete(`${API}/api/v1/customers/:id`, () =&gt;
+                HttpResponse.json({ message: 'customer with id [1] not found' }, { status: 404 })
+            )
+        );
+        const { user, fetchCustomers } = renderCard();
+
+        await user.click(screen.getByRole('button', { name: 'Delete' }));
+        const dialog = await screen.findByRole('alertdialog');
+        await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+        expect(await screen.findByText('customer with id [1] not found')).toBeInTheDocument();
+        expect(fetchCustomers).not.toHaveBeenCalled();
+    });
+
+    it('opens the update drawer with the current values', async () =&gt; {
+        const { user } = renderCard();
+        await user.click(screen.getByRole('button', { name: 'Update' }));
+
+        const drawer = await screen.findByRole('dialog');
+        expect(within(drawer).getByText('Update customer')).toBeInTheDocument();
+        expect(within(drawer).getByLabelText('Name')).toHaveValue('Jamila');
+        expect(within(drawer).getByLabelText('Age')).toHaveValue(22);
+    });
+});</code></pre></figure>
+
+<ul>
+<li><b><code>vi.fn()</code> as <code>fetchCustomers</code></b>: a spy. The card's contract with its parent is "call this after a successful change". We check it was called once after the delete, and <em>not</em> called after a cancel or a failure. That's testing the interface between components, not their internals.</li>
+<li><b>Two buttons named "Delete"</b>: one on the card, one in the dialog. <code>within(dialog)</code> scopes the second query to the dialog so we click the right one.</li>
+<li><b>The 404 override</b> returns the same JSON shape our Spring <code>DefaultExceptionHandler</code> produces (its <code>ApiError</code> carries a <code>message</code>), and the test asserts the user sees the server's message in a toast. That's the whole error path, from status code to pixels.</li>
+<li><b><code>toHaveValue(22)</code></b> is a number because the age input is <code>type="number"</code>. jest-dom matches what the DOM reports.</li>
+</ul>
+
+<div class="quiz" data-answer="b"><p class="q">Why does the card receive <code>fetchCustomers</code> as a prop instead of removing itself from the list after a delete?</p><div class="opts">
+<button data-k="a" type="button">Cards can't change state in React</button>
+<button data-k="b" type="button">The list is server state owned by the page; refetching keeps it truthful even if the delete had side effects or someone else changed data</button>
+<button data-k="c" type="button">Because <code>useCallback</code> requires it</button>
+</div><p class="explain">The page owns the list. Asking the server again after a change is the simplest way to stay consistent with the database. Optimistic updates (remove first, roll back on error) are faster-feeling but more code; for an admin screen, refetching is the honest default.</p></div>
+
+<h2 id="run-it">Step 12: run the whole suite, then the real thing</h2>
+
+<div class="checkpoint"><p class="t">Checkpoint: 7 files, 41 tests</p><p>These are the test files we wrote in this chapter. Run them together:</p>
+<figure class="code"><figcaption>Terminal (in frontend/react)</figcaption>
+<pre><code class="language-bash">$ npm run test:run
+
+ RUN  v5.1.2 .../full-stack-professional/frontend/react
+
+ Test Files  7 passed (7)
+      Tests  41 passed (41)</code></pre></figure>
+<p>That's the number I got running exactly these seven files (<code>npx vitest run src/services/client.test.js src/components/context src/components/shared src/components/login src/components/signup src/components/customer</code> on the finished repo also gives 7 files and 41 tests). On the finished repo, plain <code>npm run test:run</code> says <b>12 files, 71 tests</b>: Chapters 19 and 22 add the Activity and Ask pages with five more files. You'll also see some stderr: <code>An update to Toaster inside a test was not wrapped in act(...)</code> and the ProtectedRoute warning from step 6. They don't fail anything; Chapter 14 explains where they come from.</p></div>
+
+<p>Now with the real backend. Start the API and Postgres from Chapter 12's compose file, then the dev server:</p>
+
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d db amigoscode-api     # API on host port 8088 here (8080 was busy on my machine)
+cd frontend/react
+nvm use                                    # reads .nvmrc -&gt; Node 24
+VITE_API_BASE_URL=http://localhost:8088 npm run dev   # or edit .env
+# open http://localhost:5173</code></pre></figure>
+
+<p>Sign up a customer, land on the dashboard, open Customers, create one more from the drawer, update someone's age, drop a picture on the dropzone, delete someone. If anything fails with "Network Error", open DevTools, Network tab, and look for a red <code>OPTIONS</code> request: that's CORS, and the fix is on the backend (allowed origins and exposed headers), never in the React code.</p>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>An environment variable on the command line beats the <code>.env</code> file, so <code>VITE_API_BASE_URL=http://localhost:8088 npm run dev</code> points the app at another API without editing anything. Vite also loads <code>.env.local</code> (git-ignored by the <code>*.local</code> convention) if you want a personal override that sticks.</p></div>
+
+<div class="callout vim"><p class="t">In nvim: dev server beside the code</p><ul>
+<li><kbd>Space</kbd><kbd>|</kbd> splits vertically; in the new window <code>:term</code>, <kbd>i</kbd>, then <code>npm run dev</code></li>
+<li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> hop between code and the Vite log; every <code>:w</code> hot-reloads the browser</li>
+<li>In the terminal, <kbd>Esc</kbd><kbd>Esc</kbd> leaves insert mode so you can <code>/error</code> through the scrollback</li>
+<li><kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs every test file through neotest while the dev server keeps running</li>
+</ul></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>"Vite" is French for "quick", and it's pronounced "veet", like "street" without the "str". Evan You, who also created Vue, built it in 2020 because waiting for bundlers on every save had become absurd. Vite 8 replaced its two-bundler setup with Rolldown, a Rust bundler, which is why our production build takes about a second.</p></div>
+
+<div class="quiz" data-answer="a"><p class="q">You move the JWT from <code>localStorage</code> to an HttpOnly cookie. Which risk does that actually reduce?</p><div class="opts">
+<button data-k="a" type="button">A malicious script injected into the page (XSS) reading and exfiltrating the token</button>
+<button data-k="b" type="button">Cross-site request forgery (CSRF)</button>
+<button data-k="c" type="button">The token expiring</button>
+</div><p class="explain">HttpOnly cookies are invisible to JavaScript, so injected scripts can't read them. But cookies are sent automatically, which <em>adds</em> CSRF risk you then have to handle. A Bearer token in a header is immune to CSRF and exposed to XSS. Every choice moves the risk somewhere; pick knowingly.</p></div>
+
+<h2 id="mission">Mission: a real Settings page</h2>
+
+<div class="mission"><p class="t">Make the dead link live, test first</p>
+<p>The sidebar links to <code>/dashboard/settings</code>, and there's no such route. Write the tests first: (1) a logged-in user clicks "Settings" in the main navigation and sees a "Settings" heading plus "Signed in as &lt;their email&gt;", with the URL at <code>/dashboard/settings</code>; (2) an anonymous visitor to <code>/dashboard/settings</code> lands on the login page. Watch them fail. Then build <code>src/Settings.jsx</code> with the sidebar layout, add a protected route, and watch them pass. Run the whole suite at the end: nothing else should change.</p>
+<details><summary>Hint</summary><p>Use <code>renderWithProviders(null, { routes, route: '/dashboard' })</code> like the Signup test. The sidebar renders a <code>nav</code> named "Main navigation"; query the link inside it with <code>within</code>. The page reads the user with <code>useAuth()</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-jsx">// src/Settings.test.jsx  (mission; not in the repo)
+import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen, within } from './test/renderWithProviders.jsx';
+import { loginAs } from './test/jwt.js';
+import { routes } from './routes.jsx';
+
+describe('Settings page', () =&gt; {
+    it('is reachable from the sidebar and shows the signed-in user', async () =&gt; {
+        loginAs({ sub: 'jamila@amigoscode.com' });
+        const { user, router } = renderWithProviders(null, { routes, route: '/dashboard' });
+
+        const nav = screen.getAllByRole('navigation', { name: 'Main navigation' })[0];
+        await user.click(within(nav).getByRole('link', { name: 'Settings' }));
+
+        expect(await screen.findByRole('heading', { name: 'Settings', level: 1 })).toBeInTheDocument();
+        expect(screen.getByText('Signed in as jamila@amigoscode.com')).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/dashboard/settings');
+    });
+
+    it('is protected', async () =&gt; {
+        const { router } = renderWithProviders(null, { routes, route: '/dashboard/settings' });
+        expect(await screen.findByRole('heading', { name: /sign in to your account/i })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+    });
+});</code></pre>
+<pre><code class="language-jsx">// src/Settings.jsx  (mission; not in the repo)
+import { Heading, Text } from "@chakra-ui/react";
+import SidebarWithHeader from "./components/shared/SideBar.jsx";
+import { useAuth } from "./components/context/AuthContext.jsx";
+
+const Settings = () =&gt; {
+    const { customer } = useAuth();
+    return (
+        &lt;SidebarWithHeader&gt;
+            &lt;Heading as="h1" size="2xl"&gt;Settings&lt;/Heading&gt;
+            &lt;Text color="fg.muted"&gt;Signed in as {customer?.username}&lt;/Text&gt;
+        &lt;/SidebarWithHeader&gt;
+    );
+};
+
+export default Settings;</code></pre>
+<pre><code class="language-jsx">// src/routes.jsx: add
+import Settings from "./Settings.jsx";
+// ...
+    { path: "/dashboard/settings", element: &lt;ProtectedRoute&gt;&lt;Settings /&gt;&lt;/ProtectedRoute&gt; },</code></pre>
+<p>I ran this on a copy of the finished repo: both tests fail before the route exists (the first because the link leads nowhere renderable, the second because there's no protected route to redirect from) and pass after, 2 passed. Why <code>getAllByRole(...)[0]</code>? The mobile drawer can render a second "Main navigation"; taking the first keeps the test robust if it's ever mounted. The real repo doesn't have this page, so revert it if you want your tree to match the final code exactly, or keep it and enjoy being one feature ahead.</p>
+</details></div>
+
+<h2 id="recap">Recap</h2>
+
+<p>You built a React 19 single-page app from <code>npm create vite</code>: Chakra UI 3 with a toaster, react-router 8 with a shared route table and a declarative <code>ProtectedRoute</code>, an auth context that turns a JWT in <code>localStorage</code> into a logged-in customer, login and signup with Formik and Yup, and a customer dashboard with cards, drawers, a delete confirmation, and profile picture upload to our S3-backed endpoint. Next to every piece is a test: a pure unit test where logic is pure, and integration-ish component tests (real components, real client, real router, fake network) everywhere else. 41 tests, all green.</p>
+
+<div class="tiles">
+<div class="tile"><b>7</b><span>test files</span></div>
+<div class="tile"><b>41</b><span>tests passing</span></div>
+<div class="tile"><b>1</b><span>fake: the network</span></div>
+<div class="tile"><b>0</b><span>secrets in the bundle</span></div>
+</div>
+
+<p>Next: <a href="14-react-testing-deploy.html">Chapter 14</a> takes the test harness apart properly (MSW lifecycle, overrides, hook tests, the jsdom Blob gotcha, coverage), adds Playwright for real-browser tests, writes the Dockerfile and the CI workflow, and ships the app to an S3 website on LocalStack with Terraform.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

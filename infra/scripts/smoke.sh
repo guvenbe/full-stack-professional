@@ -79,6 +79,30 @@ else
   echo "     (ECS disabled)"
 fi
 
+log "Optional services (only when applied with TF_VAR_enable_assistant / TF_VAR_enable_realtime)"
+if [[ "$(tf_json anthropic_api_key_secret_name 2>/dev/null || echo null)" != "null" ]]; then
+  check "database assistant exists" python3 -c "import sys; sys.exit(0 if 'assistant' in '$DBS'.split(',') else 1)"
+  ARN=$(tf_json db_secret_arns | python3 -c "import json,sys;print(json.load(sys.stdin)['assistant'])")
+  U=$(secret_json "$ARN" username); P=$(secret_json "$ARN" password)
+  check "assistant role '$U' can log in to 'assistant'" psql_run "$U" "$P" assistant "select 1"
+  check "pgvector extension installed in 'assistant'" eq "$(psql_run "$U" "$P" assistant "select count(*) from pg_extension where extname = 'vector'")" "1"
+  check "secret $(tf_out anthropic_api_key_secret_name) exists" aws secretsmanager describe-secret --secret-id "$(tf_out anthropic_api_key_secret_name)"
+  check "ECS service assistant exists" eq "$(aws ecs describe-services --cluster "$NAME-cluster" --services assistant --query 'services[0].status' --output text)" "ACTIVE"
+else
+  echo "     assistant: not enabled"
+fi
+if [[ "$(tf_json service_discovery_namespace 2>/dev/null || echo null)" != "null" ]]; then
+  for svc in event-gateway event-analytics; do
+    check "ECR repo amigoscode/$svc" aws ecr describe-repositories --repository-names "amigoscode/$svc"
+    check "ECS service $svc exists" eq "$(aws ecs describe-services --cluster "$NAME-cluster" --services "$svc" --query 'services[0].status' --output text)" "ACTIVE"
+  done
+  NS_ID=$(aws servicediscovery list-namespaces --query "Namespaces[?Name=='$(tf_out service_discovery_namespace)'].Id | [0]" --output text 2>/dev/null)
+  check "Cloud Map namespace $(tf_out service_discovery_namespace) ($NS_ID)" test -n "$NS_ID" -a "$NS_ID" != "None"
+  check "no ALB target group on gRPC port 50051" eq "$(aws elbv2 describe-target-groups --query 'length(TargetGroups[?Port==`50051`])' --output text)" "0"
+else
+  echo "     realtime: not enabled"
+fi
+
 log "Apps (optional: started by run-apps-local.sh)"
 for p in "${API_PORT:-18080}" "${NOTIFICATION_PORT:-18081}"; do
   if curl -sf "http://localhost:$p/actuator/health" >/dev/null; then ok "app on :$p is UP"; else echo "     app on :$p not running (skipped)"; fi

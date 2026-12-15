@@ -16,6 +16,11 @@ module "stack" {
   ecs_assign_public_ip = false # tasks in private subnets ...
   image_tag            = var.image_tag
   enable_frontend      = true # real AWS: put CloudFront + OAC in front instead (see notes)
+
+  # optional services, see infra/README.md "Optional services"
+  enable_assistant          = var.enable_assistant
+  enable_pgvector_extension = var.enable_pgvector_extension
+  enable_realtime           = var.enable_realtime
 }
 
 # ... which then need a way to reach ECR/Secrets Manager/CloudWatch:

@@ -31,6 +31,12 @@ variable "app_ports" {
   default     = [8080, 8081]
 }
 
+variable "internal_app_ports" {
+  description = "Ports app tasks may open to EACH OTHER (not reachable from the ALB), e.g. gRPC 50051."
+  type        = list(number)
+  default     = []
+}
+
 variable "enable_nat_gateway" {
   description = <<-EOT
     Create a NAT gateway so tasks in private subnets can reach the internet

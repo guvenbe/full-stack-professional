@@ -1,0 +1,1007 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 16: Testing Angular · Full Stack Greenfield</title>
+<meta name="claude:search" content="Testing the Angular 22 client in depth: how the @angular/build:unit-test builder runs Vitest in jsdom (and why Karma went away), TestBed anatomy, provideHttpClient plus provideHttpClientTesting and HttpTestingController (expectOne, match, expectNone, flush, error, verify), testing signals and effects, component DOM tests and test doubles, routing tests with RouterTestingHarness, coverage with v8, Playwright e2e with page.route mocks, and the GitHub Actions workflow.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part C · Frontends</p>
+    <p class="kicker">Chapter 16</p>
+    <h1>Testing Angular: from one function to a real browser</h1>
+    <p class="lede">You've got 40 tests already. Now we work out what each one actually exercises: what the Vitest builder does, what HttpTestingController is really faking, how to test routes and signals, what coverage leaves out, and how Playwright drives the real app in Chromium with a fake backend. Then we put it all in CI.</p>
+    <div class="meta"><span>~75 min</span><span>Vitest 5.1</span><span>jsdom</span><span>HttpTestingController</span><span>Playwright 1.66</span><span>GitHub Actions</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Three layers of frontend tests. Bottom: unit tests of services, interceptor and guard, many and milliseconds. Middle: component and integration-style tests in TestBed with jsdom, dozens, seconds. Top: Playwright e2e in Chromium with mocked routes, a handful, tens of seconds. Above that, dashed: full-stack E2E in Chapter 20.">
+      <defs>
+        <marker id="g16h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M60 300H460L400 230H120Z" fill="rgb(255 255 255 / .35)"/>
+        <path d="M120 225H400L345 160H175Z" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <path d="M175 155H345L300 95H220Z" fill="rgb(255 255 255 / .35)"/>
+        <path d="M220 90H300L260 30Z" fill="rgb(255 255 255 / .2)" stroke-dasharray="5 4"/>
+        <path d="M480 300V40" marker-end="url(#g16h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="260" y="272">unit: services, interceptor, guard</text>
+        <text x="260" y="198">component + integration (TestBed)</text>
+        <text x="260" y="131">Playwright e2e</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="260" y="290">18 tests · milliseconds each</text>
+        <text x="260" y="215">29 tests · jsdom · ~4 s total</text>
+        <text x="260" y="147">6 tests · Chromium · ~7 s</text>
+        <text x="260" y="78">Ch 20</text>
+        <text x="498" y="170" transform="rotate(-90 498 170)">more real, slower, fewer</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="designing">What we're designing: a test strategy for a browser client</h2>
+
+<p>In Chapter 3 we laid out the testing pyramid for the whole system. For a frontend it needs a little translating, because there's no database. The "real dependency" you're tempted to fake is the backend, and the thing you can't fully trust outside a real browser is the browser itself. So "unit", "integration" and "end-to-end" mean something a bit different than they did in the Spring chapters. Here's how they map onto our Angular app, explicitly:</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>In our Angular app</th><th>What's real</th><th>What's fake</th><th>Proves</th><th>Can't prove</th></tr></thead>
+<tbody>
+<tr><td><strong>Unit</strong></td><td>services, <code>authInterceptor</code>, <code>accessGuard</code>, <code>isTokenExpired</code>, a signal store</td><td>the one function or class, plus Angular's <code>HttpClient</code> pipeline</td><td>the network (testing backend), the clock (a parameter), the router (empty)</td><td>logic and contracts of one piece: URL, verb, header, expiry boundary</td><td>that pieces fit together; that the server agrees</td></tr>
+<tr><td><strong>Component</strong></td><td><code>LoginComponent</code>, <code>CustomerComponent</code>, card, form, header, menu</td><td>component class + template + PrimeNG children, rendered in jsdom</td><td>services (stubs/mocks), router navigation (spy), dialogs (callback)</td><td>what the user sees for given state, and what each click causes</td><td>real layout and CSS; real HTTP</td></tr>
+<tr><td><strong>Integration-style</strong></td><td>a component going through <em>real</em> services and interceptor to a fake backend; routes + guards together</td><td>component + services + interceptor, or router + guard + lazy routes</td><td>only the network</td><td>the wiring: right requests in the right order with the right headers; the guard is on the route</td><td>browser behaviour, the real server</td></tr>
+<tr><td><strong>E2E (mocked API)</strong></td><td>Playwright specs in <code>e2e/</code></td><td>the built app in real Chromium, the real router, real CSS, real fetch</td><td>the API, via <code>page.route()</code></td><td>a user can do the journey in a browser; locators reflect real accessibility</td><td>that the backend behaves as mocked</td></tr>
+<tr><td><strong>Full-stack E2E</strong></td><td>Chapter 20's <code>e2e-tests</code> project</td><td>everything: browser, frontends, API, Postgres, Kafka</td><td>nothing (except email)</td><td>the system works end to end</td><td>quickly or cheaply, or <em>why</em> it broke</td></tr>
+</tbody></table></div>
+
+<div class="bars">
+  <div class="row"><span>Unit</span><div class="track"><div class="fill" style="width:95%">fastest · most numerous · most precise failure</div></div></div>
+  <div class="row"><span>Component</span><div class="track"><div class="fill" style="width:75%">fast · many · catches template wiring</div></div></div>
+  <div class="row"><span>Integration-style</span><div class="track"><div class="fill acc" style="width:55%">a few per flow · catches cross-piece bugs</div></div></div>
+  <div class="row"><span>E2E (mocked)</span><div class="track"><div class="fill" style="width:30%">handful · seconds each · real browser</div></div></div>
+  <div class="row"><span>Full-stack E2E</span><div class="track"><div class="fill" style="width:12%">very few · minutes · needs everything up</div></div></div>
+</div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>The question I ask for every test is: "what bug would this catch that nothing cheaper would?" A component test that clicks Login catches "the button isn't wired to <code>login()</code>". The service spec catches "wrong URL". A Playwright test catches "the button is hidden behind the drawer's overlay", which jsdom can't see because jsdom doesn't do layout. If a new test can't answer that question, it's probably a duplicate.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Understand the runner: <code>@angular/build:unit-test</code>, Vitest, jsdom, the setup file, and why Karma went away.</li>
+  <li>TestBed anatomy: injectors, fixtures, <code>whenStable</code>, <code>setInput</code>, <code>runInInjectionContext</code>.</li>
+  <li><code>HttpTestingController</code> taken apart: <code>expectOne</code>, <code>match</code>, <code>expectNone</code>, <code>flush</code>, <code>error</code>, <code>verify</code>. Error and 401 paths.</li>
+  <li>Testing signals and effects; component DOM tests; choosing doubles.</li>
+  <li>Integration-style tests: routes + guard with <code>RouterTestingHarness</code>; component + real services + interceptor.</li>
+  <li>Coverage with v8: what it says and what it hides.</li>
+  <li>Playwright: config, an auto-fixture with <code>page.route()</code>, every spec explained, real output.</li>
+  <li>The CI workflow in its final form, plus the double-trigger problem.</li>
+</ul>
+<p><strong>Done looks like this:</strong> <code>npm test</code> and <code>npm run e2e</code> green locally. In the final repo that's 47 unit and component tests and 6 Playwright tests. You can explain each layer, and the CI workflow runs build → unit → e2e on every change under <code>frontend/angular/</code>.</p>
+
+<h2 id="runner">The runner: what <code>ng test</code> actually does</h2>
+
+<p>The <code>test</code> target in <code>angular.json</code> is three lines:</p>
+
+<figure class="code"><figcaption>frontend/angular/angular.json (test target, final)</figcaption>
+<pre><code class="language-json">"test": {
+  "builder": "@angular/build:unit-test",
+  "options": {
+    "tsConfig": "tsconfig.spec.json",
+    "setupFiles": ["src/test-setup.ts"]
+  }
+}</code></pre></figure>
+
+<p>When you run <code>npm test</code> (<code>ng test --watch=false</code>), the builder:</p>
+<ol>
+  <li>finds every <code>**/*.spec.ts</code> (and <code>*.test.ts</code>) under <code>src/</code>;</li>
+  <li><strong>compiles them with the same esbuild pipeline as the app</strong>, including the Angular compiler. Templates are compiled ahead of time, just like production, so a template error fails the test build exactly as it would fail <code>ng build</code>;</li>
+  <li>initialises the TestBed environment for you: zoneless, with the browser testing platform. You don't write a <code>test.ts</code> any more;</li>
+  <li>runs your <code>setupFiles</code>, then hands the bundles to <strong>Vitest</strong> (runner <code>vitest</code> is the default), in a Node.js environment with <strong>jsdom</strong> providing <code>document</code>, <code>window</code> and <code>localStorage</code>. Per the builder's own help text, it uses <code>happy-dom</code> if that's installed, and jsdom otherwise.</li>
+</ol>
+
+<p>Here's a real run with the verbose reporter so you can see every test (trimmed to the first few and the summary):</p>
+
+<figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --reporters=verbose
+✔ Building...
+Application bundle generation complete. [1.826 seconds]
+
+ RUN  v5.1.2 /Users/…/full-stack-professional/frontend/angular
+
+ ✓ |angular| src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; adds "Authorization: Bearer &lt;token&gt;" when a user is stored 11ms
+ ✓ |angular| src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; also authenticates calls to the notification service 2ms
+ ✓ |angular| src/app/services/customer/customer.service.spec.ts &gt; CustomerService &gt; findAll() GETs all customers 3ms
+ ✓ |angular| src/app/services/guard/access.guard.spec.ts &gt; accessGuard &gt; allows navigation with a non-expired token 81ms
+ ✓ |angular| src/app/components/login/login.component.spec.ts &gt; LoginComponent &gt; starts invalid with a disabled Login button 185ms
+ ✓ |angular| src/app/components/customer/customer.component.spec.ts &gt; CustomerComponent &gt; renders one card per customer returned by the service 205ms
+ ...
+
+ Test Files  12 passed (12)
+      Tests  47 passed (47)
+   Duration  3.69s (environment 56%, import 18%, setup 16%, tests 8%, transform 2%)</code></pre></figure>
+
+<p>Look at the timings. Service tests take 1–3 ms. Component tests take 20–250 ms, because they render templates and PrimeNG components. And "environment 56%" means most of the wall time is spent setting up jsdom, not running your assertions. That's the cost profile of the pyramid in miniature.</p>
+
+<p>The two config files that make this work:</p>
+
+<figure class="code"><figcaption>frontend/angular/tsconfig.spec.json (matches the repo)</figcaption>
+<pre><code class="language-json">{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/spec",
+    "types": ["vitest/globals"],
+    "resolveJsonModule": true
+  },
+  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "src/test-setup.ts", "src/testing/**/*.ts"]
+}</code></pre></figure>
+
+<p><code>"types": ["vitest/globals"]</code> is why <code>describe</code>, <code>it</code>, <code>expect</code> and <code>vi</code> work without imports. <code>src/test-setup.ts</code> (from Chapter 15) clears <code>localStorage</code> after every test. Without it, the user that one test stores leaks into the next, and you get the worst kind of flaky test: one that passes alone and fails in the suite, depending on file order.</p>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>The builder options you'll actually use: <code>--include src/app/components/login</code> (a directory or a file), <code>--filter 'redirects'</code> (a regex on test names), <code>--reporters=verbose</code>, <code>--list-tests</code> (show what would run), <code>--ui</code> (Vitest's browser UI), and <code>npm run test:watch</code> for the inner loop. <code>npx ng test --help</code> lists them all, including <code>--browsers</code> if you ever want real Chromium instead of jsdom.</p></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: npm test</p><p>With Node 24 active (<code>nvm use</code>), from <code>frontend/angular</code>:</p>
+<figure class="code"><figcaption>Terminal (real output, final repo)</figcaption>
+<pre><code class="language-bash">$ npm test
+
+&gt; angular@0.0.0 test
+&gt; ng test --watch=false
+
+✔ Building...
+Application bundle generation complete. [2.419 seconds]
+
+ RUN  v5.1.2 /Users/…/full-stack-professional/frontend/angular
+
+ Test Files  12 passed (12)
+      Tests  47 passed (47)
+   Duration  4.29s (environment 72%, setup 11%, import 10%, tests 4%, transform 2%)</code></pre></figure>
+<p>At the end of Chapter 15 (before the Activity specs) the same command gives 10 files and 40 tests. The first run on a cold machine takes longer while esbuild warms its cache.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens a floating terminal. Run <code>npm run test:watch</code> there and leave it. <kbd>Esc</kbd><kbd>Esc</kbd> then <kbd>Ctrl</kbd>+<kbd>/</kbd> hides it while you edit.</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>test-setup</code> opens the global setup file. <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>tsconfig.spec</code> opens the spec tsconfig.</li>
+  <li><kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> lists TypeScript diagnostics across the project. A spec that won't compile shows up here before you run anything.</li>
+</ul></div>
+
+<h3>Karma, briefly: why it went away</h3>
+
+<p>Until recently, a new Angular project came with Karma and Jasmine. Karma launched a real Chrome, loaded a webpack bundle of all your specs into it, and reported back over a socket. That meant real browser fidelity, but slow startup, a browser binary needed in CI, a <code>karma.conf.js</code> to maintain, and zone.js's <code>fakeAsync</code>/<code>tick()</code> for timing. The Angular team deprecated Karma in 2023, experimented with Jest and Web Test Runner, and landed on Vitest through this builder. By Angular 21 it was the default for new projects, and in CLI 22 the <code>--test-runner</code> flag of <code>ng new</code> is itself marked deprecated: "New projects will only be configured with Vitest in a future version."</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Karma + Jasmine (old)</th><th>Vitest builder (now)</th></tr></thead>
+<tbody>
+<tr><td><code>jasmine.createSpyObj('S', ['login'])</code></td><td><code>{ login: vi.fn() }</code></td></tr>
+<tr><td><code>spyOn(x, 'm').and.returnValue(v)</code></td><td><code>vi.spyOn(x, 'm').mockReturnValue(v)</code></td></tr>
+<tr><td><code>fixture.detectChanges()</code> + <code>fakeAsync</code>/<code>tick()</code></td><td><code>await fixture.whenStable()</code></td></tr>
+<tr><td><code>HttpClientTestingModule</code></td><td><code>provideHttpClient()</code> + <code>provideHttpClientTesting()</code></td></tr>
+<tr><td>real Chrome per run</td><td>jsdom in Node (real browsers optional)</td></tr>
+<tr><td><code>karma.conf.js</code> + <code>test.ts</code></td><td>three lines in <code>angular.json</code></td></tr>
+</tbody></table></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>Karma was created by Vojta Jína on the AngularJS team, and it was originally called <em>Testacular</em>. It was renamed early on because, well, say it out loud in a meeting.</p></div>
+
+<h2 id="testbed">TestBed anatomy</h2>
+
+<p>Every Angular test you've written uses the same few moving parts. Here they are in one place:</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Piece</th><th>What it does</th><th>Where we used it</th></tr></thead>
+<tbody>
+<tr><td><code>TestBed.configureTestingModule({ imports, providers })</code></td><td>builds a fresh root injector for this test. <code>imports</code> takes the standalone component under test; <code>providers</code> takes real or fake services.</td><td>every spec</td></tr>
+<tr><td><code>{ provide: X, useValue: fake }</code></td><td>"whoever asks for X gets <code>fake</code>": DI-based substitution</td><td>login, customer page</td></tr>
+<tr><td><code>TestBed.inject(X)</code></td><td>pulls an instance out of the test injector</td><td>services, <code>HttpTestingController</code>, <code>Router</code></td></tr>
+<tr><td><code>TestBed.createComponent(C)</code></td><td>creates the component, returns a <code>ComponentFixture</code></td><td>all component specs</td></tr>
+<tr><td><code>fixture.nativeElement</code></td><td>the host DOM element. Query it like a page.</td><td>all DOM assertions</td></tr>
+<tr><td><code>fixture.componentInstance</code></td><td>the class instance. Read signals, call methods.</td><td><code>component.errorMsg()</code></td></tr>
+<tr><td><code>fixture.componentRef.setInput(name, v)</code></td><td>sets a signal input as a parent would</td><td>card, manage-customer</td></tr>
+<tr><td><code>await fixture.whenStable()</code></td><td>waits for Angular's scheduled change detection and effects to finish</td><td>after every state change</td></tr>
+<tr><td><code>TestBed.runInInjectionContext(fn)</code></td><td>runs <code>fn</code> where <code>inject()</code> works</td><td>functional guard</td></tr>
+<tr><td><code>.compileComponents()</code></td><td>historically needed for external templates. Harmless now that the builder compiles ahead of time; the generated specs still call it.</td><td>login, customer page</td></tr>
+</tbody></table></div>
+
+<div class="callout theory"><p class="t">Theory: why <code>whenStable()</code> and not <code>detectChanges()</code></p><p>With zone.js, <code>detectChanges()</code> ran change detection synchronously, and <code>fakeAsync</code> let you fast-forward timers. In a zoneless app, Angular <em>schedules</em> a render when a signal changes or an event fires. <code>whenStable()</code> awaits that scheduler (and pending effects) until there's nothing left to do. So the rhythm of every component test is: change something (set an input, dispatch an event, emit from a Subject), <code>await fixture.whenStable()</code>, then assert on the DOM. If you forget the await, you're asserting against the previous render. That's the number one "but the code is right!" moment in zoneless testing.</p></div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">A test does <code>fixture.componentRef.setInput('operation', 'update')</code> and immediately asserts that the password field is gone, without awaiting anything. It fails. Why?</p>
+  <div class="opts">
+    <button data-k="a" type="button">setInput only works on decorator-based @Input properties.</button>
+    <button data-k="b" type="button">The password field is removed by PrimeNG asynchronously after 300 ms.</button>
+    <button data-k="c" type="button">setInput schedules a render (and the effect that resets the form), but the DOM still shows the previous render until change detection runs. Awaiting fixture.whenStable() fixes it.</button>
+  </div>
+  <p class="explain">Signals update immediately (<code>component.isCreate()</code> is already <code>false</code>), but the template re-renders only when the scheduled change detection runs. <code>await fixture.whenStable()</code> lets it run, and then <code>@if (isCreate())</code> has removed the field.</p>
+</div>
+
+<h2 id="http-testing">HttpTestingController, taken apart</h2>
+
+<p>This is the most important Angular testing tool, so let's look at it properly. The setup is always two providers:</p>
+
+<figure class="code"><figcaption>the HTTP test sandwich</figcaption>
+<pre><code class="language-typescript">TestBed.configureTestingModule({
+  providers: [
+    provideHttpClient(withInterceptors([authInterceptor])), // 1. the real client (+ interceptors if you want them)
+    provideHttpClientTesting()                               // 2. replace its backend with a recording one
+  ]
+});
+const httpMock = TestBed.inject(HttpTestingController);</code></pre></figure>
+
+<p><strong>Order matters.</strong> <code>provideHttpClientTesting()</code> overrides the <code>HttpBackend</code> that <code>provideHttpClient()</code> registered, so it must come second. Swap them and your test may try to make a real request. Everything above the backend is real: <code>HttpClient</code>, the interceptor chain, JSON serialisation, <code>HttpErrorResponse</code> creation. Only the last hop, the actual network, is replaced by a queue of pending requests that you answer by hand.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Sequence: test subscribes to service.findAll; HttpClient runs the interceptor; the request is parked in the testing backend. The test calls expectOne which returns a TestRequest; the test calls flush with a body or error status; the response travels back through the interceptor to the subscriber synchronously. Finally verify checks that no requests remain.">
+  <defs>
+    <marker id="g16-seq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g16-seq2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="80" y="24" text-anchor="middle">test</text>
+  <text class="ttl" x="290" y="24" text-anchor="middle">service + HttpClient</text>
+  <text class="ttl" x="490" y="24" text-anchor="middle">authInterceptor</text>
+  <text class="ttl" x="680" y="24" text-anchor="middle">testing backend</text>
+  <path class="ln dash" d="M80 34V240"/>
+  <path class="ln dash" d="M290 34V240"/>
+  <path class="ln dash" d="M490 34V240"/>
+  <path class="ln dash" d="M680 34V240"/>
+  <path class="ln" d="M80 58H286" marker-end="url(#g16-seq)"/>
+  <text class="sm" x="96" y="52">findAll().subscribe()</text>
+  <path class="ln" d="M290 80H486" marker-end="url(#g16-seq)"/>
+  <path class="ln" d="M490 100H676" marker-end="url(#g16-seq)"/>
+  <text class="sm" x="510" y="94">req + Authorization (parked)</text>
+  <path class="ln acc" d="M80 134H676" marker-end="url(#g16-seq2)"/>
+  <text class="sm" x="96" y="128">expectOne(url) returns TestRequest; assert method, headers, body</text>
+  <path class="ln acc" d="M80 166H676" marker-end="url(#g16-seq2)"/>
+  <text class="sm" x="96" y="160">req.flush(body | null, { status })</text>
+  <path class="ln" d="M676 190H84" marker-end="url(#g16-seq)"/>
+  <text class="sm" x="300" y="184">response or HttpErrorResponse, synchronously, back through the chain</text>
+  <path class="ln acc" d="M80 226H676" marker-end="url(#g16-seq2)"/>
+  <text class="sm" x="96" y="220">afterEach: verify(): fail if anything is still parked</text>
+</svg>
+<figcaption>One HTTP unit test as a sequence. The test plays both the caller and the server. <code>flush</code> delivers synchronously, so by the next line your <code>subscribe</code> callback has already run.</figcaption>
+</figure>
+
+<h3>The API, method by method</h3>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Call</th><th>Does</th><th>Fails when</th></tr></thead>
+<tbody>
+<tr><td><code>expectOne(url)</code></td><td>finds the single pending request with that exact URL and returns a <code>TestRequest</code></td><td>zero or more than one match</td></tr>
+<tr><td><code>expectOne({ method: 'POST', url })</code></td><td>same, also matching the method</td><td>same</td></tr>
+<tr><td><code>expectOne(req =&gt; req.url.includes('/customers'))</code></td><td>match by predicate (params, headers, anything)</td><td>same</td></tr>
+<tr><td><code>match(matcher)</code></td><td>returns <em>all</em> matching pending requests (possibly none)</td><td>never; you assert on the array</td></tr>
+<tr><td><code>expectNone(matcher)</code></td><td>asserts nothing matching is pending</td><td>a match exists</td></tr>
+<tr><td><code>req.request</code></td><td>the outgoing <code>HttpRequest</code>: <code>.method</code>, <code>.url</code>, <code>.body</code>, <code>.headers</code>, <code>.params</code></td><td>(it's data)</td></tr>
+<tr><td><code>req.flush(body)</code></td><td>responds 200 with that body</td><td>request already handled or cancelled</td></tr>
+<tr><td><code>req.flush(body, { status: 401, statusText: 'Unauthorized' })</code></td><td>responds with an HTTP error. Subscribers get an <code>HttpErrorResponse</code> with <code>.status</code> and <code>.error</code> = body.</td><td>same</td></tr>
+<tr><td><code>req.error(new ProgressEvent('error'))</code></td><td>simulates a network failure (server down, CORS). <code>.status</code> is <code>0</code>.</td><td>same</td></tr>
+<tr><td><code>verify()</code></td><td>asserts no request is left unanswered</td><td>any pending request</td></tr>
+</tbody></table></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>HttpTestingController</code> opens its type definition in <code>node_modules</code>. Then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists its methods (<code>expectOne</code>, <code>match</code>, <code>expectNone</code>, <code>verify</code>).</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd>, search <code>flush(</code>: every fake server response in the suite in one list.</li>
+  <li><kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> on an existing <code>it(...)</code> block, <kbd>p</kbd> to paste it, then <kbd>c</kbd><kbd>i</kbd><kbd>'</kbd> inside the test name to start the next case from a copy.</li>
+</ul></div>
+
+<p>Our specs use the main paths. The success path (<code>flush(customers)</code>) and the 401 path were in Chapter 15's <code>AuthenticationService</code> spec. Here's the 401 test again, read with the table in mind:</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/services/authentication/authentication.service.spec.ts (the error-path test)</figcaption>
+<pre><code class="language-typescript">it('propagates a 401 as an error', () =&gt; {
+  let status: number | undefined;
+  service.login({ username: 'jane@amigoscode.com', password: 'wrong' }).subscribe({
+    error: err =&gt; (status = err.status)
+  });
+
+  httpMock
+    .expectOne('http://localhost:8080/api/v1/auth/login')
+    .flush({ message: 'Bad credentials' }, { status: 401, statusText: 'Unauthorized' });
+
+  expect(status).toBe(401);
+});</code></pre></figure>
+
+<p>It proves the service doesn't swallow or remap errors: a 401 from the server reaches the caller as a 401. <code>LoginComponent</code>'s "Login and / or password is incorrect" message depends on exactly that, so the two specs together cover the path from server to screen without either one knowing about the other. That's what isolation buys you.</p>
+
+<div class="callout warn"><p class="t">Gotcha: <code>expectOne</code> matches the full URL</p><p>A string matcher compares against <code>req.urlWithParams</code>. If the service adds <code>?page=0</code>, <code>expectOne('…/customers')</code> fails with "Expected one matching request, found none", and the message lists what <em>was</em> pending. Read that list: it almost always shows the URL you actually built. Use the predicate form when params vary.</p></div>
+
+<div class="exercise"><p class="t">Test the 500 and the network failure</p>
+<p><code>CustomerService.findAll()</code> has tests for the happy path only. Add two: (1) a 500 response reaches the subscriber's <code>error</code> callback with <code>status === 500</code> and <code>next</code> never fires; (2) a network failure arrives with <code>status === 0</code>. Why would you care about the difference? Because the UI should say "server problem" for one and "you're offline / server unreachable" for the other.</p>
+<details><summary>Hint</summary><p>For (1), use <code>flush(body, { status: 500, statusText: 'Server Error' })</code>. For (2), use <code>req.error(new ProgressEvent('error'))</code>. Track whether <code>next</code> ran with a boolean.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// customer.service.spec.ts - add at the bottom
+describe('CustomerService errors', () =&gt; {
+  it('surfaces a 500 as an HttpErrorResponse with the status', () =&gt; {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    const service = TestBed.inject(CustomerService);
+    const httpMock = TestBed.inject(HttpTestingController);
+    let status = 0;
+    let emitted = false;
+
+    service.findAll().subscribe({ next: () =&gt; (emitted = true), error: err =&gt; (status = err.status) });
+    httpMock.expectOne(BASE).flush({ message: 'boom' }, { status: 500, statusText: 'Server Error' });
+
+    expect(status).toBe(500);
+    expect(emitted).toBe(false);
+    httpMock.verify();
+  });
+
+  it('a network failure arrives as status 0', () =&gt; {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(), provideHttpClientTesting()] });
+    const service = TestBed.inject(CustomerService);
+    const httpMock = TestBed.inject(HttpTestingController);
+    let status = -1;
+
+    service.findAll().subscribe({ error: err =&gt; (status = err.status) });
+    httpMock.expectOne(BASE).error(new ProgressEvent('error'));
+
+    expect(status).toBe(0);
+  });
+});</code></pre>
+<p>Both pass (I added them to a copy of the repo and ran the suite). Status 0 is the browser's way of saying "no HTTP response at all". Chapter 19's Activity page uses exactly that to show "network error" instead of a number.</p></details></div>
+
+<h2 id="signals">Testing signals and effects</h2>
+
+<p>Signals are pleasant to test because they're synchronous values. You don't subscribe or tick. You call them.</p>
+
+<ul>
+  <li><strong>Writable signals in components:</strong> act, then read. <code>component.createCustomer(); expect(component.display()).toBe(true)</code>. No fixture work needed for the value itself, only for the DOM.</li>
+  <li><strong><code>computed</code>:</strong> change an input, read the computed again. The card spec does <code>setInput('customer', { ...jane, gender: 'MALE' })</code> and immediately expects the <code>men/3.jpg</code> URL. <code>computed</code> is lazy and recalculates on read, so you don't even need <code>whenStable</code> for the value.</li>
+  <li><strong><code>effect</code>:</strong> effects run as part of Angular's scheduled work, so you <em>do</em> need <code>await fixture.whenStable()</code> before asserting on what they did. The manage-customer update-mode <code>beforeEach</code> is the example: set two inputs, await, then the form is pre-filled.</li>
+  <li><strong>Signals fed by Observables:</strong> control the Observable. <code>of(x)</code> for "already arrived", a <code>Subject</code> for "arrives when I say so" (the spinner test), <code>throwError(() =&gt; …)</code> for failure.</li>
+  <li><strong>Signal services</strong> (like Chapter 15's <code>AuthStore</code> mission): no component at all. <code>TestBed.inject(AuthStore)</code>, call methods, read signals. These are pure unit tests that happen to use DI.</li>
+</ul>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Assert on the DOM when the template is what you're testing. Assert on signals when the logic is. The customer page spec does both on purpose: <code>cards.length</code> proves the template loops, and <code>customers()</code> proves the state. If you only assert signals, a broken <code>@for</code> passes. If you only assert DOM, failures tell you less about <em>why</em>.</p></div>
+
+<h2 id="components">Component DOM tests and choosing doubles</h2>
+
+<p>Chapter 3 defined the test-double vocabulary. Here's where each one appears in our Angular specs, so the words attach to real code:</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Double</th><th>Definition</th><th>Our example</th></tr></thead>
+<tbody>
+<tr><td>Dummy</td><td>passed to satisfy a signature, never used</td><td><code>{} as ActivatedRouteSnapshot</code> in the guard spec</td></tr>
+<tr><td>Stub</td><td>returns canned answers</td><td><code>authService.login.mockReturnValue(of(response))</code></td></tr>
+<tr><td>Spy</td><td>wraps a real object and records calls</td><td><code>vi.spyOn(TestBed.inject(Router), 'navigate')</code></td></tr>
+<tr><td>Mock</td><td>a stub you verify interactions on</td><td><code>expect(customerService.updateCustomer).toHaveBeenCalledWith(1, …)</code></td></tr>
+<tr><td>Fake</td><td>a working lightweight implementation</td><td>the HTTP testing backend; jsdom's <code>localStorage</code></td></tr>
+</tbody></table></div>
+
+<p>Querying the DOM: our specs find elements three ways, in this order of preference. First by stable ids tied to labels (<code>#email</code>, which is also what Playwright's <code>getByLabel</code> relies on). Then by visible text (<code>buttons.find(b =&gt; b.textContent?.includes('Login'))</code>, the way a user finds a button). And by <code>data-testid</code> only where nothing semantic exists (<code>login-error</code>, <code>customer-card</code>, <code>no-customers</code>). Avoid CSS classes like <code>.p-button-label</code>: PrimeNG owns those, and they changed between v15 and v22.</p>
+
+<p>One more trick worth knowing is clicking PrimeNG buttons. <code>&lt;p-button&gt;</code> renders a real <code>&lt;button&gt;</code> inside its host element, so <code>querySelectorAll('button')</code> finds it and <code>.click()</code> fires PrimeNG's <code>(onClick)</code>. The card spec's "emits update / delete" test does exactly that.</p>
+
+<div class="exercise"><p class="t">Test "Sign out"</p>
+<p><code>HeaderBarComponent</code>'s menu has a "Sign out" command that clears storage and navigates to <code>/login</code>. It has no test, and Chapter 15's senior note promised one. Write it without opening the popup menu in the DOM.</p>
+<details><summary>Hint</summary><p>The menu items are a public field: <code>fixture.componentInstance.items</code>. Find the one labelled "Sign out" and call its <code>command</code>. Spy on <code>Router.navigate</code> with <code>mockResolvedValue(true)</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// header-bar.component.spec.ts - change the router import to
+// import { Router, provideRouter } from '@angular/router';
+describe('HeaderBarComponent sign out', () =&gt; {
+  it('clears storage and navigates to /login', () =&gt; {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+    storeUser('jwt');
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const fixture = TestBed.createComponent(HeaderBarComponent);
+
+    const signOut = fixture.componentInstance.items.find(i =&gt; i.label === 'Sign out')!;
+    signOut.command!({});
+
+    expect(localStorage.getItem('user')).toBeNull();
+    expect(navigate).toHaveBeenCalledWith(['login']);
+  });
+});</code></pre>
+<p>It passes against the repo. Testing the command directly is a deliberate choice: opening PrimeNG's popup menu in jsdom tests PrimeNG, not us. If you want "a user can actually click Sign out", that's a Playwright test. Two lines, and it would catch the menu being hidden behind something, which jsdom can't.</p></details></div>
+
+<h2 id="integration">Integration-style tests: routes, guards and real wiring</h2>
+
+<p>Everything so far isolates one piece. Two bugs slip through that kind of isolation. One: the guard is correct, but someone deleted <code>canActivate: [accessGuard]</code> from the route. Two: each service is correct, but the component calls them in the wrong order or the interceptor isn't registered. Integration-style tests keep several real pieces together and fake only the edge.</p>
+
+<h3>Routes + guard with <code>RouterTestingHarness</code></h3>
+
+<p><code>RouterTestingHarness</code> (from <code>@angular/router/testing</code>) boots a real router with your real <code>routes</code> and lets you navigate. Guards run, lazy components load, redirects happen. This test isn't in the repo yet. It's the next exercise, and I've run it.</p>
+
+<div class="exercise"><p class="t">Prove the guard is actually on the route</p>
+<p>Write <code>src/app/app.routes.spec.ts</code> with three routing tests: anonymous <code>/customers</code> ends at <code>/login</code> and shows the sign-in heading; a valid token reaches <code>/customers</code>; an unknown URL ends at <code>/login</code>.</p>
+<details><summary>Hint</summary><p>Provide <code>provideRouter(routes)</code>, plus everything the customer page needs when it loads (<code>provideHttpClient()</code>, <code>provideHttpClientTesting()</code>, <code>MessageService</code>, <code>ConfirmationService</code>). Then <code>const harness = await RouterTestingHarness.create(); await harness.navigateByUrl('/customers');</code> and check <code>TestBed.inject(Router).url</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// src/app/app.routes.spec.ts
+import { TestBed } from '@angular/core/testing';
+import { provideRouter, Router } from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { provideHttpClientTesting } from '@angular/common/http/testing';
+import { ConfirmationService, MessageService } from 'primeng/api';
+import { routes } from './app.routes';
+import { jwtExpiringIn, storeUser } from '../testing/test-helpers';
+
+describe('app routes + accessGuard (routing test)', () =&gt; {
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter(routes), provideHttpClient(), provideHttpClientTesting(),
+        MessageService, ConfirmationService
+      ]
+    });
+  });
+
+  it('sends an anonymous visitor from /customers to /login', async () =&gt; {
+    const harness = await RouterTestingHarness.create();
+    await harness.navigateByUrl('/customers');
+    expect(TestBed.inject(Router).url).toBe('/login');
+    expect(harness.routeNativeElement?.textContent).toContain('Sign in to your account');
+  });
+
+  it('lets a user with a valid token reach /customers', async () =&gt; {
+    storeUser(jwtExpiringIn(3600));
+    const harness = await RouterTestingHarness.create();
+    await harness.navigateByUrl('/customers');
+    expect(TestBed.inject(Router).url).toBe('/customers');
+  });
+
+  it('redirects unknown URLs to /login', async () =&gt; {
+    const harness = await RouterTestingHarness.create();
+    await harness.navigateByUrl('/nope');
+    expect(TestBed.inject(Router).url).toBe('/login');
+  });
+});</code></pre>
+<figure class="code"><figcaption>Terminal (real output, run on a copy of the repo with this file added)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --include src/app/app.routes.spec.ts
+ Test Files  1 passed (1)
+      Tests  3 passed (3)</code></pre></figure>
+<p>Why is this integration rather than unit? The guard, the route table, the redirect rules and the lazy <code>LoginComponent</code> all run for real together. Delete <code>canActivate</code> from the route and test 1 goes red, while the guard's own unit tests stay green. That's the bug this test exists to catch. It costs more than the guard tests (it loads real pages) and tells you less precisely <em>what</em> broke, so we write three, not thirty.</p></details></div>
+
+<h3>Component + real services + interceptor</h3>
+
+<p>The other integration style keeps the component, the services and the interceptor real and fakes only the network. Chapter 19's <code>ActivityComponent</code> spec is built this way. Its comment says it plainly: "Here we go through the real NotificationService and mock at the HTTP layer instead." This chapter's mission does the same for registration.</p>
+
+<div class="callout theory"><p class="t">Theory: where to draw the boundary</p><p>Mock at the boundary you <em>own</em> and that's <em>slow or nondeterministic</em>. In the backend that was the database or Kafka, swapped for Testcontainers in integration tests. In the browser it's the network. Faking <code>CustomerService</code> is mocking something we own and that's fast, which is right for a focused component test and wrong for an integration test. Faking only <code>HttpBackend</code> is the frontend's version of Testcontainers: everything we wrote runs, and only the outside world is simulated.</p></div>
+
+<h2 id="coverage">Coverage: what it says and what it hides</h2>
+
+<p>The builder has <code>--coverage</code> built in, but it needs a provider package that the repo doesn't install. In the repo itself you get:</p>
+
+<figure class="code"><figcaption>Terminal (real output, in frontend/angular)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --coverage
+The following packages are required but were not found:
+  - Code coverage requires either "@vitest/coverage-v8" or "@vitest/coverage-istanbul" to be installed.
+Please install the missing packages and rerun the test command.</code></pre></figure>
+
+<p>So I installed it in a scratch copy of the project (<code>npm i -D @vitest/coverage-v8@5.1.2</code>) and ran it. Real numbers for the final 47 tests:</p>
+
+<figure class="code"><figcaption>Terminal (real output, scratch copy with @vitest/coverage-v8)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --coverage --coverage-reporters=text
+ Test Files  12 passed (12)
+      Tests  47 passed (47)
+
+ % Coverage report from v8
+-------------------|---------|----------|---------|---------|-------------------
+File               | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s
+-------------------|---------|----------|---------|---------|-------------------
+All files          |   95.18 |    92.97 |   81.42 |   97.41 |
+ ...nts/header-bar |   87.09 |      100 |   33.33 |   83.33 |
+  ....component.ts |   83.33 |      100 |      50 |      75 | 29-30
+ ...mponents/login |   92.85 |     90.9 |   71.42 |   95.55 |
+  ....component.ts |   95.65 |     87.5 |      80 |   94.73 | 54
+ app/services      |   88.88 |      100 |     100 |   88.88 |
+  auth-storage.ts  |   88.88 |      100 |     100 |   88.88 | 18
+...
+=============================== Coverage summary ===============================
+Statements   : 95.18% ( 455/478 )
+Branches     : 92.97% ( 172/185 )
+Functions    : 81.42% ( 57/70 )
+Lines        : 97.41% ( 301/309 )</code></pre></figure>
+
+<p>97% of lines. Looks great. Now read the uncovered lines. <code>header-bar.component.ts</code> 29–30 is the Sign out command, exactly the gap the exercise above closes. <code>login.component.ts</code> 54 is <code>register()</code> (the "Signup now" link). <code>auth-storage.ts</code> 18 is the <code>catch</code> for corrupt JSON. Coverage is good at pointing at untested decisions.</p>
+
+<p>And here's what it hides. Look for <code>register.component.ts</code> in that table. It isn't there. By default, v8 only reports files that some test <em>loaded</em>, and no spec imports <code>RegisterComponent</code>. Ask for every source file explicitly:</p>
+
+<figure class="code"><figcaption>Terminal (real output, same scratch copy)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --coverage --coverage-reporters=text --coverage-include='src/app/**/*.ts'
+File               | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s
+All files          |   85.83 |    86.36 |   75.38 |   84.12 |
+  app.config.ts    |       0 |        0 |     100 |       0 | 12
+  app.routes.ts    |       0 |      100 |       0 |       0 | 4-22
+  theme.ts         |       0 |      100 |     100 |       0 | 8
+ ...nents/register |       0 |        0 |       0 |       0 |</code></pre></figure>
+
+<p>Lines drop from 97.41% to 84.12%, and the whole register page shows 0%. The routes file is 0% too, which the routing exercise fixes. Same tests, same code, a 13-point swing depending on a flag. That's why I never put a coverage number in a slide without saying what was included.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Use coverage as a flashlight, not a target. A gate like "lines ≥ 80%" stops new code arriving completely untested, which is useful. But the moment a number becomes the goal, people write tests that execute lines without asserting anything. 100% coverage with no <code>expect</code> is easy to write and worthless. Look at <em>which</em> lines are uncovered, and ask whether a bug there would hurt.</p></div>
+
+<h2 id="playwright">Playwright: the real app in a real browser</h2>
+
+<p>Unit and component tests run in jsdom, which has no layout engine, no real CSS, and no real navigation. Playwright launches Chromium, loads the app from <code>ng serve</code>, and clicks things like a person. In this project the backend is mocked at the browser's network layer with <code>page.route()</code>, so the tests need nothing else running. Chapter 20 runs browsers against the real full stack.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Playwright architecture. The Playwright test runner in Node controls Chromium. Chromium loads the Angular app from ng serve on port 4200. The app's fetch calls to port 8080 and 8081 are intercepted inside the browser's network layer by page.route handlers, which answer with JSON; nothing reaches a real backend. With E2E_REAL_BACKEND=true the routes are not installed and requests go to the real APIs, drawn dashed.">
+  <defs>
+    <marker id="g16-pw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g16-pw2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="80" width="150" height="70" rx="10"/>
+  <text class="ttl" x="95" y="110" text-anchor="middle">test runner</text>
+  <text class="sm" x="95" y="130" text-anchor="middle">Node · specs + fixtures</text>
+  <rect class="box sky" x="230" y="20" width="300" height="190" rx="12"/>
+  <text class="ttl" x="380" y="44" text-anchor="middle">Chromium</text>
+  <rect class="box" x="250" y="60" width="260" height="50" rx="10"/>
+  <text class="lbl" x="380" y="90" text-anchor="middle">Angular app (from ng serve :4200)</text>
+  <rect class="box hl" x="250" y="140" width="260" height="50" rx="10"/>
+  <text class="lbl" x="380" y="162" text-anchor="middle">network layer: page.route()</text>
+  <text class="sm" x="380" y="180" text-anchor="middle">route.fulfill({ json })</text>
+  <rect class="box" x="590" y="130" width="150" height="70" rx="10" stroke-dasharray="5 4"/>
+  <text class="lbl" x="665" y="160" text-anchor="middle">real APIs</text>
+  <text class="sm" x="665" y="178" text-anchor="middle">:8080 / :8081</text>
+  <path class="ln" d="M170 115H246" marker-end="url(#g16-pw)"/>
+  <text class="sm" x="176" y="108">drives</text>
+  <path class="ln acc" d="M380 110V136" marker-end="url(#g16-pw2)"/>
+  <text class="sm" x="388" y="128">fetch + Bearer</text>
+  <path class="ln dash" d="M510 165H586" marker-end="url(#g16-pw)"/>
+  <text class="sm" x="520" y="122">only if</text>
+  <text class="sm" x="520" y="136">E2E_REAL_BACKEND</text>
+</svg>
+<figcaption>Where the mocks live. Everything in the app is real: router, guard, interceptor, fetch, CSS. The requests are answered inside the browser's network layer by <code>page.route</code> handlers the auto-fixture installs. Flip <code>E2E_REAL_BACKEND=true</code> and the same specs talk to the real services.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><h4>Install</h4>
+<figure class="code"><figcaption>Terminal (frontend/angular)</figcaption>
+<pre><code class="language-bash">npm install -D @playwright/test@1.66
+npm run e2e:install        # playwright install chromium (once per machine)</code></pre></figure>
+<p>The repo's <code>.gitignore</code> gets <code>/test-results/</code>, <code>/playwright-report/</code>, <code>/blob-report/</code> and <code>/playwright/.cache/</code>. The <code>e2e/</code> folder has its own <code>tsconfig.json</code> (Node types, extends the app's), because these files run in Node, not in Angular.</p>
+</li>
+
+<li><h4>The config</h4>
+<figure class="code"><figcaption>frontend/angular/playwright.config.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { defineConfig, devices } from '@playwright/test';
+
+/**
+ * E2E_BASE_URL  - where the app runs. Unset =&gt; Playwright starts `ng serve` on :4200 for you.
+ * E2E_REAL_BACKEND=true - don't mock the APIs with page.route(); talk to the real full stack
+ *                  (then also set E2E_USERNAME / E2E_PASSWORD for an existing customer).
+ */
+const externalBaseUrl = process.env['E2E_BASE_URL'];
+const baseURL = externalBaseUrl ?? 'http://localhost:4200';
+
+export default defineConfig({
+  testDir: './e2e',
+  fullyParallel: true,
+  forbidOnly: !!process.env['CI'],
+  retries: process.env['CI'] ? 1 : 0,
+  reporter: process.env['CI'] ? [['github'], ['html', { open: 'never' }]] : 'list',
+  use: {
+    baseURL,
+    trace: 'on-first-retry'
+  },
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  webServer: externalBaseUrl
+    ? undefined
+    : {
+        command: 'npm start -- --port 4200',
+        url: 'http://localhost:4200',
+        reuseExistingServer: !process.env['CI'],
+        timeout: 120_000
+      }
+});</code></pre></figure>
+<ul>
+  <li><strong><code>webServer</code></strong> starts <code>ng serve</code> and waits for :4200 to answer before running tests. Locally, <code>reuseExistingServer</code> uses your already-running dev server. In CI it always starts a fresh one. If <code>E2E_BASE_URL</code> is set, no server is started, so the same specs can point at any deployed frontend.</li>
+  <li><strong><code>forbidOnly</code> in CI</strong> fails the run if someone committed a <code>test.only</code>. That's a classic way to silently skip the whole suite.</li>
+  <li><strong><code>retries: 1</code> in CI plus <code>trace: 'on-first-retry'</code></strong>. A flaky failure gets one more chance, and that retry records a full trace (DOM snapshots, network, console) you can open with <code>npx playwright show-trace</code>. Retries hide flakiness, so treat every retry in the report as a bug ticket.</li>
+  <li><strong>Reporters:</strong> <code>github</code> turns failures into annotations on the PR diff, and <code>html</code> builds the report CI uploads as an artifact.</li>
+</ul>
+</li>
+
+<li><h4>The fixtures: mocks installed automatically</h4>
+<figure class="code"><figcaption>frontend/angular/e2e/fixtures.ts (matches the repo; the notifications fixture data is trimmed)</figcaption>
+<pre><code class="language-typescript">import { test as base, expect, Page } from '@playwright/test';
+
+export const REAL_BACKEND = process.env['E2E_REAL_BACKEND'] === 'true';
+export const USERNAME = process.env['E2E_USERNAME'] ?? 'jane@amigoscode.com';
+export const PASSWORD = process.env['E2E_PASSWORD'] ?? 'password';
+
+/** Unsigned JWT, valid for an hour - enough for the client-side expiry check in accessGuard. */
+export function fakeJwt(sub = USERNAME): string {
+  const enc = (o: unknown) =&gt; Buffer.from(JSON.stringify(o)).toString('base64url');
+  return `${enc({ alg: 'HS256' })}.${enc({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+}
+
+export const customers = [
+  { id: 1, name: 'Jane Doe', email: 'jane@amigoscode.com', age: 30, gender: 'FEMALE', roles: ['ROLE_USER'], username: 'jane@amigoscode.com' },
+  { id: 2, name: 'John Smith', email: 'john@amigoscode.com', age: 42, gender: 'MALE', roles: ['ROLE_USER'], username: 'john@amigoscode.com' }
+];
+
+// export const notifications = [ ... ]  - two notifications, used by Chapter 19's activity.spec.ts
+
+/** Installs page.route() mocks for the customer API (:8080) and notification API (:8081). */
+async function mockApi(page: Page): Promise&lt;void&gt; {
+  await page.route('**/api/v1/auth/login', async route =&gt; {
+    const { username, password } = route.request().postDataJSON();
+    if (username === USERNAME &amp;&amp; password === PASSWORD) {
+      await route.fulfill({ json: { token: fakeJwt(username), customerDTO: customers[0] } });
+    } else {
+      await route.fulfill({ status: 401, json: { message: 'Bad credentials', statusCode: 401 } });
+    }
+  });
+  await page.route('**/api/v1/customers', route =&gt; route.fulfill({ json: customers }));
+  await page.route('**/api/v1/notifications**', route =&gt;
+    route.fulfill({ json: { content: notifications, totalElements: notifications.length } })
+  );
+}
+
+export const test = base.extend&lt;{ api: void }&gt;({
+  api: [
+    async ({ page }, use) =&gt; {
+      if (!REAL_BACKEND) {
+        await mockApi(page);
+      }
+      await use();
+    },
+    { auto: true }
+  ]
+});
+
+/** Fills the login form via accessible labels and submits it. */
+export async function login(page: Page, username = USERNAME, password = PASSWORD): Promise&lt;void&gt; {
+  await page.goto('/login');
+  await page.getByLabel('Email').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Login' }).click();
+}
+
+export { expect };</code></pre></figure>
+<p>Read it slowly, it's the cleverest file in the frontend:</p>
+<ul>
+  <li><strong><code>base.extend</code> with <code>{ auto: true }</code></strong> defines a fixture every test gets without asking for it. Each test's fresh <code>page</code> has the mocks installed before the test body runs. Specs import <code>test</code> from <code>./fixtures</code>, not from <code>@playwright/test</code>, and that one import line is the whole opt-in.</li>
+  <li><strong><code>page.route(glob, handler)</code></strong> intercepts matching requests <em>in the browser</em>. The app really calls <code>fetch('http://localhost:8080/api/v1/customers')</code> (remember <code>withFetch()</code>), real headers get attached by our real interceptor, and Playwright answers before anything leaves the machine. Compared with React's MSW in Chapter 14: MSW intercepts inside the page with a service worker, and <code>page.route</code> intercepts from outside, in the browser's network stack. Same idea, different layer.</li>
+  <li><strong>The login mock has logic:</strong> good credentials get a token, anything else gets a 401 with the backend's real error shape. It's a tiny fake, not a stub.</li>
+  <li><strong><code>fakeJwt</code></strong> builds an unsigned token whose <code>exp</code> is an hour away. That's enough to pass <code>accessGuard</code>'s client-side check, since nothing in the browser can verify signatures anyway (Chapter 15).</li>
+  <li><strong><code>REAL_BACKEND</code></strong> switches the mocks off, so the same specs run against a real stack. One suite, two modes.</li>
+</ul>
+<p>The <code>notifications</code> mock exists for Chapter 19. Until then you can leave that route out. A route nobody calls costs nothing.</p>
+</li>
+
+<li><h4>The specs: four now, two more in Chapter 19</h4>
+<figure class="code"><figcaption>frontend/angular/e2e/login.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { test, expect, login, customers, REAL_BACKEND } from './fixtures';
+
+test.describe('Login', () =&gt; {
+  test('renders the sign-in form', async ({ page }) =&gt; {
+    await page.goto('/');
+
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole('heading', { name: 'Sign in to your account' })).toBeVisible();
+    await expect(page.getByLabel('Email')).toBeVisible();
+    await expect(page.getByLabel('Password')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Login' })).toBeDisabled();
+  });
+
+  test('shows an error for wrong credentials', async ({ page }) =&gt; {
+    await login(page, 'jane@amigoscode.com', 'definitely-wrong-password');
+
+    await expect(page.getByTestId('login-error')).toContainText('Login and / or password is incorrect');
+    await expect(page).toHaveURL(/\/login$/);
+  });
+
+  test('logs in and shows the customer cards', async ({ page }) =&gt; {
+    await login(page);
+
+    await expect(page).toHaveURL(/\/customers$/);
+    await expect(page.getByRole('button', { name: 'Create customer' })).toBeVisible();
+    const cards = page.getByTestId('customer-card');
+    if (REAL_BACKEND) {
+      await expect(cards.first()).toBeVisible();
+    } else {
+      await expect(cards).toHaveCount(customers.length);
+      await expect(cards.first()).toContainText('Jane Doe');
+      await expect(cards.nth(1)).toContainText('john@amigoscode.com');
+    }
+  });
+
+  test('redirects anonymous users from /customers to /login', async ({ page }) =&gt; {
+    await page.goto('/customers');
+    await expect(page).toHaveURL(/\/login$/);
+  });
+});</code></pre></figure>
+<p>What each one proves that nothing cheaper does:</p>
+<ol>
+  <li><strong>renders the sign-in form:</strong> the empty-path redirect, the lazy login chunk loading in a real browser, labels correctly associated with inputs (or <code>getByLabel</code> would fail), and the button disabled on load.</li>
+  <li><strong>wrong credentials:</strong> the whole failure path. Real form typing, real <code>fetch</code>, a 401 from the mock, our error handling, the message rendered and visible, and no navigation.</li>
+  <li><strong>logs in and shows cards:</strong> the happy path across two pages. Login, token stored, guard allows <code>/customers</code>, interceptor attaches the token, list rendered. The <code>REAL_BACKEND</code> branch relaxes to "at least one card", because a real database has whatever it has.</li>
+  <li><strong>redirects anonymous users:</strong> the guard, on the real route, in a real browser. It's the e2e twin of the routing exercise above.</li>
+</ol>
+<p>Every assertion is a web-first <code>expect(locator)…</code>, which <em>retries</em> until it passes or times out (5 s by default). There are no <code>waitForTimeout</code> sleeps anywhere. Those are the main source of flaky e2e suites.</p>
+<p>Chapter 19 adds <code>e2e/activity.spec.ts</code> with two more. "shows notifications on a timeline" clicks the Activity link and checks two items newest-first, with their <code>data-type</code> and labels. "sends the Bearer token to the notification API" uses <code>page.waitForRequest('**/api/v1/notifications**')</code> and asserts the <code>authorization</code> header matches <code>/^Bearer .+\..+\..+/</code>. That second one is skipped against a real backend (<code>test.skip(REAL_BACKEND, …)</code>), because it's about our client's behaviour, not the server's data.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>fixtures</code> opens <code>e2e/fixtures.ts</code>. <kbd>g</kbd><kbd>d</kbd> on <code>login</code> in a spec jumps to the helper.</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>data-testid</code> to list every test id the app exposes. Cross-check it against what the specs use.</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> for a terminal, then <code>npx playwright test --ui</code> for Playwright's watch-mode UI, or <code>npx playwright test -g "wrong credentials"</code> for one test.</li>
+  <li><code>:term npx playwright show-report</code> opens the last HTML report after a failure.</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="checkpoint"><p class="t">Checkpoint: npm run e2e</p><p>Make sure nothing else is on port 4200 (or let Playwright reuse your running <code>npm start</code>). This is the final repo, so all six specs run, including Chapter 19's two Activity specs. On your Chapter 16 project you'll see the four Login specs.</p>
+<figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ npm run e2e
+
+&gt; angular@0.0.0 e2e
+&gt; playwright test
+
+Running 6 tests using 5 workers
+
+[WebServer] 9:32:42 PM [vite] (client) [console.warn] [PrimeUI] PrimeUI license is not configured.
+  ✓  4 [chromium] › e2e/login.spec.ts:4:3 › Login › renders the sign-in form (662ms)
+  ✓  1 [chromium] › e2e/login.spec.ts:14:3 › Login › shows an error for wrong credentials (990ms)
+  ✓  6 [chromium] › e2e/login.spec.ts:36:3 › Login › redirects anonymous users from /customers to /login (429ms)
+  ✓  5 [chromium] › e2e/activity.spec.ts:27:3 › Activity › sends the Bearer token to the notification API (1.4s)
+  ✓  2 [chromium] › e2e/activity.spec.ts:4:3 › Activity › shows notifications on a timeline (1.5s)
+  ✓  3 [chromium] › e2e/login.spec.ts:21:3 › Login › logs in and shows the customer cards (1.8s)
+
+  6 passed (6.5s)</code></pre></figure>
+<p>The <code>[PrimeUI] PrimeUI license is not configured.</code> lines are the licence warning from Chapter 15, printed once per browser page. Harmless. The order of the ✓ lines changes run to run because <code>fullyParallel</code> runs them on five workers.</p></div>
+
+<div class="exercise"><p class="t">An e2e test for creating a customer</p>
+<p>No e2e test covers the drawer. Write <code>e2e/customers.spec.ts</code>: log in, click "Create customer", fill Name, Email, Age, Password, pick FEMALE, Submit. Assert the success toast "Customer Ada Lovelace was successfully saved" is visible <em>and</em> that the POST body the app sent has the right fields.</p>
+<details><summary>Hint</summary><p>Register an extra <code>page.route('**/api/v1/customers', …)</code> in the test. Handlers registered later win, so yours sees the request first. For non-POSTs call <code>route.fallback()</code> to hand over to the fixture's mock. Capture <code>route.request().postDataJSON()</code>. Don't guess roles: when a locator times out, open <code>test-results/…/error-context.md</code>, which holds the page's accessibility snapshot.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// e2e/customers.spec.ts
+import { test, expect, login } from './fixtures';
+
+test('creates a customer through the drawer', async ({ page }) =&gt; {
+  let posted: unknown;
+  // Registered after the auto-fixture's mocks, so this handler wins for POSTs.
+  await page.route('**/api/v1/customers', async route =&gt; {
+    if (route.request().method() !== 'POST') {
+      return route.fallback();
+    }
+    posted = route.request().postDataJSON();
+    await route.fulfill({ status: 200 });
+  });
+
+  await login(page);
+  await page.getByRole('button', { name: 'Create customer' }).click();
+
+  const drawer = page.getByRole('complementary');
+  await drawer.getByLabel('Name').fill('Ada Lovelace');
+  await drawer.getByLabel('Email').fill('ada@amigoscode.com');
+  await drawer.getByLabel('Age').fill('36');
+  await drawer.getByLabel('Password').fill('secret');
+  await drawer.getByRole('combobox').click();
+  await page.getByRole('option', { name: 'FEMALE' }).click();
+  await drawer.getByRole('button', { name: 'Submit' }).click();
+
+  await expect(page.getByText('Customer Ada Lovelace was successfully saved')).toBeVisible();
+  expect(posted).toMatchObject({ name: 'Ada Lovelace', email: 'ada@amigoscode.com', age: 36, gender: 'FEMALE' });
+});</code></pre>
+<p>A true story from writing this. My first version used <code>page.getByRole('dialog')</code> for the drawer and <code>getByRole('combobox', { name: 'Gender' })</code>, and it timed out after 30 s. The snapshot in <code>error-context.md</code> showed the truth: PrimeNG's drawer has the role <code>complementary</code>, not <code>dialog</code>, Age is a <code>spinbutton</code> (it's <code>type="number"</code>; <code>getByLabel</code> still finds it), and the select's combobox is named by its placeholder, <code>"Select an option"</code>, not by the Gender label. With the locators fixed it passes:</p>
+<pre><code class="language-bash">Running 1 test using 1 worker
+  ✓  1 [chromium] › e2e/customers.spec.ts:3:1 › creates a customer through the drawer (3.1s)
+  1 passed (10.9s)</code></pre>
+<p>That's a free accessibility audit. The select not being named "Gender" for screen readers is a small real a11y bug that only a real browser test surfaced. Also note <code>age: 36</code> arrives as a number: Angular's number input plus the typed form did that, and only a real browser proves it.</p></details></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>npx playwright codegen http://localhost:4200</code> opens a browser and writes Playwright code as you click. It's great for discovering the locators PrimeNG really exposes, and it would have saved me the dialog/complementary detour above. Also handy: <code>npx playwright test --headed</code> to watch the browser, <code>--debug</code> to step through with the inspector, and <code>-g "pattern"</code> to run tests by name.</p></div>
+
+<div class="callout warn"><p class="t">Gotcha: e2e mocks can drift from the real API</p><p>Every mock is a claim about the server. If the backend renames <code>customerDTO</code>, all six Playwright tests stay green while production breaks. That's exactly the drift Chapter 19 tackles with a shared contract fixture used by both frontends, and Chapter 20 settles for real with full-stack journeys. Keep the mocks honest by copying shapes from real responses, never from memory.</p></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Which bug would the Playwright suite catch that none of the 47 Vitest tests would?</p>
+  <div class="opts">
+    <button data-k="a" type="button">CustomerService calls /api/v1/customer (missing s).</button>
+    <button data-k="b" type="button">A CSS change makes the drawer overlay cover the Login button so it can't be clicked.</button>
+    <button data-k="c" type="button">isTokenExpired compares seconds to milliseconds.</button>
+  </div>
+  <p class="explain">jsdom has no layout, so <code>button.click()</code> works even on a covered button. Playwright's <code>click()</code> checks the element is visible, stable and receives the pointer event. The wrong URL is caught by the service spec, and the seconds/milliseconds mix-up by the guard's unit tests.</p>
+</div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>Playwright is built at Microsoft by engineers who previously created Puppeteer on Google's Chrome team. One of the main differences they set out to make: Playwright drives Chromium, Firefox and WebKit with one API, and auto-waits on every action.</p></div>
+
+<h2 id="ci">CI: the workflow in its final form</h2>
+
+<figure class="code"><figcaption>.github/workflows/frontend-angular-ci.yml (matches the repo)</figcaption>
+<pre><code class="language-yaml">name: Frontend Angular CI
+
+on:
+  push:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  pull_request:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-angular-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: frontend/angular
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Angular 22 requires Node ^22.22.3 || ^24.15.0 || &gt;=26
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/angular/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/angular/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build (production)
+        run: npm run build
+
+      - name: Unit tests (Vitest via @angular/build:unit-test)
+        run: npm test
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E tests (Playwright, mocked backend)
+        run: npm run e2e
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/angular/playwright-report
+          retention-days: 7</code></pre></figure>
+
+<p>Line by line, the decisions:</p>
+<ul>
+  <li><strong><code>paths</code> filters:</strong> a backend-only commit doesn't wake this workflow. The workflow file is in its own filter, so editing CI tests CI.</li>
+  <li><strong><code>node-version-file: …/.nvmrc</code>:</strong> CI uses the same Node as your laptop, from one file. No "works on my machine with Node 22.17".</li>
+  <li><strong><code>cache: npm</code></strong> keyed on the lockfile, and <strong><code>npm ci</code></strong> (not <code>install</code>) for an exact, reproducible install that fails if the lockfile and <code>package.json</code> disagree.</li>
+  <li><strong>Order: build → unit → e2e.</strong> Cheapest and most precise failures first. A type error fails in about a minute, without ever downloading a browser.</li>
+  <li><strong><code>--with-deps chromium</code></strong> installs only Chromium plus its Linux system libraries. Installing all three browsers would cost minutes for nothing.</li>
+  <li><strong><code>CI=true</code></strong> is set by GitHub automatically, which flips our Playwright config to <code>forbidOnly</code>, one retry, the github+html reporters and a fresh <code>ng serve</code>.</li>
+  <li><strong>Report upload only <code>if: failure()</code></strong>, kept 7 days. When a test fails you download the HTML report, open the trace, and see the DOM at the failing step.</li>
+  <li><strong><code>permissions: contents: read</code></strong> and <strong><code>timeout-minutes: 20</code></strong>: least privilege for the token, and a hung <code>ng serve</code> can't burn six hours of runner time. Chapter 24 covers both properly.</li>
+</ul>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>One job, sequential stages, is the right shape for a 40-second suite. You could split unit and e2e into parallel jobs, but each job pays for its own checkout, Node setup and <code>npm ci</code>, which costs more than it saves at this size. Split when the e2e stage gets slow enough that developers wait on it. Then shard Playwright (<code>--shard=1/3</code>) across a matrix rather than adding more stages.</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>The workflow has <code>workflow_dispatch</code>, so you can run it on demand from the terminal: <code>gh workflow run frontend-angular-ci.yml --ref your-branch</code>, then <code>gh run watch</code> to follow it live, and <code>gh run view --log-failed</code> to read only the failing step's log.</p></div>
+
+<div class="callout warn"><p class="t">Gotcha: the double trigger</p><p>Look at <code>on:</code>. <code>push</code> has no branch filter, and <code>pull_request</code> is also there. Push a commit to a branch that has an open PR, and GitHub fires <em>both</em> events, so the whole pipeline runs twice. The <code>concurrency</code> group doesn't save you: <code>github.ref</code> is <code>refs/heads/your-branch</code> for the push and <code>refs/pull/42/merge</code> for the PR, so they're different groups and neither cancels the other. It's still present in the repo's workflow. It's not wrong, just wasteful: double the minutes and two identical checks on the PR.</p></div>
+
+<div class="exercise"><p class="t">Fix the double trigger</p>
+<p>Change the workflow so a push to a PR branch runs the pipeline once, while pushes to <code>main</code> (after merge) still run.</p>
+<details><summary>Hint</summary><p>Two common fixes. Restrict <code>push</code> to <code>main</code>, so feature branches are tested through their PR. Or keep both triggers and make the concurrency group identical for both events using <code>github.head_ref</code>, which is only set on PR events.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">on:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  pull_request:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  # same group for a branch's push and its PR, so a newer run cancels the older one
+  group: frontend-angular-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true</code></pre>
+<p>The <code>branches: [main]</code> line alone fixes the duplication. The concurrency tweak is belt and braces: if someone re-adds branch pushes later, the two runs still share a group, and the newer one cancels the older. The trade-off is that a branch with no PR no longer gets CI on push, which is fine if your team always opens PRs (ours does, per Chapter 2's branch strategy). Chapter 24 applies the same pattern to every workflow.</p></details></div>
+
+<h2 id="test-map">The final Angular test map</h2>
+
+<p>Here's everything in the repo at the end of Chapter 19, with what each spec proves. The rows Chapter 19 adds are marked.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>What</th><th>Spec</th><th>Tests</th><th>Type</th><th>Proves</th></tr></thead>
+<tbody>
+<tr><td>Login call</td><td><code>authentication.service.spec.ts</code></td><td>2</td><td>unit</td><td>URL, verb, body; 401 propagated</td></tr>
+<tr><td>Customer calls</td><td><code>customer.service.spec.ts</code></td><td>4</td><td>unit</td><td>REST paths and bodies</td></tr>
+<tr><td>Notification call (Ch 19)</td><td><code>notification.service.spec.ts</code></td><td>2</td><td>unit</td><td>plain array and Spring <code>Page</code> both unwrapped</td></tr>
+<tr><td>Token header</td><td><code>auth.interceptor.spec.ts</code></td><td>4</td><td>unit</td><td>added to :8080 and :8081; keeps headers; anonymous untouched</td></tr>
+<tr><td>Guard logic</td><td><code>access.guard.spec.ts</code></td><td>6</td><td>unit</td><td>valid/expired/missing/garbage; boundary; no-<code>exp</code></td></tr>
+<tr><td>Login page</td><td><code>login.component.spec.ts</code></td><td>6</td><td>component</td><td>validation, store + navigate, 401 message</td></tr>
+<tr><td>Customer page</td><td><code>customer.component.spec.ts</code></td><td>5</td><td>component (mocked service)</td><td>cards, spinner, drawer, update + reload, confirm then delete</td></tr>
+<tr><td>Card</td><td><code>customer-card.component.spec.ts</code></td><td>3</td><td>component</td><td>render, computed avatar, outputs</td></tr>
+<tr><td>Form</td><td><code>manage-customer.component.spec.ts</code></td><td>7</td><td>component</td><td>validators per mode, effect pre-fill, payload shape</td></tr>
+<tr><td>Activity page (Ch 19)</td><td><code>activity.component.spec.ts</code></td><td>5</td><td>integration-style (real service + HttpTestingController)</td><td>timeline order, contract labels, empty, error, refresh</td></tr>
+<tr><td>Header</td><td><code>header-bar.component.spec.ts</code></td><td>2</td><td>component</td><td>username/role, anonymous fallback</td></tr>
+<tr><td>Menu</td><td><code>menu-bar.component.spec.ts</code></td><td>1</td><td>component</td><td>Customers and Activity <code>href</code>s</td></tr>
+<tr><td colspan="2"><strong>Vitest total</strong></td><td><strong>47</strong></td><td colspan="2">12 files, about 4 s</td></tr>
+<tr><td>Login journeys</td><td><code>e2e/login.spec.ts</code></td><td>4</td><td>e2e (mocked API)</td><td>form, 401 message, login → cards, anonymous redirect</td></tr>
+<tr><td>Activity journeys (Ch 19)</td><td><code>e2e/activity.spec.ts</code></td><td>2</td><td>e2e (mocked API)</td><td>timeline newest-first; Bearer sent to :8081</td></tr>
+<tr><td colspan="2"><strong>Playwright total</strong></td><td><strong>6</strong></td><td colspan="2">Chromium, about 7 s</td></tr>
+<tr><td>Whole system</td><td>Chapter 20 <code>e2e-tests</code></td><td>(Ch 20)</td><td>full-stack E2E</td><td>real browser → real API → Postgres → Kafka → notification service</td></tr>
+</tbody></table></div>
+
+<p>The exercises in this chapter and Chapter 15 add a routing spec, the interceptor login-gap test, register specs, error-path service tests, a sign-out test and a create-customer e2e. With all of them in a copy of the repo I ran 57 Vitest tests in 15 files, all green. They aren't in the repo; they're yours to add.</p>
+
+<h2 id="mission">Mission: an integration test for the register flow</h2>
+
+<div class="mission"><p class="t">Register, end to end, without a browser</p>
+<p>Chapter 15's register exercise stubbed both services. Now write the integration-style version: a real <code>RegisterComponent</code>, real <code>CustomerService</code>, real <code>AuthenticationService</code>, the real <code>authInterceptor</code>, and only the network faked with <code>HttpTestingController</code>. Prove four things: (1) the first request is <code>POST /api/v1/customers</code> with no <code>Authorization</code> header (nobody is logged in yet); (2) the login request is <em>not</em> sent until registration responds (that's <code>switchMap</code>); (3) login is <code>POST /api/v1/auth/login</code> with <code>{ username: email, password }</code>; (4) after both respond, the token is stored and we navigate to <code>/customers</code>. Then run coverage with <code>--coverage-include='src/app/**/*.ts'</code> in a scratch copy and watch <code>register</code> go from 0% to covered.</p>
+<details><summary>Hint</summary><p>Use the matcher-object form <code>expectOne({ method: 'POST', url })</code>. For (2), call <code>httpMock.expectNone('…/auth/login')</code> <em>before</em> flushing the register request. Spy on <code>Router.navigate</code> as usual.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// src/app/components/register/register.integration.spec.ts
+import { TestBed } from '@angular/core/testing';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { Router, provideRouter } from '@angular/router';
+import { RegisterComponent } from './register.component';
+import { authInterceptor } from '../../services/interceptor/auth.interceptor';
+
+// Integration-style: real component + real services + real interceptor; only the network is fake.
+describe('Register flow (component + services + interceptor)', () =&gt; {
+  it('POSTs the customer, then logs in, then stores the token and navigates', async () =&gt; {
+    TestBed.configureTestingModule({
+      imports: [RegisterComponent],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting()
+      ]
+    });
+    const httpMock = TestBed.inject(HttpTestingController);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    const fixture = TestBed.createComponent(RegisterComponent);
+    await fixture.whenStable();
+
+    fixture.componentInstance.form.setValue({
+      name: 'Jane', email: 'jane@amigoscode.com', age: 30, password: 'pw', gender: 'FEMALE'
+    });
+    fixture.componentInstance.createAccount();
+
+    const register = httpMock.expectOne({ method: 'POST', url: 'http://localhost:8080/api/v1/customers' });
+    expect(register.request.headers.has('Authorization')).toBe(false); // nobody logged in yet
+    httpMock.expectNone('http://localhost:8080/api/v1/auth/login');  // switchMap waits
+    register.flush(null);
+
+    const login = httpMock.expectOne({ method: 'POST', url: 'http://localhost:8080/api/v1/auth/login' });
+    expect(login.request.body).toEqual({ username: 'jane@amigoscode.com', password: 'pw' });
+    login.flush({ token: 'jwt', customerDTO: { id: 1, username: 'jane@amigoscode.com' } });
+
+    expect(JSON.parse(localStorage.getItem('user')!).token).toBe('jwt');
+    expect(navigate).toHaveBeenCalledWith(['customers']);
+    httpMock.verify();
+  });
+});</code></pre>
+<p>It passes against the repo's code (I ran it alongside the other exercise solutions: 15 files, 57 tests, all green). Compare it with the stubbed version from Chapter 15. That one would still pass if someone swapped <code>switchMap</code> for <code>mergeMap</code> plus a parallel call, or broke the service URLs. This one wouldn't. The price is that it knows URLs and request shapes, so it breaks when they change. That's the integration trade-off in one file. Keep both: the stubbed test pins the component's UI behaviour, and this one pins the flow.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+
+<div class="tiles">
+  <div class="tile"><b>47</b><span>Vitest tests (final repo)</span></div>
+  <div class="tile"><b>6</b><span>Playwright tests</span></div>
+  <div class="tile"><b>~4 s</b><span>unit + component suite</span></div>
+  <div class="tile"><b>3</b><span>CI stages: build, unit, e2e</span></div>
+</div>
+
+<ul>
+  <li><code>ng test</code> compiles specs with the app's esbuild pipeline and runs them in Vitest on jsdom, zoneless, with a setup file that keeps tests isolated. Karma is history.</li>
+  <li>TestBed is a per-test injector: substitute with <code>useValue</code>, drive with <code>setInput</code>, and always <code>await fixture.whenStable()</code> before asserting on the DOM.</li>
+  <li><code>HttpTestingController</code> fakes only the last hop. <code>expectOne</code>/<code>match</code>/<code>expectNone</code> find requests, <code>flush</code>/<code>error</code> answer them, and <code>verify</code> catches leftovers.</li>
+  <li>Unit, component, integration-style and e2e each catch a different class of bug. You've seen which is which in our own code, and which ones cost more.</li>
+  <li>Coverage pointed at real gaps (sign-out, register, routes), and also showed how much the reported number depends on what you include.</li>
+  <li>Playwright drives the real app with <code>page.route</code> mocks through an auto-fixture, and the same specs can run against a real stack. CI runs build, unit and e2e on every change, and you know how to remove its double trigger.</li>
+</ul>
+
+<p>Both frontends are now built and tested. Next, Part D brings in events: <a href="17-kafka-outbox.html">Chapter 17: Kafka and the outbox</a>, where a customer change becomes a message that the notification service, and eventually both frontends' Activity pages, can react to.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

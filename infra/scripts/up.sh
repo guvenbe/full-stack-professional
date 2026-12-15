@@ -2,6 +2,8 @@
 # Start LocalStack (+ fallback Kafka) and create all infrastructure with Terraform.
 #   infra/scripts/up.sh            # start + init + apply
 #   SKIP_APPLY=1 infra/scripts/up.sh   # only start the containers
+#   TF_VAR_enable_assistant=true TF_VAR_enable_realtime=true infra/scripts/up.sh
+#                                      # + the optional services (README "Optional services")
 source "$(dirname "$0")/lib.sh"
 
 : "${LOCALSTACK_AUTH_TOKEN:?LOCALSTACK_AUTH_TOKEN must be set (LocalStack Pro is needed for RDS/ECS/ECR/ELBv2)}"

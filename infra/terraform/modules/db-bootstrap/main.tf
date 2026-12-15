@@ -15,6 +15,8 @@
 #
 # Least privilege inside the DB: each service gets its own login role that can
 # only work in its own database; the master user is for admins/Terraform only.
+# Optionally (services[*].extensions) it also creates Postgres extensions such
+# as pgvector in a service database.
 # -----------------------------------------------------------------------------
 
 resource "random_password" "service" {
@@ -112,4 +114,51 @@ resource "aws_secretsmanager_secret_version" "service_db" {
     username = postgresql_role.service[each.key].name
     password = random_password.service[each.key].result
   })
+}
+
+# ---- Extensions (optional, e.g. pgvector for assistant-service) --------------
+# Flattened to one entry per (service, extension): key "assistant/vector".
+locals {
+  extensions = merge([
+    for k, v in var.services : {
+      for ext in v.extensions : "${k}/${ext}" => { service = k, database = v.database, extension = ext }
+    }
+  ]...)
+
+  # databases (created above) that need the admin user to connect for CREATE EXTENSION
+  extension_databases = { for k, v in var.services : k => v if length(v.extensions) > 0 && v.database != var.initial_database }
+}
+
+# PUBLIC lost CONNECT above, and the admin (RDS master) is not the owner, so it
+# could no longer open a session on the service database. Grant it back to
+# the admin only. (The provider temporarily assumes the owner role to grant.)
+resource "postgresql_grant" "admin_extension_access" {
+  for_each = local.extension_databases
+
+  database    = postgresql_database.service[each.key].name
+  role        = var.admin_role
+  object_type = "database"
+  privileges  = ["CONNECT", "CREATE"]
+
+  lifecycle {
+    precondition {
+      condition     = var.admin_role != null
+      error_message = "admin_role must be set when a service lists extensions."
+    }
+  }
+
+  depends_on = [postgresql_grant.revoke_public_connect]
+}
+
+# CREATE EXTENSION as the admin: on RDS only rds_superuser may create pgvector
+# (it is not a "trusted" extension), so the app's own Flyway
+# `CREATE EXTENSION IF NOT EXISTS vector` becomes a no-op.
+resource "postgresql_extension" "this" {
+  for_each = local.extensions
+
+  name         = each.value.extension
+  database     = try(postgresql_database.service[each.value.service].name, each.value.database)
+  drop_cascade = var.extension_drop_cascade
+
+  depends_on = [postgresql_grant.admin_extension_access]
 }

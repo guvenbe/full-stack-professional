@@ -174,6 +174,20 @@ resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
   to_port                      = tonumber(each.value)
 }
 
+# Service-to-service ports (e.g. gRPC event-gateway -> event-analytics:50051).
+# Source = the app SG itself ("self" reference): only tasks inside the app tier
+# may connect; the ALB and the internet cannot. Empty by default.
+resource "aws_vpc_security_group_ingress_rule" "app_internal" {
+  for_each = toset([for p in var.internal_app_ports : tostring(p)])
+
+  security_group_id            = aws_security_group.app.id
+  description                  = "Internal port ${each.value} from other app tasks only"
+  referenced_security_group_id = aws_security_group.app.id
+  ip_protocol                  = "tcp"
+  from_port                    = tonumber(each.value)
+  to_port                      = tonumber(each.value)
+}
+
 resource "aws_vpc_security_group_egress_rule" "app_all" {
   security_group_id = aws_security_group.app.id
   description       = "Apps call RDS, MSK, S3, Secrets Manager, ECR"

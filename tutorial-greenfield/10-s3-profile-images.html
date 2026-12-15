@@ -1,0 +1,1405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 10: Profile images on S3 · Full Stack Greenfield</title>
+<meta name="claude:search" content="Add customer profile pictures: object storage theory (buckets, keys, prefixes, presigned URLs versus proxying through the API, why blobs don't belong in Postgres), the s3 package with the AWS SDK v2, a FakeS3 for local runs, multipart upload and download endpoints, a mocked S3Client unit test, a LocalStack-backed integration test, running against LocalStack S3, and the Terraform s3 module with versioning, encryption and a public access block, plus its terraform test.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 10</p>
+    <h1>Profile images on S3: bytes in a bucket, a pointer in Postgres</h1>
+    <p class="lede">Customers get faces. You'll accept multipart uploads, store the bytes in S3 (LocalStack on your laptop), keep only a small id in the database, and describe a locked-down bucket in Terraform with a test that proves it stays locked.</p>
+    <div class="meta"><span>~75 min</span><span>AWS SDK v2</span><span>multipart</span><span>LocalStack S3</span><span>terraform test</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The browser uploads an image to the API as multipart form data; the API writes the bytes to an S3 bucket under profile-images, customer id, image id, and stores only the image id in Postgres.">
+      <defs>
+        <marker id="g10h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g10h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="16" y="40" width="120" height="70" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="200" y="40" width="130" height="70" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="380" y="20" width="126" height="140" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="392" y="74" width="102" height="22" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="392" y="104" width="102" height="22" rx="4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="200" y="210" width="130" height="90" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M136 75H196" marker-end="url(#g10h-a)"/>
+        <path d="M330 75H376" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g10h-b)"/>
+        <path d="M265 110V206" marker-end="url(#g10h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="76" y="72">Browser</text>
+        <text x="76" y="90" font-size="11">&lt;input type=file&gt;</text>
+        <text x="166" y="66" font-size="11">multipart</text>
+        <text x="265" y="72">customer API</text>
+        <text x="265" y="90" font-size="11">S3Service</text>
+        <text x="443" y="60">S3 bucket</text>
+        <text x="443" y="89" font-size="10">profile-images/1/…</text>
+        <text x="443" y="119" font-size="10">profile-images/2/…</text>
+        <text x="443" y="148" font-size="10">bytes live here</text>
+        <text x="265" y="240">Postgres</text>
+        <text x="265" y="262" font-size="11">profile_image_id</text>
+        <text x="265" y="280" font-size="11">= one UUID</text>
+        <text x="340" y="160" font-size="11">pointer only</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: where do the bytes go?</h2>
+<p>A profile picture is a few hundred kilobytes to a few megabytes of bytes nobody will ever query. You never write <code>WHERE pixel_42 = 'blue'</code>. You store it, you hand it back, occasionally you replace it. Our test image, <code>female.jpeg</code>, is 2,228,527 bytes. The whole customer row it belongs to is maybe 200 bytes. That ratio is the whole design question.</p>
+<p>There are three places you could put those bytes:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Option</th><th>Good</th><th>Bad</th></tr></thead>
+<tbody>
+<tr><td><code>bytea</code> column in Postgres</td><td>One system, transactional with the row, backups include it</td><td>Bloats the database, backups and replicas; every image read goes through your scarcest resource (DB connections); a single field tops out at 1 GB</td></tr>
+<tr><td>Local disk on the API server</td><td>Trivial</td><td>Dies with the container; two API instances see different files; no redundancy</td></tr>
+<tr><td>Object storage (S3)</td><td>Built for exactly this: cheap, durable, infinitely large, served over HTTP</td><td>A second system; not transactional with Postgres; needs credentials and an SDK</td></tr>
+</tbody></table></div>
+<p>We pick object storage, and keep the classic shape: <strong>bytes in S3, a pointer in Postgres</strong>. The <code>profile_image_id</code> column has been waiting for this since V2 back in Chapter 6: a <code>VARCHAR(36)</code> (exactly the length of a UUID string) with a unique constraint.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>I've inherited a database where someone stored PDFs in a <code>bytea</code> column "because it was simpler". It was simple until the nightly backup took six hours and a restore took a day. Databases are for data you query. Files go to file storage. The one honest argument for <code>bytea</code> is transactional consistency, and we'll look that trade-off in the eye at the end of this chapter.</p></div>
+
+<h3>The S3 model in five sentences</h3>
+<ul>
+  <li>A <strong>bucket</strong> is a container with a globally unique name (3 to 63 lowercase characters) living in one region.</li>
+  <li>An <strong>object</strong> is bytes plus metadata (content type, size, ETag, your own key/value pairs), addressed by a <strong>key</strong>: any string up to 1,024 bytes.</li>
+  <li>There are <strong>no folders</strong>. <code>profile-images/1/abc</code> is one flat key; tools <em>pretend</em> there are folders by splitting keys on <code>/</code>. The part before the last slash is called a <strong>prefix</strong>.</li>
+  <li>You don't edit an object, you replace it. With <strong>versioning</strong> on, the old one is kept as a "noncurrent version".</li>
+  <li>Since December 2020 S3 is <strong>strongly consistent</strong>: once a PUT returns, every GET sees the new bytes.</li>
+</ul>
+<p>Our key layout is <code>profile-images/{customerId}/{profileImageId}</code>. Here it is in a real bucket (LocalStack), listed at three levels. Watch the <code>PRE</code> lines: that's the CLI inventing folders out of prefixes.</p>
+<figure class="code"><figcaption>Terminal: real output against LocalStack S3</figcaption>
+<pre><code class="language-bash">$ aws s3 ls s3://fsp-localstack-customer-images --recursive
+2026-12-14 21:38:56    2228527 profile-images/1/0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b
+2026-12-14 21:38:58    2228527 profile-images/2/7d1e9a44-3b2c-4e8f-8a51-6f0c2b3d4e5f
+
+$ aws s3 ls s3://fsp-localstack-customer-images/profile-images/
+                           PRE 1/
+                           PRE 2/
+
+$ aws s3 ls s3://fsp-localstack-customer-images/profile-images/1/
+2026-12-14 21:38:56    2228527 0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b</code></pre></figure>
+<p>Why the customer id in the key at all, if the image id is unique? Because prefixes are how you operate on groups: "delete everything for customer 42" is one prefix, an IAM policy can say "only <code>profile-images/*</code>", and a lifecycle rule can target a prefix. And why a fresh UUID per upload rather than <code>profile-images/42/avatar</code>? Because a new key per version means browsers and CDNs never serve a stale cached image, and two concurrent uploads can't overwrite each other's bytes.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>Amazon S3 launched on 14 March 2006, Pi Day, and is designed for 99.999999999% ("eleven nines") durability of objects. One object can be up to 5 TB, though a single PUT tops out at 5 GB; bigger ones go up as a multipart upload of up to 10,000 parts.</p></div>
+
+<h3>Proxy through the API, or presigned URLs?</h3>
+<p>Once the bytes are in S3, how does a browser get them? Two designs:</p>
+<figure class="diagram"><svg viewBox="0 0 720 300" role="img" aria-label="Left, proxying: the browser asks the API, the API reads from S3 and streams the bytes back. Right, presigned URL: the browser asks the API for a URL, the API signs one locally without calling S3, and the browser downloads directly from S3.">
+  <defs>
+    <marker id="g10a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g10a-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="175" y="24" text-anchor="middle">A. Proxy (what we build)</text>
+  <rect class="box sky" x="20" y="44" width="90" height="40" rx="8"/><text class="lbl" x="65" y="69" text-anchor="middle">Browser</text>
+  <rect class="box hl" x="130" y="44" width="90" height="40" rx="8"/><text class="lbl acc" x="175" y="69" text-anchor="middle">API</text>
+  <rect class="box" x="240" y="44" width="90" height="40" rx="8"/><text class="lbl" x="285" y="69" text-anchor="middle">S3</text>
+  <path class="ln dash" d="M65 84V280"/><path class="ln dash" d="M175 84V280"/><path class="ln dash" d="M285 84V280"/>
+  <path class="ln" d="M65 110H171" marker-end="url(#g10a-a)"/><text class="sm" x="118" y="104" text-anchor="middle">GET image</text>
+  <path class="ln" d="M175 140H281" marker-end="url(#g10a-a)"/><text class="sm" x="228" y="134" text-anchor="middle">GetObject</text>
+  <path class="ln acc" d="M285 170H179" marker-end="url(#g10a-b)"/><text class="sm" x="232" y="164" text-anchor="middle">2 MB</text>
+  <path class="ln acc" d="M175 200H69" marker-end="url(#g10a-b)"/><text class="sm" x="122" y="194" text-anchor="middle">2 MB</text>
+  <text class="sm" x="175" y="236" text-anchor="middle">bytes cross the API twice</text>
+  <text class="sm" x="175" y="254" text-anchor="middle">simple, one auth model</text>
+  <text class="ttl" x="545" y="24" text-anchor="middle">B. Presigned URL</text>
+  <rect class="box sky" x="390" y="44" width="90" height="40" rx="8"/><text class="lbl" x="435" y="69" text-anchor="middle">Browser</text>
+  <rect class="box" x="500" y="44" width="90" height="40" rx="8"/><text class="lbl" x="545" y="69" text-anchor="middle">API</text>
+  <rect class="box" x="610" y="44" width="90" height="40" rx="8"/><text class="lbl" x="655" y="69" text-anchor="middle">S3</text>
+  <path class="ln dash" d="M435 84V280"/><path class="ln dash" d="M545 84V280"/><path class="ln dash" d="M655 84V280"/>
+  <path class="ln" d="M435 110H541" marker-end="url(#g10a-a)"/><text class="sm" x="488" y="104" text-anchor="middle">GET image-url</text>
+  <text class="sm" x="552" y="134">sign locally</text>
+  <path class="ln" d="M545 150H439" marker-end="url(#g10a-a)"/><text class="sm" x="492" y="144" text-anchor="middle">URL (10 min)</text>
+  <path class="ln" d="M435 190H651" marker-end="url(#g10a-a)"/><text class="sm" x="545" y="184" text-anchor="middle">GET ?X-Amz-Signature=…</text>
+  <path class="ln acc" d="M655 220H439" marker-end="url(#g10a-b)"/><text class="sm" x="545" y="214" text-anchor="middle">2 MB, straight from S3</text>
+  <text class="sm" x="545" y="254" text-anchor="middle">API never touches the bytes</text>
+</svg><figcaption>Proxying keeps everything behind one API and one auth model; presigned URLs take the bytes off your servers entirely. Note that signing is a local computation: no call to S3.</figcaption></figure>
+<p>A <strong>presigned URL</strong> is a normal S3 URL plus query parameters carrying a SigV4 signature computed with your credentials and an expiry. Anyone holding it can do exactly that one operation on exactly that key until it expires (at most 7 days with SigV4). Here's a real one from LocalStack, and it really works with a plain curl:</p>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">$ aws s3 presign s3://fsp-localstack-customer-images/profile-images/1/0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b --expires-in 300
+http://localhost:4599/fsp-localstack-customer-images/profile-images/1/0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b?X-Amz-Algorithm=AWS4-HMAC-SHA256&amp;X-Amz-Credential=test%2F20261215%2Feu-west-1%2Fs3%2Faws4_request&amp;X-Amz-Date=20261215T023909Z&amp;X-Amz-Expires=300&amp;X-Amz-SignedHeaders=host&amp;X-Amz-Signature=d4b3c326…
+
+$ curl -s -o /dev/null -w '%{http_code} %{size_download} bytes %{content_type}\n' "$URL"
+200 2228527 bytes image/jpeg</code></pre></figure>
+<p>(I mapped LocalStack to port 4599 for this run; yours will say 4566.)</p>
+<h3>Mini ADR: we proxy, for now</h3>
+<p>We stream images <strong>through the API</strong>. Reasons: one place for authentication and validation; the frontend just uses <code>&lt;img src="/api/v1/customers/1/profile-image"&gt;</code>; it works identically with the fake S3 we use in tests (a presigned URL to a fake doesn't mean much); and with images capped at 10 MB the extra traffic is fine for our scale. The cost we accept: every image byte crosses our API twice, and a slow client ties up a Tomcat thread. When that bites, presigned URLs are the escape hatch, and you'll build one in this chapter's mission.</p>
+<div class="callout senior"><p class="t">Senior's note: why the GET is public</p><p>Back in Chapter 9 we made <code>GET /api/v1/customers/*/profile-image</code> <code>permitAll</code>. That's the <code>&lt;img&gt;</code> tag's fault: a browser fetching an image URL sends cookies, but it will never add an <code>Authorization: Bearer</code> header. Since our auth is header-based, the image endpoint must be public or images can't render. The price: customer ids are sequential, so anyone can walk <code>/customers/1/…</code>, <code>/2/…</code> and download every profile picture. For avatars that's a common, accepted trade-off. For anything private (ID scans, invoices) it's not, and presigned URLs with short expiry are the right tool.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Add the AWS SDK v2 (via its BOM) and commons-io.</li>
+  <li>Write the <code>s3</code> package: <code>S3Buckets</code> (config), <code>S3Config</code> (client, with a switch to <code>FakeS3</code>), <code>S3Service</code>.</li>
+  <li>Unit-test <code>S3Service</code> with a mocked <code>S3Client</code>.</li>
+  <li>Add upload/download to <code>CustomerService</code> and two multipart endpoints to the controller.</li>
+  <li>Prove the round trip in <code>CustomerIT</code>; then run the real app against LocalStack S3.</li>
+  <li>Terraform: an <code>s3</code> module with versioning, encryption, public access block, ownership controls, lifecycle and a TLS-only policy, plus its <code>terraform test</code>.</li>
+</ul>
+<p><strong>Done means</strong>: upload a JPEG, see its id on the customer, download identical bytes, list the object in LocalStack, and <code>S3ServiceTest</code>, <code>CustomerIT</code> and the module test are green.</p>
+
+<h2 id="build-s3">Build: the s3 package</h2>
+<ol class="steps">
+<li><h4>Add the SDK through its BOM</h4>
+<p>The AWS SDK v2 is hundreds of small artifacts that must share one version. A BOM ("bill of materials") imported in <code>dependencyManagement</code> pins them all at once, so the <code>s3</code> dependency itself needs no version:</p>
+<figure class="code"><figcaption>backend/pom.xml (excerpt)</figcaption>
+<pre><code class="language-xml">&lt;properties&gt;
+    &lt;aws-sdk.version&gt;2.60.4&lt;/aws-sdk.version&gt;
+    &lt;commons-io.version&gt;2.22.0&lt;/commons-io.version&gt;
+&lt;/properties&gt;
+
+&lt;dependencyManagement&gt;
+    &lt;dependencies&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;software.amazon.awssdk&lt;/groupId&gt;
+            &lt;artifactId&gt;bom&lt;/artifactId&gt;
+            &lt;version&gt;${aws-sdk.version}&lt;/version&gt;
+            &lt;type&gt;pom&lt;/type&gt;
+            &lt;scope&gt;import&lt;/scope&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+&lt;/dependencyManagement&gt;
+
+&lt;!-- ===== AWS / misc ===== --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;software.amazon.awssdk&lt;/groupId&gt;
+    &lt;artifactId&gt;s3&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;commons-io&lt;/groupId&gt;
+    &lt;artifactId&gt;commons-io&lt;/artifactId&gt;
+    &lt;version&gt;${commons-io.version}&lt;/version&gt;
+&lt;/dependency&gt;</code></pre></figure>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>mvn -B -ntp dependency:tree -Dincludes=software.amazon.awssdk</code> shows exactly which SDK modules the <code>s3</code> artifact dragged in (auth, regions, http clients…) and proves they all share 2.60.4. When two libraries fight over a version, <code>dependency:tree</code> is the first thing I run.</p></div>
+</li>
+
+<li><h4>Configuration: region, bucket, and a mock switch</h4>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">aws:
+  region: eu-west-1
+  s3:
+    mock: true
+    buckets:
+      customer: fs-amigoscode-customer-test
+
+spring:
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 10MB</code></pre></figure>
+<p><code>aws.s3.mock: true</code> is the default so the app and the tests run with no AWS at all. Each environment flips it with <code>AWS_S3_MOCK=false</code> and names its bucket with <code>AWS_S3_BUCKETS_CUSTOMER</code> (Spring's relaxed binding turns those env vars into the properties). Spring's default multipart limits are 1 MB per file and 10 MB per request; phone photos blow through 1 MB, so we raise the file limit to 10 MB.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/s3/S3Buckets.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+@ConfigurationProperties(prefix = "aws.s3.buckets")
+public class S3Buckets {
+
+    private String customer;
+
+    public String getCustomer() {
+        return customer;
+    }
+
+    public void setCustomer(String customer) {
+        this.customer = customer;
+    }
+}</code></pre></figure>
+<p>A typed holder for <code>aws.s3.buckets.*</code>. Add a second bucket later and it's one field, not another <code>@Value</code> string scattered through the code.</p>
+</li>
+
+<li><h4>The client, and a fake that lives on your disk</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/s3/S3Config.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+
+@Configuration
+public class S3Config {
+
+    // @Value on @Bean method parameters instead of fields: no field injection
+    @Bean
+    public S3Client s3Client(@Value("${aws.region}") String awsRegion,
+                             @Value("${aws.s3.mock}") boolean mock) {
+        if (mock) {
+            return new FakeS3();
+        }
+        // Builder pattern (AWS SDK v2)
+        return S3Client.builder()
+                .region(Region.of(awsRegion))
+                .build();
+    }
+
+}</code></pre></figure>
+<p>Notice what's <em>not</em> there: no credentials and no endpoint. The SDK's <strong>default credentials chain</strong> looks for them itself: environment variables, <code>~/.aws</code> profiles, and on ECS the task role (Chapter 12). And since SDK v2 honours <strong>service-specific endpoint environment variables</strong>, pointing this client at LocalStack needs no code at all, just <code>AWS_ENDPOINT_URL_S3=http://s3.localhost.localstack.cloud:4566</code>. That host is a public DNS name that resolves to 127.0.0.1 and supports bucket subdomains, so the SDK's default virtual-hosted style (<code>bucket.s3.…</code>) just works.</p>
+<div class="callout tip"><p class="t">Tip: the explicit alternative</p><p>If you'd rather see the endpoint in code (some teams do, for tests), the builder has it: <code>.endpointOverride(URI.create("http://localhost:4566")).forcePathStyle(true)</code>. Path style (<code>http://host/bucket/key</code>) avoids needing DNS for bucket subdomains. Our code doesn't do this; the LocalStack integration test later in this chapter does.</p></div>
+<p>And here's the fake. When <code>aws.s3.mock</code> is true, we hand out our own <code>S3Client</code> implementation that writes to <code>~/.amigoscode/s3</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/s3/FakeS3.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.apache.commons.io.FileUtils;
+import org.apache.commons.io.IOUtils;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.PutObjectResponse;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+
+public class FakeS3 implements S3Client {
+
+    // TODO: Check if this works for Windows users
+    private static final String PATH =
+            System.getProperty("user.home") + "/.amigoscode/s3";
+
+    @Override
+    public String serviceName() {
+        return "fake";
+    }
+
+    @Override
+    public void close() {
+
+    }
+
+    @Override
+    public PutObjectResponse putObject(PutObjectRequest putObjectRequest,
+                                       RequestBody requestBody)
+            throws AwsServiceException, SdkClientException {
+        InputStream inputStream = requestBody.contentStreamProvider().newStream();
+
+        try {
+            byte[] bytes = IOUtils.toByteArray(inputStream);
+            FileUtils.writeByteArrayToFile(
+                    new File(
+                         buildObjectFullPath(
+                                 putObjectRequest.bucket(),
+                                 putObjectRequest.key())
+                    ),
+                    bytes
+            );
+            return PutObjectResponse.builder().build();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Override
+    public ResponseInputStream&lt;GetObjectResponse&gt; getObject(
+            GetObjectRequest getObjectRequest)
+            throws  AwsServiceException, SdkClientException {
+
+        try {
+            FileInputStream fileInputStream = new FileInputStream(
+                    buildObjectFullPath(
+                            getObjectRequest.bucket(),
+                            getObjectRequest.key())
+            );
+            return new ResponseInputStream&lt;&gt;(
+                    GetObjectResponse.builder().build(),
+                    fileInputStream
+            );
+        } catch (FileNotFoundException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private String buildObjectFullPath(String bucketName, String key) {
+        return PATH + "/" + bucketName + "/" + key;
+    }
+}</code></pre></figure>
+<p>In Chapter 3's vocabulary this is a <strong>fake</strong>: a working, simplified implementation (as opposed to a mock, which only records calls). It's also the <strong>Adapter</strong> pattern: the S3 interface adapted onto the local file system. <code>S3Client</code> is an interface with dozens of methods, all with default implementations that throw <code>UnsupportedOperationException</code>, so we override only the two we use. Since the key contains slashes, <code>profile-images/1/abc</code> becomes real nested folders on disk.</p>
+<div class="callout warn"><p class="t">Gotcha: the fake writes to your home directory</p><p>Every run with the default config, <em>including</em> <code>CustomerIT</code>, writes files under <code>~/.amigoscode/s3/fs-amigoscode-customer-test/</code>. Nothing cleans them up. Have a look after a few test runs (<code>du -sh ~/.amigoscode/s3</code>), and delete the folder whenever you like. The <code>TODO</code> about Windows is real too: the path uses <code>/</code>, which Java tolerates on Windows, but nobody on the original team checked.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>S3Client</code> lists its implementations: the SDK's default client and our <code>FakeS3</code></li>
+  <li><kbd>K</kbd> on <code>RequestBody.fromBytes</code> shows the SDK docs; <kbd>g</kbd><kbd>y</kbd> jumps to the type definition</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; reveal <code>~/.amigoscode/s3</code> after a test run to see the fake's folders</li>
+</ul></div>
+</li>
+
+<li><h4>S3Service: a thin, testable wrapper</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/s3/S3Service.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.springframework.stereotype.Service;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+
+import java.io.IOException;
+
+@Service
+public class S3Service {
+
+    private final S3Client s3;
+
+    public S3Service(S3Client s3) {
+        this.s3 = s3;
+    }
+
+    public void putObject(String bucketName, String key, byte[] file) {
+        PutObjectRequest objectRequest = PutObjectRequest.builder()
+                .bucket(bucketName)
+                .key(key)
+                .build();
+        s3.putObject(objectRequest, RequestBody.fromBytes(file));
+    }
+
+    public byte[] getObject(String bucketName, String key) {
+        GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                .bucket(bucketName)
+                .key(key)
+                .build();
+
+        ResponseInputStream&lt;GetObjectResponse&gt; res = s3.getObject(getObjectRequest);
+
+        try {
+            return res.readAllBytes();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+
+    }
+}</code></pre></figure>
+<p>Two methods that speak our language (bucket, key, bytes) instead of the SDK's request builders. Everyone else in the codebase depends on <code>S3Service</code>, so the SDK's API is confined to one package. When the SDK changes again (it will), one file changes.</p>
+<div class="callout senior"><p class="t">Senior's note: <code>byte[]</code> is a choice</p><p><code>readAllBytes()</code> loads the whole object into memory. With a 10 MB cap and modest traffic, fine. Fifty concurrent 10 MB downloads is 500 MB of heap, and that's when you switch to streaming (<code>InputStream</code> straight into the response) or to presigned URLs. Write the simple thing, know where its ceiling is, and leave a note for future you.</p></div>
+</li>
+</ol>
+
+<h2 id="unit-test">The unit test: S3Service with a mocked client</h2>
+<p><code>S3ServiceTest</code> is a <strong>unit test</strong>: plain JUnit + Mockito, no Spring, no network. What's worth testing in a wrapper this thin? That it builds the <em>right requests</em> (bucket and key in the right fields, the bytes intact) and that it handles a read failure. Those are exactly the mistakes a refactor makes.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/s3/S3ServiceTest.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.GetObjectRequest;
+import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+
+import java.io.IOException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class S3ServiceTest {
+
+    @Mock
+    private S3Client s3Client;
+    private S3Service underTest;
+
+    @BeforeEach
+    void setUp() {
+        underTest = new S3Service(s3Client);
+    }
+
+    @Test
+    void canPutObject() throws IOException {
+        // Given
+        String bucket = "customer";
+        String key = "foo";
+        byte[] data = "Hello World".getBytes();
+
+        // When
+        underTest.putObject(bucket, key, data);
+
+        // Then
+        ArgumentCaptor&lt;PutObjectRequest&gt; putObjectRequestArgumentCaptor =
+                ArgumentCaptor.forClass(PutObjectRequest.class);
+
+        ArgumentCaptor&lt;RequestBody&gt; requestBodyArgumentCaptor =
+                ArgumentCaptor.forClass(RequestBody.class);
+
+        verify(s3Client).putObject(
+                putObjectRequestArgumentCaptor.capture(),
+                requestBodyArgumentCaptor.capture()
+        );
+
+        PutObjectRequest putObjectRequestArgumentCaptorValue =
+                putObjectRequestArgumentCaptor.getValue();
+
+        assertThat(putObjectRequestArgumentCaptorValue.bucket()).isEqualTo(bucket);
+        assertThat(putObjectRequestArgumentCaptorValue.key()).isEqualTo(key);
+
+        RequestBody requestBodyArgumentCaptorValue =
+                requestBodyArgumentCaptor.getValue();
+
+        assertThat(
+                requestBodyArgumentCaptorValue.contentStreamProvider().newStream().readAllBytes()
+        ).isEqualTo(
+                RequestBody.fromBytes(data).contentStreamProvider().newStream().readAllBytes()
+        );
+
+    }
+
+    @Test
+    void canGetObject() throws IOException {
+        // Given
+        String bucket = "customer";
+        String key = "foo";
+        byte[] data = "Hello World".getBytes();
+
+        GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                .bucket(bucket)
+                .key(key)
+                .build();
+
+        ResponseInputStream&lt;GetObjectResponse&gt; res = mock(ResponseInputStream.class);
+        when(res.readAllBytes()).thenReturn(data);
+
+        when(s3Client.getObject(eq(getObjectRequest))).thenReturn(res);
+
+        // When
+        byte[] bytes = underTest.getObject(bucket, key);
+
+        // Then
+        assertThat(bytes).isEqualTo(data);
+    }
+
+    @Test
+    void willThrowWhenGetObject() throws IOException {
+        // Given
+        String bucket = "customer";
+        String key = "foo";
+        byte[] data = "Hello World".getBytes();
+
+        GetObjectRequest getObjectRequest = GetObjectRequest.builder()
+                .bucket(bucket)
+                .key(key)
+                .build();
+
+        ResponseInputStream&lt;GetObjectResponse&gt; res = mock(ResponseInputStream.class);
+        when(res.readAllBytes()).thenThrow(new IOException("Cannot read bytes"));
+
+        when(s3Client.getObject(eq(getObjectRequest))).thenReturn(res);
+
+        // When
+        // Then
+        assertThatThrownBy(() -&gt; underTest.getObject(bucket, key))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("Cannot read bytes")
+                .hasRootCauseInstanceOf(IOException.class);
+
+    }
+}</code></pre></figure>
+<p>The parts worth naming:</p>
+<ul>
+  <li><strong><code>@ExtendWith(MockitoExtension.class)</code> + <code>@Mock</code></strong>: Mockito creates the fake <code>S3Client</code> and, in strict mode, fails the test if you stub something you never use. That keeps tests honest.</li>
+  <li><strong><code>ArgumentCaptor</code></strong> in <code>canPutObject</code>: we don't know (or care) about the exact <code>PutObjectRequest</code> instance, so we capture whatever was passed and assert on its fields. Reading the <code>RequestBody</code> back as bytes proves the payload wasn't mangled on the way.</li>
+  <li><strong><code>eq(getObjectRequest)</code></strong> in <code>canGetObject</code>: SDK request objects implement <code>equals</code> by value, so a freshly built request with the same bucket and key matches. If <code>S3Service</code> swapped bucket and key, the stub wouldn't match and the test would fail.</li>
+  <li><strong>Mocking <code>ResponseInputStream</code></strong>, a concrete class: possible because Mockito's inline mock maker (attached as a <code>-javaagent</code> in our pom) can mock classes, not just interfaces.</li>
+  <li><strong><code>hasRootCauseInstanceOf(IOException.class)</code></strong>: the wrapper must keep the cause. Swallowing it would make production logs useless.</li>
+</ul>
+<p><strong>Why mock here, of all places?</strong> Because <code>S3Client</code> is the boundary to a network service, and a unit test's job is to check <em>our</em> logic in isolation. What the mock can't tell you is whether real S3 accepts those requests (wrong region? bad key characters?). That's an integration test's job, and we'll write one against LocalStack shortly.</p>
+<div class="checkpoint"><p class="t">Checkpoint: unit test</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B -ntp test -Dtest=S3ServiceTest
+# [INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.322 s -- in com.amigoscode.s3.S3ServiceTest</code></pre></figure></div>
+
+<h2 id="endpoints">Build: the upload and download use cases</h2>
+<ol class="steps">
+<li><h4>The DAO: store the pointer</h4>
+<p>If your DAO from Chapter 6 doesn't have it yet, add one method to <code>CustomerDao</code>: <code>void updateCustomerProfileImageId(String profileImageId, Integer customerId);</code>. The JDBC version is a one-line UPDATE:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (excerpt)</figcaption>
+<pre><code class="language-java">@Override
+public void updateCustomerProfileImageId(String profileImageId,
+                                         Integer customerId) {
+    var sql = """
+            UPDATE customer
+            SET profile_image_id = ?
+            WHERE id = ?
+            """;
+    jdbcTemplate.update(sql, profileImageId, customerId);
+}</code></pre></figure>
+<p>The JPA strategy delegates to a repository query; <code>clearAutomatically = true</code> empties the persistence context after the bulk update so a later <code>findById</code> in the same context doesn't hand back a stale entity:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRepository.java (excerpt)</figcaption>
+<pre><code class="language-java">@Modifying(clearAutomatically = true)
+@Query("UPDATE Customer c SET c.profileImageId = ?1 WHERE c.id = ?2")
+int updateProfileImageId(String profileImageId, Integer customerId);</code></pre></figure>
+<p>The in-memory list strategy? Its implementation in the repo is, and I quote, <code>// TODO: Implement this 😅</code>. It's never used for real (the service is wired to <code>"jdbc"</code>), and the repo is honest about it, so we are too. Each real implementation has a Testcontainers test called <code>canUpdateProfileImageId</code> (in <code>CustomerJDBCDataAccessServiceTest</code>, <code>CustomerRepositoryTest</code>, and a unit version in <code>CustomerJPADataAccessServiceTest</code>).</p>
+</li>
+
+<li><h4>The service: upload and download</h4>
+<p><code>CustomerService</code> grows two collaborators and two methods:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (for now: AuditLogService and @Transactional join in Chapter 11, the outbox in Chapter 17)</figcaption>
+<pre><code class="language-java">@Service
+public class CustomerService {
+
+    private final CustomerDao customerDao;
+    private final CustomerDTOMapper customerDTOMapper;
+    private final PasswordEncoder passwordEncoder;
+    private final S3Service s3Service;
+    private final S3Buckets s3Buckets;
+
+    public CustomerService(@Qualifier("jdbc") CustomerDao customerDao,
+                           CustomerDTOMapper customerDTOMapper,
+                           PasswordEncoder passwordEncoder,
+                           S3Service s3Service,
+                           S3Buckets s3Buckets) {
+        this.customerDao = customerDao;
+        this.customerDTOMapper = customerDTOMapper;
+        this.passwordEncoder = passwordEncoder;
+        this.s3Service = s3Service;
+        this.s3Buckets = s3Buckets;
+    }
+
+    // … getAllCustomers, getCustomer, addCustomer, deleteCustomerById, updateCustomer …
+
+    private void checkIfCustomerExistsOrThrow(Integer customerId) {
+        if (!customerDao.existsCustomerById(customerId)) {
+            throw new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(customerId)
+            );
+        }
+    }
+
+    public void uploadCustomerProfileImage(Integer customerId,
+                                           MultipartFile file) {
+        checkIfCustomerExistsOrThrow(customerId);
+        String profileImageId = UUID.randomUUID().toString();
+        try {
+            s3Service.putObject(
+                    s3Buckets.getCustomer(),
+                    "profile-images/%s/%s".formatted(customerId, profileImageId),
+                    file.getBytes()
+            );
+        } catch (IOException e) {
+            throw new RuntimeException("failed to upload profile image", e);
+        }
+        customerDao.updateCustomerProfileImageId(profileImageId, customerId);
+    }
+
+    public byte[] getCustomerProfileImage(Integer customerId) {
+        var customer = customerDao.selectCustomerById(customerId)
+                .map(customerDTOMapper)
+                .orElseThrow(() -&gt; new ResourceNotFoundException(
+                        "customer with id [%s] not found".formatted(customerId)
+                ));
+
+        if (customer.profileImageId() == null || customer.profileImageId().isBlank()) {
+            throw new ResourceNotFoundException(
+                    "customer with id [%s] profile image not found".formatted(customerId));
+        }
+
+        return s3Service.getObject(
+                s3Buckets.getCustomer(),
+                "profile-images/%s/%s".formatted(customerId, customer.profileImageId())
+        );
+    }
+}</code></pre></figure>
+<p>The <strong>order</strong> in <code>uploadCustomerProfileImage</code> is the most important design decision in this chapter. Bytes go to S3 <em>first</em>, the pointer goes to Postgres <em>second</em>. Why?</p>
+<ul>
+  <li>If the S3 write fails, we throw before touching the database: nothing changed, the old image still shows.</li>
+  <li>If the S3 write succeeds and the DB update fails, we're left with an orphaned object nobody points at. Annoying (it costs a few cents a year) but harmless: no customer sees a broken image.</li>
+  <li>The other order (pointer first) can leave the database pointing at bytes that don't exist: a broken image for a real customer. Much worse.</li>
+</ul>
+<p>Two systems, no shared transaction, so we choose the order whose failure mode is cheapest. Hold that thought: it's a baby version of the dual-write problem that Chapter 17 solves properly for Kafka with the outbox pattern. Also note the method is <em>not</em> going to become <code>@Transactional</code> in Chapter 11: a database transaction can't roll back an S3 PUT anyway, and holding a DB connection open during a multi-megabyte upload would be wasteful.</p>
+<p>The unit tests for these methods live in <code>CustomerServiceTest</code> with <code>@Mock S3Service</code> and <code>@Mock S3Buckets</code>. The one I like most checks the key format and that the <em>same</em> UUID goes to S3 and to the DAO:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void canUploadProfileImage() {
+    // Given
+    int customerId = 10;
+
+    when(customerDao.existsCustomerById(customerId)).thenReturn(true);
+
+    byte[] bytes = "Hello World".getBytes();
+
+    MultipartFile multipartFile = new MockMultipartFile("file", bytes);
+
+    String bucket = "customer-bucket";
+    when(s3Buckets.getCustomer()).thenReturn(bucket);
+
+    // When
+    underTest.uploadCustomerProfileImage(customerId, multipartFile);
+
+    // Then
+    ArgumentCaptor&lt;String&gt; profileImageIdArgumentCaptor = ArgumentCaptor.forClass(String.class);
+
+    verify(customerDao).updateCustomerProfileImageId(profileImageIdArgumentCaptor.capture(), eq(customerId));
+
+    verify(s3Service).putObject(bucket, "profile-images/%s/%s".formatted(customerId, profileImageIdArgumentCaptor.getValue()), bytes);
+}
+
+@Test
+void cannotUploadProfileImageWhenExceptionIsThrown() throws IOException {
+    // Given
+    int customerId = 10;
+
+    when(customerDao.existsCustomerById(customerId)).thenReturn(true);
+
+    MultipartFile multipartFile = mock(MultipartFile.class);
+    when(multipartFile.getBytes()).thenThrow(IOException.class);
+
+    String bucket = "customer-bucket";
+    when(s3Buckets.getCustomer()).thenReturn(bucket);
+
+    // When
+    assertThatThrownBy(() -&gt; {
+        underTest.uploadCustomerProfileImage(customerId, multipartFile);
+    }).isInstanceOf(RuntimeException.class)
+            .hasMessage("failed to upload profile image")
+            .hasRootCauseInstanceOf(IOException.class);
+
+    // Then
+    verify(customerDao, never()).updateCustomerProfileImageId(any(), any());
+}</code></pre></figure>
+<p>The second test pins down the ordering argument above: when the bytes can't be read, the DAO is <code>never()</code> called. <code>MockMultipartFile</code> is Spring's ready-made test double for an uploaded file, so we don't need Mockito for the happy path. Six image tests live in this class in total (upload, upload for a missing customer, failed upload, download, no image yet, download for a missing customer).</p>
+</li>
+
+<li><h4>The endpoints</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerController.java (the two new endpoints; the class now matches the repo)</figcaption>
+<pre><code class="language-java">@PostMapping(
+        value = "{customerId}/profile-image",
+        consumes = MediaType.MULTIPART_FORM_DATA_VALUE
+)
+public void uploadCustomerProfileImage(
+        @PathVariable("customerId") Integer customerId,
+        @RequestParam("file") MultipartFile file) {
+    customerService.uploadCustomerProfileImage(customerId, file);
+}
+
+@GetMapping(
+        value = "{customerId}/profile-image",
+        produces = MediaType.IMAGE_JPEG_VALUE
+)
+public byte[] getCustomerProfileImage(
+        @PathVariable("customerId") Integer customerId) {
+    return customerService.getCustomerProfileImage(customerId);
+}</code></pre></figure>
+<div class="callout theory"><p class="t">Theory: what multipart actually looks like</p><p><code>multipart/form-data</code> (RFC 7578) is how HTML forms send files. The body is split into parts by a random <em>boundary</em> string declared in the <code>Content-Type</code> header, and each part has its own little headers (<code>Content-Disposition: form-data; name="file"; filename="ada.jpeg"</code>, <code>Content-Type: image/jpeg</code>) followed by raw bytes. Spring parses that for us and hands over a <code>MultipartFile</code> for the part named <code>file</code>. That name is the contract: <code>@RequestParam("file")</code> on our side, <code>formData.append("file", …)</code> in the React app.</p></div>
+<div class="callout fact"><p class="t">Fun fact</p><p>File upload from a web form is younger than the web itself. It was proposed in RFC 1867, "Form-based File Upload in HTML", in November 1995, which is where <code>&lt;input type="file"&gt;</code> and <code>enctype="multipart/form-data"</code> come from. The multipart format itself was borrowed from email attachments (MIME).</p></div>
+<ul>
+  <li><strong><code>consumes</code></strong> makes Spring reject anything that isn't multipart with a 415 before our code runs.</li>
+  <li><strong><code>produces = IMAGE_JPEG_VALUE</code></strong> sets <code>Content-Type: image/jpeg</code> on the download. Even for a PNG. Browsers sniff images and cope, but it's a lie, and an exercise below fixes it.</li>
+  <li>Returning <code>byte[]</code> lets Spring's <code>ByteArrayHttpMessageConverter</code> write the bytes as-is.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: never set multipart Content-Type by hand on the client</p><p>The repo's React client has a comment about this for a reason: "Don't set Content-Type yourself: for FormData axios/the browser adds <code>multipart/form-data; boundary=...</code> - a hand-written header loses the boundary." Without the boundary the server can't split the parts and you get a confusing 400 or 500. Let the browser do it.</p></div>
+</li>
+</ol>
+
+<figure class="diagram"><svg viewBox="0 0 720 330" role="img" aria-label="Sequence: upload goes through the JWT filter, the controller, the service, then S3 put object first and the profile image id update in Postgres second. Download is public: the service reads the id from Postgres and the bytes from S3.">
+  <defs>
+    <marker id="g10b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g10b-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="10" y="10" width="100" height="34" rx="6"/><text class="lbl" x="60" y="32" text-anchor="middle">Client</text>
+  <rect class="box" x="160" y="10" width="130" height="34" rx="6"/><text class="lbl" x="225" y="32" text-anchor="middle">Controller</text>
+  <rect class="box hl" x="340" y="10" width="130" height="34" rx="6"/><text class="lbl acc" x="405" y="32" text-anchor="middle">CustomerService</text>
+  <rect class="box" x="510" y="10" width="90" height="34" rx="6"/><text class="lbl" x="555" y="32" text-anchor="middle">S3</text>
+  <rect class="box" x="620" y="10" width="90" height="34" rx="6"/><text class="lbl" x="665" y="32" text-anchor="middle">Postgres</text>
+  <path class="ln dash" d="M60 44V320"/><path class="ln dash" d="M225 44V320"/><path class="ln dash" d="M405 44V320"/><path class="ln dash" d="M555 44V320"/><path class="ln dash" d="M665 44V320"/>
+  <path class="ln" d="M60 70H221" marker-end="url(#g10b-a)"/><text class="sm" x="140" y="64" text-anchor="middle">POST multipart + Bearer</text>
+  <path class="ln" d="M225 92H401" marker-end="url(#g10b-a)"/><text class="sm" x="313" y="86" text-anchor="middle">upload(id, file)</text>
+  <path class="ln" d="M405 112H661" marker-end="url(#g10b-a)"/><text class="sm" x="590" y="106" text-anchor="middle">exists?</text>
+  <path class="ln acc" d="M405 136H551" marker-end="url(#g10b-b)"/><text class="sm" x="478" y="130" text-anchor="middle">1. putObject</text>
+  <path class="ln acc" d="M405 160H661" marker-end="url(#g10b-b)"/><text class="sm" x="600" y="154" text-anchor="middle">2. set image id</text>
+  <path class="ln dash" d="M225 182H64" marker-end="url(#g10b-a)"/><text class="sm" x="140" y="176" text-anchor="middle">200</text>
+  <line class="ln dash" x1="10" y1="202" x2="710" y2="202"/>
+  <path class="ln" d="M60 226H221" marker-end="url(#g10b-a)"/><text class="sm" x="140" y="220" text-anchor="middle">GET image (public)</text>
+  <path class="ln" d="M225 246H401" marker-end="url(#g10b-a)"/>
+  <path class="ln" d="M405 266H661" marker-end="url(#g10b-a)"/><text class="sm" x="590" y="260" text-anchor="middle">select (image id)</text>
+  <path class="ln" d="M405 288H551" marker-end="url(#g10b-a)"/><text class="sm" x="478" y="282" text-anchor="middle">getObject</text>
+  <path class="ln dash" d="M225 312H64" marker-end="url(#g10b-a)"/><text class="sm" x="140" y="306" text-anchor="middle">image/jpeg bytes</text>
+</svg><figcaption>Upload writes S3 first and Postgres second, so a failure never leaves a pointer to missing bytes. Download skips the JWT check (it's <code>permitAll</code>).</figcaption></figure>
+
+<div class="quiz" data-answer="b"><p class="q">Why does uploadCustomerProfileImage write to S3 before updating profile_image_id?</p><div class="opts">
+<button data-k="a" type="button">Because S3 is faster than Postgres</button>
+<button data-k="b" type="button">Because if the second step fails, an orphaned S3 object is harmless, while a database pointer to missing bytes would show customers a broken image</button>
+<button data-k="c" type="button">Because @Transactional will roll back the S3 write if the database update fails</button>
+</div><p class="explain">No transaction spans Postgres and S3, so we pick the order with the cheapest failure mode. Option c is the trap: a database transaction can't undo an HTTP call to another system. That's the dual-write problem, which Chapter 17 tackles properly.</p></div>
+
+<h2 id="integration">Prove it end to end: CustomerIT</h2>
+<p>The journey test registers a customer, uploads <code>female.jpeg</code> or <code>male.jpeg</code> from <code>src/test/resources</code>, and downloads it again:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
+void canUploadAndDownloadProfilePictures() throws IOException {
+    CustomerRegistrationRequest request = randomRegistrationRequest();
+    String jwtToken = register(request);
+
+    CustomerDTO customerDTO = getAllCustomers(jwtToken).stream()
+            .filter(customer -&gt; customer.email().equals(request.email()))
+            .findFirst()
+            .orElseThrow();
+
+    assertThat(customerDTO.profileImageId()).isNullOrEmpty();
+
+    Resource image = new ClassPathResource(
+            "%s.jpeg".formatted(request.gender().name().toLowerCase())
+    );
+
+    MultipartBodyBuilder bodyBuilder = new MultipartBodyBuilder();
+    bodyBuilder.part("file", image);
+
+    // When we upload the image (RestTestClient: a MultiValueMap body + multipart content type)
+    restTestClient.post()
+            .uri(CUSTOMER_PATH + "/{customerId}/profile-image", customerDTO.id())
+            .contentType(MediaType.MULTIPART_FORM_DATA)
+            .body(bodyBuilder.build())
+            .header(AUTHORIZATION, "Bearer " + jwtToken)
+            .exchange()
+            .expectStatus()
+            .isOk();
+
+    // Then the profile image id should be populated
+    String profileImageId = restTestClient.get()
+            .uri(CUSTOMER_PATH + "/{id}", customerDTO.id())
+            .accept(MediaType.APPLICATION_JSON)
+            .header(AUTHORIZATION, "Bearer " + jwtToken)
+            .exchange()
+            .expectStatus()
+            .isOk()
+            .expectBody(CustomerDTO.class)
+            .returnResult()
+            .getResponseBody()
+            .profileImageId();
+
+    assertThat(profileImageId).isNotBlank();
+
+    // download image for customer
+    byte[] downloadedImage = restTestClient.get()
+            .uri(CUSTOMER_PATH + "/{customerId}/profile-image", customerDTO.id())
+            .accept(MediaType.IMAGE_JPEG)
+            .exchange()
+            .expectStatus()
+            .isOk()
+            .expectBody(byte[].class)
+            .returnResult()
+            .getResponseBody();
+
+    assertThat(downloadedImage).isEqualTo(image.getContentAsByteArray());
+}</code></pre></figure>
+<p>What this <strong>integration test</strong> covers that the unit tests don't: real multipart parsing by Tomcat and Spring (part name, size limits), real JSON with the new <code>profileImageId</code>, the real UPDATE on Postgres, and the security rules for both endpoints (upload with a token; download with none, proving the <code>permitAll</code>). <code>MultipartBodyBuilder</code> assembles the multipart body; <code>RestTestClient</code> sends it with <code>MULTIPART_FORM_DATA</code> and fills in the boundary. The comparison is byte for byte, so a single corrupted byte fails it.</p>
+<p>What it does <em>not</em> cover: real S3. Tests run with the default <code>aws.s3.mock: true</code>, so the bytes go to <code>FakeS3</code> on your disk. That's a deliberate trade: the journey suite stays fast and needs no LocalStack token. The next two sections close the gap, first by hand, then with a test.</p>
+<div class="checkpoint"><p class="t">Checkpoint: the journey suite</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp verify -Dit.test=CustomerIT -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+# [INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 23.13 s -- in com.amigoscode.journey.CustomerIT
+ls ~/.amigoscode/s3/fs-amigoscode-customer-test/profile-images/
+# one folder per customer id that got an image</code></pre></figure></div>
+
+<h2 id="localstack">Run it against LocalStack S3</h2>
+<p>Time to use a real S3 API. You need LocalStack running (Chapter 8's <code>infra/localstack/docker-compose.yml</code>, which needs <code>LOCALSTACK_AUTH_TOKEN</code> in your environment) and a bucket. Terraform will create the bucket properly in a moment; for a quick try, the CLI does it:</p>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=eu-west-1
+export AWS_ENDPOINT_URL=http://localhost:4566     # AWS CLI v2 honours this for every service
+
+aws s3 mb s3://fsp-localstack-customer-images
+# make_bucket: fsp-localstack-customer-images
+aws s3api put-bucket-versioning --bucket fsp-localstack-customer-images --versioning-configuration Status=Enabled</code></pre></figure>
+<p>Now start the app with four extra environment variables. No code change: the mock switch, the bucket name, and the SDK's own endpoint variable.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+AWS_S3_MOCK=false \
+AWS_S3_BUCKETS_CUSTOMER=fsp-localstack-customer-images \
+AWS_ENDPOINT_URL_S3=http://s3.localhost.localstack.cloud:4566 \
+AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+  mvn spring-boot:run</code></pre></figure>
+<p>And exercise it. This is a real session (with a token from a fresh sign-up, as in Chapter 9):</p>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">A=localhost:8080/api/v1
+
+curl -s -w '\n%{http_code}\n' $A/customers/1/profile-image
+# {"path":"/api/v1/customers/1/profile-image","message":"customer with id [1] profile image not found","statusCode":404,...}
+# 404
+
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $A/customers/1/profile-image -F file=@ada.jpeg
+# 403                                   # no token, no upload
+
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $A/customers/1/profile-image \
+  -H "Authorization: Bearer $TOKEN" -F file=@ada.jpeg
+# 200
+
+curl -s $A/customers/1 -H "Authorization: Bearer $TOKEN"
+# {"id":1,"name":"Ada Lovelace","email":"ada@amigoscode.com","gender":"FEMALE","age":36,
+#  "roles":["ROLE_USER"],"username":"ada@amigoscode.com","profileImageId":"23f5b69c-3b46-40e8-ae9e-341aa94609ca"}
+
+curl -s -o down.jpeg -w '%{http_code} %{content_type} %{size_download}\n' $A/customers/1/profile-image
+# 200 image/jpeg 2228527
+cmp ada.jpeg down.jpeg &amp;&amp; echo identical
+# identical
+
+aws s3 ls s3://fsp-localstack-customer-images/profile-images/1/
+# 2026-12-14 21:38:56    2228527 0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b    &lt;- from my CLI experiment earlier
+# 2026-12-14 21:40:10    2228527 23f5b69c-3b46-40e8-ae9e-341aa94609ca    &lt;- uploaded through the API</code></pre></figure>
+<p>Look at the object metadata, too. Encryption at rest is on (LocalStack, like AWS, applies SSE-S3 by default) and the bucket hands out a version id because we enabled versioning:</p>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">$ aws s3api head-object --bucket fsp-localstack-customer-images --key profile-images/1/0b6f3c2e-1d4a-4f5e-9a7b-2c8d9e0f1a2b
+{
+    "AcceptRanges": "bytes",
+    "LastModified": "2026-12-15T02:38:56+00:00",
+    "ContentLength": 2228527,
+    "ETag": "\"d5c893ec6e5d394df03822d89ae12ef6\"",
+    "VersionId": "AaJ3kTv8Mlr4YvLKRCYEVfZB.tymzLeG",
+    "ContentType": "image/jpeg",
+    "ServerSideEncryption": "AES256",
+    "Metadata": {}
+}</code></pre></figure>
+<div class="callout warn"><p class="t">Gotcha: LocalStack is generous with permissions</p><p>On my run, a plain unsigned <code>curl http://localhost:4599/fsp-localstack-customer-images/profile-images/1/…</code> also returned <strong>200</strong>. LocalStack doesn't enforce IAM or bucket policies unless you start it with <code>ENFORCE_IAM=1</code>. Real S3 with our public access block would answer 403. "Works on the emulator" is necessary, not sufficient.</p></div>
+<div class="callout warn"><p class="t">Gotcha: the 11 MB upload</p><p>I also tried an 11 MB file. Real answer: <code>{"path":"/api/v1/customers/1/profile-image","message":"Maximum upload size exceeded","statusCode":500,…}</code>. The limit works, but our catch-all handler turns Spring's <code>MaxUploadSizeExceededException</code> into a 500, which tells the client "our fault" when it's theirs. Exercise below.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Instead of exporting <code>AWS_ENDPOINT_URL</code> you can <code>pip install awscli-local</code> and type <code>awslocal s3 ls</code>; it's a thin wrapper that adds the endpoint for you. And <code>jq -r .token</code> beats copy-pasting tokens out of JSON.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> splits vertically: app logs (<code>:term mvn spring-boot:run</code>) on the right, your curl session on the left; <kbd>Ctrl</kbd>+<kbd>h</kbd>/<kbd>l</kbd> hops between them</li>
+  <li>In the log terminal, <kbd>Esc</kbd><kbd>Esc</kbd> to normal mode, then <kbd>?</kbd><code>Exception</code><kbd>Enter</kbd> searches backwards for the last stack trace</li>
+</ul></div>
+
+<h2 id="localstack-test">An option: a real-S3 integration test with Testcontainers</h2>
+<p>Doing that by hand once is educational. Doing it on every build is what tests are for. The repo doesn't have this test (its S3 coverage is the mocked unit test plus the fake in <code>CustomerIT</code>), but it's a natural next step, so I wrote one and ran it. It starts LocalStack in a container, points a real <code>S3Client</code> at it, and checks our <code>S3Service</code> against a real S3 API:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/s3/S3ServiceLocalStackIT.java (an optional addition, not in the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode.s3;
+
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+
+import java.net.URI;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Integration test: our S3Service against a real S3 API (LocalStack in a container).
+ * Skipped unless LOCALSTACK_AUTH_TOKEN is set: current LocalStack images need it.
+ */
+@EnabledIfEnvironmentVariable(named = "LOCALSTACK_AUTH_TOKEN", matches = ".+")
+class S3ServiceLocalStackIT {
+
+    private static final String BUCKET = "it-customer-images";
+
+    private static final GenericContainer&lt;?&gt; LOCALSTACK =
+            new GenericContainer&lt;&gt;("localstack/localstack-pro:dev")
+                    .withExposedPorts(4566)
+                    .withEnv("SERVICES", "s3")
+                    .withEnv("LOCALSTACK_AUTH_TOKEN", System.getenv("LOCALSTACK_AUTH_TOKEN"))
+                    .withTmpFs(Map.of("/var/lib/localstack", "rw", "/tmp", "rw"))
+                    .waitingFor(Wait.forLogMessage(".*Ready\\.\\n", 1));
+
+    private static S3Client s3;
+    private static S3Service underTest;
+
+    @BeforeAll
+    static void startLocalStack() {
+        LOCALSTACK.start();
+        s3 = S3Client.builder()
+                .endpointOverride(URI.create("http://%s:%d".formatted(
+                        LOCALSTACK.getHost(), LOCALSTACK.getMappedPort(4566))))
+                .forcePathStyle(true)   // http://host:port/bucket/key, no bucket subdomain DNS needed
+                .region(Region.EU_WEST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(
+                        AwsBasicCredentials.create("test", "test")))
+                .build();
+        s3.createBucket(b -&gt; b.bucket(BUCKET));
+        underTest = new S3Service(s3);
+    }
+
+    @AfterAll
+    static void stopLocalStack() {
+        s3.close();
+        LOCALSTACK.stop();
+    }
+
+    @Test
+    void whatGoesInComesOut() {
+        byte[] image = "not really a jpeg".getBytes();
+
+        underTest.putObject(BUCKET, "profile-images/1/abc", image);
+
+        assertThat(underTest.getObject(BUCKET, "profile-images/1/abc")).isEqualTo(image);
+    }
+
+    @Test
+    void missingKeyIsNoSuchKey() {
+        assertThatThrownBy(() -&gt; underTest.getObject(BUCKET, "profile-images/1/nope"))
+                .isInstanceOf(NoSuchKeyException.class);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">mvn -B -ntp verify -Dit.test=S3ServiceLocalStackIT -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+# [INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 13.95 s -- in com.amigoscode.s3.S3ServiceLocalStackIT
+# [INFO] BUILD SUCCESS</code></pre></figure>
+<p>Design notes, senior to junior:</p>
+<ul>
+  <li><strong>Why <code>GenericContainer</code></strong> and not a dedicated LocalStack module? Fewer moving parts and an API that has been stable across Testcontainers versions. We only need a port, two env vars and a readiness check.</li>
+  <li><strong><code>Wait.forLogMessage(".*Ready\\.\\n", 1)</code></strong>: LocalStack prints <code>Ready.</code> once its services can take requests. Waiting for the port alone would race.</li>
+  <li><strong>tmpfs</strong> for LocalStack's state and <code>/tmp</code>: the same trick as our Postgres container, nothing hits Docker's disk.</li>
+  <li><strong><code>@EnabledIfEnvironmentVariable</code></strong>: when I tried the community image <code>localstack/localstack:latest</code> (2026.10.6) without a token it quit with "License activation failed! … No credentials were found in the environment." Current LocalStack images need an auth token, so without one this test is <em>skipped</em> rather than failed. In CI you'd provide the token as a secret.</li>
+  <li><strong>What it proves</strong> that the Mockito test can't: real request serialisation, real error types (<code>NoSuchKeyException</code>, which the mock would only return if we told it to), real round trip of bytes. What it costs: ~14 seconds and a licence token. That's the trade every integration test makes.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note: do you need this test?</p><p>Honestly, for a wrapper this thin, the mocked unit test plus one manual LocalStack run plus the smoke script catch nearly everything. I'd add the container test the day <code>S3Service</code> grows real logic (multipart uploads for big files, presigning, listing by prefix). Testing is an investment; put the money where the risk is.</p></div>
+
+<h2 id="terraform">Terraform: a bucket that can't be made public by accident</h2>
+<p>The CLI bucket was a toy. The real one is code, with every safety switch on and a test that fails if anyone turns one off.</p>
+<ol class="steps">
+<li><h4>The module</h4>
+<figure class="code"><figcaption>infra/terraform/modules/s3/main.tf</figcaption>
+<pre><code class="language-hcl"># -----------------------------------------------------------------------------
+# S3 module - private bucket for customer profile images
+#
+# Since AWS provider v4 a bucket's settings are separate resources
+# (versioning, encryption, public access block, lifecycle, policy...).
+# Each one below is a small "security control" you can test for.
+# -----------------------------------------------------------------------------
+
+resource "aws_s3_bucket" "this" {
+  bucket        = var.bucket_name
+  force_destroy = var.force_destroy
+  tags          = var.tags
+}
+
+# Keep previous versions: an accidental overwrite/delete of a profile image can be undone.
+resource "aws_s3_bucket_versioning" "this" {
+  bucket = aws_s3_bucket.this.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# Server-side encryption at rest (SSE-S3 / AES256; switch to aws:kms for a customer key).
+resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
+  bucket = aws_s3_bucket.this.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+# The four "block public access" switches: nobody can make this bucket public by mistake.
+resource "aws_s3_bucket_public_access_block" "this" {
+  bucket                  = aws_s3_bucket.this.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# ACLs off: access is controlled only by IAM/bucket policies.
+resource "aws_s3_bucket_ownership_controls" "this" {
+  bucket = aws_s3_bucket.this.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  rule {
+    id     = "expire-old-versions"
+    status = "Enabled"
+    filter {} # whole bucket
+
+    noncurrent_version_expiration {
+      noncurrent_days = var.noncurrent_version_expiration_days
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  # lifecycle rules on a versioned bucket only make sense once versioning is on
+  depends_on = [aws_s3_bucket_versioning.this]
+}
+
+# Deny any request that is not over TLS.
+data "aws_iam_policy_document" "tls_only" {
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.this.arn,
+      "${aws_s3_bucket.this.arn}/*",
+    ]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "this" {
+  bucket = aws_s3_bucket.this.id
+  policy = data.aws_iam_policy_document.tls_only.json
+
+  # the public access block must exist first, otherwise AWS may reject the policy
+  depends_on = [aws_s3_bucket_public_access_block.this]
+}</code></pre></figure>
+<p>Every resource here is a security or cost control, so let's justify each one:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Resource</th><th>What it buys us</th></tr></thead>
+<tbody>
+<tr><td>versioning</td><td>An overwrite or delete keeps the old bytes as a noncurrent version. Undo for humans and buggy code.</td></tr>
+<tr><td>encryption (SSE-S3, bucket key)</td><td>Encrypted at rest with S3-managed keys; the bucket key cuts per-object KMS-style overhead. Swap to <code>aws:kms</code> for your own key and audit trail.</td></tr>
+<tr><td>public access block ×4</td><td>Blocks public ACLs and public policies, even if someone writes one later. The single most valuable S3 setting there is.</td></tr>
+<tr><td>ownership controls <code>BucketOwnerEnforced</code></td><td>Turns ACLs off entirely; access is decided by IAM and the bucket policy only. One permission model, not two.</td></tr>
+<tr><td>lifecycle</td><td>Old versions are deleted after 30 days (versioning would otherwise keep every replaced avatar forever), and half-finished multipart uploads are cleaned up after 7.</td></tr>
+<tr><td>TLS-only policy</td><td>Denies any request with <code>aws:SecureTransport = false</code>. Plain-HTTP access is impossible, even with valid credentials.</td></tr>
+</tbody></table></div>
+<p>Two <code>depends_on</code> lines, both for ordering Terraform can't infer from references: a lifecycle rule for noncurrent versions should land after versioning, and AWS may reject a bucket policy written before the public access block exists. Everywhere else, a reference (<code>aws_s3_bucket.this.id</code>) is the dependency.</p>
+<figure class="code"><figcaption>infra/terraform/modules/s3/variables.tf and outputs.tf</figcaption>
+<pre><code class="language-hcl">variable "bucket_name" {
+  description = "Globally unique bucket name for customer profile images."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.bucket_name))
+    error_message = "Bucket names: 3-63 chars, lowercase letters, digits, dots and hyphens."
+  }
+}
+
+variable "force_destroy" {
+  description = "Allow `terraform destroy` to delete a non-empty bucket. true for labs, false for prod!"
+  type        = bool
+  default     = false
+}
+
+variable "noncurrent_version_expiration_days" {
+  description = "Delete old (overwritten/deleted) object versions after N days."
+  type        = number
+  default     = 30
+}
+
+variable "tags" {
+  description = "Extra tags."
+  type        = map(string)
+  default     = {}
+}
+
+# outputs.tf
+output "bucket_name" {
+  description = "Name of the bucket (pass to the backend as aws.s3.buckets.customer)."
+  value       = aws_s3_bucket.this.bucket
+}
+
+output "bucket_arn" {
+  description = "ARN of the bucket (used in IAM policies)."
+  value       = aws_s3_bucket.this.arn
+}</code></pre></figure>
+<p><code>versions.tf</code> is the same as the secrets module's minus the <code>random</code> provider (<code>required_version = "&gt;= 1.11"</code>, <code>hashicorp/aws &gt;= 6.0</code>). With that, the module matches the repo. <code>force_destroy</code> defaults to <code>false</code>: Terraform will refuse to delete a bucket with objects in it unless you explicitly say so, which is exactly what you want in production and exactly what's annoying in a lab. The stack passes <code>var.lab_mode</code>, so it's <code>true</code> only on LocalStack.</p>
+</li>
+
+<li><h4>Wire it into the stack</h4>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (additions)</figcaption>
+<pre><code class="language-hcl"># ---- 3. S3 ------------------------------------------------------------------
+module "s3" {
+  source = "../modules/s3"
+
+  bucket_name   = var.customer_bucket_name
+  force_destroy = var.lab_mode
+  tags          = var.tags
+}
+
+# and in module "secrets", publish the bucket name as config:
+  parameters = {
+    "db/host"            = module.rds.address
+    "db/port"            = tostring(module.rds.port)
+    "s3/customer-bucket" = module.s3.bucket_name
+  }</code></pre></figure>
+<figure class="code"><figcaption>stack/variables.tf, stack/outputs.tf, envs/localstack (additions)</figcaption>
+<pre><code class="language-hcl"># stack/variables.tf
+variable "customer_bucket_name" {
+  description = "Bucket for profile images (must be globally unique on real AWS)."
+  type        = string
+}
+
+# stack/outputs.tf
+output "customer_bucket" {
+  description = "Profile image bucket."
+  value       = module.s3.bucket_name
+}
+
+# envs/localstack/main.tf, inside module "stack"
+  customer_bucket_name = "${var.name}-customer-images"
+
+# envs/localstack/outputs.tf
+output "customer_bucket" {
+  description = "Profile image bucket."
+  value       = module.stack.customer_bucket
+}</code></pre></figure>
+<p>With <code>name = "fsp-localstack"</code> that's the <code>fsp-localstack-customer-images</code> bucket you've been using. On real AWS, bucket names are global across all accounts, so you'd add the account id or a random suffix. The repo's <code>run-apps-local.sh</code> reads the name back from SSM (<code>aws ssm get-parameter --name /fsp-localstack/s3/customer-bucket</code>) and passes it as <code>AWS_S3_BUCKETS_CUSTOMER</code>, together with <code>AWS_ENDPOINT_URL_S3=http://s3.localhost.localstack.cloud:4566</code>. Config flows from Terraform to the app through SSM, never through a hand-edited file.</p>
+<div class="callout tf"><p class="t">Terraform: what this adds</p><ul>
+<li>7 resources + 1 data source: bucket, versioning, encryption, public access block, ownership controls, lifecycle, policy (from the TLS-only policy document).</li>
+<li>SSM parameter <code>/fsp-localstack/s3/customer-bucket</code>.</li>
+<li>Output <code>customer_bucket</code>. In Chapter 12, <code>module.s3.bucket_arn</code> feeds the IAM task role that allows <code>s3:GetObject</code>/<code>PutObject</code> on <code>profile-images/*</code> only.</li>
+</ul></div>
+<p>When the full stack was applied for this course, the smoke script confirmed the controls on LocalStack (real output from <code>infra/scripts/smoke.sh</code>):</p>
+<figure class="code"><figcaption>Real output (excerpt)</figcaption>
+<pre><code class="language-bash">==&gt; S3
+  ✔ bucket fsp-localstack-customer-images versioning Enabled
+  ✔ bucket encrypted (AES256)
+  ✔ public access fully blocked</code></pre></figure>
+</li>
+
+<li><h4>The module test</h4>
+<figure class="code"><figcaption>infra/terraform/modules/s3/tests/unit.tftest.hcl</figcaption>
+<pre><code class="language-hcl"># Unit tests for the S3 module.
+mock_provider "aws" {
+  mock_data "aws_iam_policy_document" {
+    defaults = { json = "{}" }
+  }
+}
+
+variables {
+  bucket_name = "unit-test-bucket"
+}
+
+run "bucket_is_locked_down" {
+  command = plan
+
+  assert {
+    condition = alltrue([
+      aws_s3_bucket_public_access_block.this.block_public_acls,
+      aws_s3_bucket_public_access_block.this.block_public_policy,
+      aws_s3_bucket_public_access_block.this.ignore_public_acls,
+      aws_s3_bucket_public_access_block.this.restrict_public_buckets,
+    ])
+    error_message = "All four public access block settings must be true."
+  }
+
+  assert {
+    condition     = aws_s3_bucket_versioning.this.versioning_configuration[0].status == "Enabled"
+    error_message = "Versioning must be enabled."
+  }
+
+  assert {
+    condition     = one(one(aws_s3_bucket_server_side_encryption_configuration.this.rule).apply_server_side_encryption_by_default).sse_algorithm == "AES256"
+    error_message = "Objects must be encrypted at rest."
+  }
+
+  assert {
+    condition     = aws_s3_bucket.this.force_destroy == false
+    error_message = "force_destroy must default to false (protects real data)."
+  }
+}
+
+run "rejects_invalid_bucket_name" {
+  command = plan
+
+  variables {
+    bucket_name = "Not_A_Valid_Bucket"
+  }
+
+  expect_failures = [var.bucket_name]
+}</code></pre></figure>
+<p>Dissected:</p>
+<ul>
+  <li><strong><code>mock_provider "aws"</code></strong> is a test double for the whole AWS provider: plans run offline, computed attributes get fake values. It's a unit test in the exact sense of Chapter 3.</li>
+  <li><strong><code>mock_data "aws_iam_policy_document"</code></strong> with <code>json = "{}"</code>: under a mocked provider, data sources return generated junk, and the bucket policy needs a string that at least looks like JSON. We're not testing the policy contents here (the IAM module's test does that against the real provider in plan mode, in Chapter 12).</li>
+  <li><strong><code>command = plan</code></strong>: assertions read the <em>planned</em> values, i.e. what we declared. That's exactly the right level for "is this control switched on?".</li>
+  <li><strong><code>one(one(...rule).apply_...)</code></strong>: nested blocks are sets/lists in Terraform's type system; <code>one()</code> unwraps a single-element collection and errors if there are more. A little dense, but it reads "the one rule's one default".</li>
+  <li><strong><code>expect_failures = [var.bucket_name]</code></strong>: a test that passes only if Terraform <em>rejects</em> the input. This is how you test validation rules, the infra cousin of <code>assertThatThrownBy</code>.</li>
+</ul>
+<div class="checkpoint"><p class="t">Checkpoint: module test</p>
+<figure class="code"><figcaption>Terminal: real output</figcaption>
+<pre><code class="language-bash">cd infra/terraform/modules/s3
+terraform init -backend=false
+terraform test
+# tests/unit.tftest.hcl... in progress
+#   run "bucket_is_locked_down"... pass
+#   run "rejects_invalid_bucket_name"... pass
+# tests/unit.tftest.hcl... tearing down
+# tests/unit.tftest.hcl... pass
+#
+# Success! 2 passed, 0 failed.</code></pre></figure></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>terraform test -filter=tests/unit.tftest.hcl</code> runs one file when a module has both unit and integration tests (the rds module does). And <code>terraform fmt -recursive infra/terraform</code> before every commit saves you a CI round trip, since the pipeline runs <code>fmt -check</code>.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>With the <code>lang.terraform</code> extra, <kbd>K</kbd> on <code>aws_s3_bucket_public_access_block</code> shows the provider docs for the resource</li>
+  <li><kbd>]</kbd><kbd>d</kbd> jumps to the next diagnostic if <code>terraform-ls</code> spots a typo in an attribute name</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd>, search <code>force_destroy</code>: see every module that has the lab switch</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Test the two controls the test forgot</p><p>The module test checks public access, versioning, encryption and force_destroy. Add a run that checks ACLs are off (<code>BucketOwnerEnforced</code>) and old versions expire after 30 days by default.</p>
+<details><summary>Hint</summary><p>Both are nested blocks; unwrap with <code>one()</code> like the encryption assertion. The lifecycle has <code>rule</code> → <code>noncurrent_version_expiration</code> → <code>noncurrent_days</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-hcl">run "acls_are_off_and_old_versions_expire" {
+  command = plan
+
+  assert {
+    condition     = one(aws_s3_bucket_ownership_controls.this.rule).object_ownership == "BucketOwnerEnforced"
+    error_message = "ACLs must be disabled (BucketOwnerEnforced)."
+  }
+
+  assert {
+    condition     = one(one(aws_s3_bucket_lifecycle_configuration.this.rule).noncurrent_version_expiration).noncurrent_days == 30
+    error_message = "Old versions should expire after 30 days by default."
+  }
+}</code></pre><p>I ran it against a copy of the module: <code>Success! 3 passed, 0 failed.</code> Each assertion is a security or cost control written down as an executable fact. When someone "temporarily" flips one in a pull request, CI says no.</p></details></div>
+
+<div class="quiz" data-answer="c"><p class="q">On LocalStack, an unsigned curl to an object in our bucket returned 200. What would real AWS return with this module applied?</p><div class="opts">
+<button data-k="a" type="button">200, buckets are readable by default</button>
+<button data-k="b" type="button">301, because of the TLS-only policy</button>
+<button data-k="c" type="button">403: anonymous access isn't granted by any policy, and the public access block forbids granting it</button>
+</div><p class="explain">S3 denies by default; nothing in our setup allows anonymous reads, and the public access block stops anyone adding a policy that would. LocalStack simply doesn't enforce IAM unless you set <code>ENFORCE_IAM=1</code>.</p></div>
+
+<h2 id="exercises">More exercises</h2>
+<div class="exercise"><p class="t">Answer oversized uploads with 413, not 500</p><p>Map <code>MaxUploadSizeExceededException</code> to <code>413 Content Too Large</code> with our usual <code>ApiError</code> body.</p>
+<details><summary>Hint</summary><p>Multipart parsing happens inside the <code>DispatcherServlet</code>, so the exception does reach <code>@ControllerAdvice</code>; that's why we saw our 500 body. A more specific handler wins over <code>@ExceptionHandler(Exception.class)</code>. Spring 6.1+ calls the status <code>HttpStatus.CONTENT_TOO_LARGE</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">// DefaultExceptionHandler.java (add import org.springframework.web.multipart.MaxUploadSizeExceededException)
+@ExceptionHandler(MaxUploadSizeExceededException.class)
+public ResponseEntity&lt;ApiError&gt; handleTooLarge(MaxUploadSizeExceededException e,
+                                               HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            "file too large (max 10MB)",
+            HttpStatus.CONTENT_TOO_LARGE.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONTENT_TOO_LARGE);
+}</code></pre><p>I rebuilt the app with this and sent the same 11 MB file. Real answer: <code>{"path":"/api/v1/customers/1/profile-image","message":"file too large (max 10MB)","statusCode":413,…}</code>. A slice test can't easily prove this one (MockMvc doesn't enforce the container's multipart limits), which is a good example of a behaviour only a real server shows you.</p></details></div>
+
+<div class="exercise"><p class="t">Only you may change your face</p><p>Right now any logged-in customer can upload a picture for <em>any</em> customer id. That's an authorisation bug (Chapter 9 gave us authentication, not ownership). Make the upload refuse unless the token's subject is that customer's email.</p>
+<details><summary>Hint</summary><p>A controller method can take an <code>Authentication</code> parameter; <code>authentication.getName()</code> is the JWT subject (the email). Compare it with <code>customerService.getCustomer(customerId).email()</code>. Throw something your advice maps to 403.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">// CustomerController.java
+@PostMapping(value = "{customerId}/profile-image", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public void uploadCustomerProfileImage(@PathVariable("customerId") Integer customerId,
+                                       @RequestParam("file") MultipartFile file,
+                                       Authentication authentication) {
+    if (!customerService.getCustomer(customerId).email().equals(authentication.getName())) {
+        throw new AccessDeniedException("you can only change your own profile image");
+    }
+    customerService.uploadCustomerProfileImage(customerId, file);
+}
+
+// DefaultExceptionHandler.java
+@ExceptionHandler(AccessDeniedException.class)
+public ResponseEntity&lt;ApiError&gt; handleForbidden(AccessDeniedException e, HttpServletRequest request) {
+    ApiError apiError = new ApiError(request.getRequestURI(), e.getMessage(),
+            HttpStatus.FORBIDDEN.value(), LocalDateTime.now());
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.FORBIDDEN);
+}</code></pre><p>This is a sketch I haven't run against the repo, so prove it yourself: a slice test with a real token for Alex uploading to Bob's id should get 403. Note that <code>CustomerIT.canDeleteCustomer</code> deliberately has customer 2 delete customer 1: the course API has no ownership rules anywhere yet. If you add them, decide consistently for all mutating endpoints, and expect some tests to change. Spring's <code>@PreAuthorize</code> with <code>@EnableMethodSecurity</code> is the declarative alternative once rules multiply.</p></details></div>
+
+<h2 id="react">How the React app will use this</h2>
+<p>A quick preview of Chapter 13, because the API shape was chosen with the browser in mind. The real client code is tiny:</p>
+<figure class="code"><figcaption>frontend/react/src/services/client.js (excerpt, arrives in Chapter 13)</figcaption>
+<pre><code class="language-javascript">// Don't set Content-Type yourself: for FormData axios/the browser adds
+// "multipart/form-data; boundary=..." - a hand-written header loses the boundary.
+export const uploadCustomerProfilePicture = (id, formData) =&gt;
+    axios.post(
+        `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`,
+        formData,
+        getAuthConfig()
+    )
+
+export const customerProfilePictureUrl = (id) =&gt;
+    `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;</code></pre></figure>
+<p>Upload sends a <code>FormData</code> with a <code>file</code> part and the bearer token. Display is just <code>&lt;img src={customerProfilePictureUrl(id)}&gt;</code>: no token, which is the whole reason that GET is public.</p>
+
+<h2 id="mission">Mission: presigned download URLs</h2>
+<div class="mission"><p class="t">Serve images straight from S3</p>
+<p>Add <code>GET /api/v1/customers/{id}/profile-image-url</code> (authenticated) that returns <code>{"url": "…"}</code>, a presigned GET URL valid for 10 minutes, so the browser downloads directly from S3 and our API never touches the bytes. Put the S3-specific code in the <code>s3</code> package. Prove it with an integration test against LocalStack that fetches the URL with a plain HTTP client, no AWS credentials.</p>
+<details><summary>Hint 1</summary><p>The <code>s3</code> artifact already contains <code>S3Presigner</code> (package <code>software.amazon.awssdk.services.s3.presigner</code>). Build one per app (it's thread-safe and closeable), like the client.</p></details>
+<details><summary>Hint 2</summary><p>For LocalStack, the presigner needs the same endpoint override as the client and path-style access, set via <code>S3Configuration.builder().pathStyleAccessEnabled(true)</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">// The core, as I ran it in S3ServiceLocalStackIT against LocalStack:
+try (S3Presigner presigner = S3Presigner.builder()
+        .endpointOverride(URI.create("http://%s:%d".formatted(
+                LOCALSTACK.getHost(), LOCALSTACK.getMappedPort(4566))))
+        .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
+        .region(Region.EU_WEST_1)
+        .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
+        .build()) {
+
+    URL url = presigner.presignGetObject(GetObjectPresignRequest.builder()
+                    .signatureDuration(Duration.ofMinutes(10))
+                    .getObjectRequest(r -&gt; r.bucket(BUCKET).key("profile-images/2/xyz"))
+                    .build())
+            .url();
+
+    HttpResponse&lt;byte[]&gt; response = HttpClient.newHttpClient().send(
+            HttpRequest.newBuilder(url.toURI()).build(), HttpResponse.BodyHandlers.ofByteArray());
+    assertThat(response.statusCode()).isEqualTo(200);
+    assertThat(response.body()).isEqualTo(image);
+}
+// Real run: http://localhost:52003/it-customer-images/profile-images/2/xyz?X-Amz-Algorithm=AWS4-HMAC-S... -&gt; 200
+//           Tests run: 3, Failures: 0, Errors: 0 (the two tests above + this one)
+
+// In the app: an S3Presigner @Bean next to the S3Client in S3Config (region from aws.region;
+// on LocalStack add the endpoint override), then in S3Service:
+public String presignGet(String bucketName, String key, Duration ttl) {
+    return presigner.presignGetObject(GetObjectPresignRequest.builder()
+                    .signatureDuration(ttl)
+                    .getObjectRequest(r -&gt; r.bucket(bucketName).key(key))
+                    .build())
+            .url().toString();
+}
+// CustomerService builds the key exactly like getCustomerProfileImage does,
+// and the controller returns Map.of("url", url).</code></pre><p>Things to discuss with yourself afterwards: <code>FakeS3</code> can't presign (what should <code>aws.s3.mock=true</code> do? return the proxy URL?); the endpoint must be <code>authenticated()</code>, unlike the old one, which finally lets you lock images down; and short expiries plus browser caching interact (a cached page holding an expired URL shows a broken image).</p></details></div>
+
+<h2 id="recap">Recap</h2>
+<div class="tiles">
+<div class="tile"><b>3</b><span>S3ServiceTest unit tests</span></div>
+<div class="tile"><b>6</b><span>image tests in CustomerServiceTest</span></div>
+<div class="tile"><b>2</b><span>s3 module terraform tests</span></div>
+<div class="tile"><b>2,228,527</b><span>bytes, round-tripped identical</span></div>
+</div>
+<ul>
+  <li><strong>Bytes in S3, pointer in Postgres</strong>: <code>profile-images/{customerId}/{uuid}</code> in the bucket, the UUID in <code>profile_image_id</code>.</li>
+  <li><strong>S3 has no folders</strong>; prefixes are a naming convention that tools, IAM and lifecycle rules understand.</li>
+  <li><strong>Proxy now, presign later</strong>: simple and single-auth today, with a known ceiling and a clear escape hatch.</li>
+  <li><strong>Write order matters</strong> without a shared transaction: S3 first, DB second, so failures leave harmless orphans instead of broken pointers.</li>
+  <li><strong>Tests</strong>: Mockito unit test for request building and error wrapping; <code>FakeS3</code> for fast journeys; an optional LocalStack container test for the real API.</li>
+  <li><strong>Config, not code</strong>: <code>AWS_S3_MOCK</code>, <code>AWS_S3_BUCKETS_CUSTOMER</code> and <code>AWS_ENDPOINT_URL_S3</code> move the same jar between fake, LocalStack and AWS.</li>
+  <li><strong>Terraform</strong>: a bucket with six controls, each one asserted by a test that fails if someone switches it off.</li>
+</ul>
+<p>In <a href="11-transactions.html">Chapter 11</a> we stop trusting luck with concurrent writes: ACID, isolation anomalies you'll reproduce in two psql sessions, <code>@Transactional</code> and its proxy traps, an audit log that survives rollbacks, and optimistic locking that turns lost updates into a polite 409.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

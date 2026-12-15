@@ -10,6 +10,13 @@
 #     /api/v1/customers*, /api/v1/auth*  -> api target group (8080)
 #     /api/v1/notifications*             -> notification target group (8081)
 #     anything else                      -> 404
+#
+# Optional per service (all off by default, so the two original services plan
+# exactly as before):
+#   internal_ports -> extra container ports NOT routed by the ALB
+#                     (e.g. gRPC 50051 of event-analytics)
+#   discoverable   -> register the tasks in a Cloud Map private DNS namespace
+#                     (<service>.<name>.internal) so other tasks can find them
 # -----------------------------------------------------------------------------
 
 locals {
@@ -21,6 +28,9 @@ locals {
       for arn in values(s.secrets) : regex("^(arn:[^:]+:secretsmanager:[^:]+:[^:]+:secret:[^:]+)", arn)[0]
     ]
   ]))
+
+  # services that other tasks reach by DNS name instead of through the ALB
+  discoverable = { for k, s in var.services : k => s if s.discoverable }
 }
 
 # ---- ECR --------------------------------------------------------------------
@@ -137,8 +147,8 @@ resource "aws_ecs_task_definition" "this" {
     image     = "${aws_ecr_repository.this[each.key].repository_url}:${each.value.image_tag}"
     essential = true
 
-    portMappings = [{
-      containerPort = each.value.port
+    portMappings = [for p in concat([each.value.port], each.value.internal_ports) : {
+      containerPort = p
       protocol      = "tcp"
     }]
 
@@ -180,7 +190,16 @@ resource "aws_ecs_service" "this" {
   }
 
   # Spring Boot needs a while to start: don't let ALB health checks kill it early.
-  health_check_grace_period_seconds = 120
+  health_check_grace_period_seconds = each.value.health_check_grace_period_seconds
+
+  # Cloud Map registration (only for discoverable services; an empty dynamic
+  # block renders nothing, so the other services' plans are unchanged).
+  dynamic "service_registries" {
+    for_each = each.value.discoverable ? [1] : []
+    content {
+      registry_arn = aws_service_discovery_service.this[each.key].arn
+    }
+  }
 
   deployment_circuit_breaker {
     enable   = true
@@ -205,7 +224,10 @@ resource "aws_lb" "this" {
   subnets            = var.public_subnet_ids
 
   drop_invalid_header_fields = true
-  tags                       = var.tags
+  # Seconds a connection may stay silent. Long-lived streams (WebSocket, SSE)
+  # must send something more often than this or the ALB closes them.
+  idle_timeout = var.alb_idle_timeout
+  tags         = var.tags
 }
 
 resource "aws_lb_target_group" "this" {
@@ -262,4 +284,36 @@ resource "aws_lb_listener_rule" "this" {
       values = each.value.path_patterns
     }
   }
+}
+
+# ---- Service discovery (Cloud Map) -----------------------------------------
+# Private DNS namespace <name>.internal inside the VPC; created only when at
+# least one service is discoverable. count is based on the bool flags in
+# var.services, which are known at plan time.
+resource "aws_service_discovery_private_dns_namespace" "this" {
+  count = length(local.discoverable) > 0 ? 1 : 0
+
+  name        = "${var.name}.internal"
+  description = "Internal service discovery for ${var.name}"
+  vpc         = var.vpc_id
+  tags        = var.tags
+}
+
+# One A record per running task (awsvpc tasks have their own IP).
+resource "aws_service_discovery_service" "this" {
+  for_each = local.discoverable
+
+  name = each.key
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.this[0].id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      type = "A"
+      ttl  = 10
+    }
+  }
+
+  tags = var.tags
 }

@@ -1,0 +1,1574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 25: Linking it all together · Full Stack Greenfield</title>
+<meta name="claude:search" content="The finale of Full Stack Greenfield: integration as a discipline (contracts, config, identity, network, observability), the final Terraform stack walked block by block with the chapter that added each module, the LocalStack and real AWS environments compared, the full docker compose with observability and its port map, one sign-up traced through every service, the complete test suite and how to run it, an ADR retrospective, an honest list of known gaps, and graduation missions.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part E · Operate and extend</p>
+    <p class="kicker">Chapter 25</p>
+    <h1>Linking it all together: one apply, one compose up, one sign-up</h1>
+    <p class="lede">Twenty-four chapters built the pieces one at a time. Now we plug them all in at once, follow a single sign-up through every service, run every test we wrote, and take an honest look at what held up and what we'd change.</p>
+    <div class="meta"><span>~90 min</span><span>Terraform stack</span><span>LocalStack</span><span>docker compose</span><span>tracing a request</span><span>retrospective</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Three inputs, one Terraform apply, one docker compose up and one sign-up, all lead into the finished system of five services.">
+      <defs>
+        <marker id="g25h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g25h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="24" width="200" height="64" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="134" width="200" height="64" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="244" width="200" height="64" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="318" y="60" width="188" height="210" rx="16" fill="rgb(255 255 255 / .35)"/>
+        <path d="M214 56C270 56 270 120 314 130" marker-end="url(#g25h-a)"/>
+        <path d="M214 166H314" marker-end="url(#g25h-a)"/>
+        <path d="M214 276C270 276 270 212 314 202" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g25h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="114" y="52">one terraform apply</text>
+        <text x="114" y="162">one compose up</text>
+        <text x="114" y="272">one sign-up</text>
+        <text x="412" y="92">the system</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="114" y="74">85 resources (125 with both flags)</text>
+        <text x="114" y="184">9 services + 2 for observability</text>
+        <text x="114" y="294">followed through every hop</text>
+        <text x="412" y="124">api · Postgres · S3</text>
+        <text x="412" y="148">outbox → Kafka</text>
+        <text x="412" y="172">notification-service</text>
+        <text x="412" y="196">assistant-service</text>
+        <text x="412" y="220">event-gateway → analytics</text>
+        <text x="412" y="244">React · Angular · Dioxus</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: the seams, not the boxes</h2>
+<p>Here's a thing nobody tells you early in your career: building a service is the easy half. You've now built five of them, two frontends, a Dioxus dashboard and a Terraform stack, each with its own tests. Every one of them was green on its own. And yet if you've ever worked on a real team, you know the bugs that hurt don't live inside the boxes. They live on the arrows between them.</p>
+<p>You've already met a few. In <a href="19-activity-contracts.html">Chapter 19</a> the frontends expected notification types the service never sends, and every unit test on both sides passed happily. In <a href="18-notification-service.html">Chapter 18</a> hardening the second database revoked <code>CONNECT</code> from <code>PUBLIC</code>, which would also have locked the RDS master user out, except that LocalStack's master is a real superuser and real RDS's isn't. In <a href="12-containers-ecs.html">Chapter 12</a> LocalStack's load balancer answered <code>200 {}</code> with zero targets behind it. None of those are bugs in a box. They're bugs in a seam.</p>
+<p>So this chapter is about the seams. We'll treat <em>integration</em> as its own discipline, with its own theory, its own tests, and its own checklist. Then we'll actually link everything: the full Terraform stack on LocalStack, the full compose file with observability, and one sign-up followed through every component you built.</p>
+
+<div class="callout human">
+  <p class="t">How I think about "done"</p>
+  <p>When a junior tells me a feature is done, I ask one question: "done where?" Done on your laptop with mocks is one thing. Done with a real database is another. Done with every other service running, behind the same load balancer, with the same secrets, visible in the same dashboards, is the only "done" a customer notices. This chapter is the walk from the first kind of done to the last.</p>
+</div>
+
+<h3>The five things that link services</h3>
+<p>Strip away the technology and any two services in any system are joined by exactly five kinds of agreement. If you can name all five for every arrow in your diagram, you understand the system. If you can't, that arrow is where your next outage will come from.</p>
+<ol>
+  <li><strong>Contracts</strong>: what goes over the wire. Our REST paths and status codes (<a href="01-design.html#contract">Chapter 1</a>), the <code>CustomerEvent</code> JSON on <code>customer.events</code> (<a href="17-kafka-outbox.html">Chapter 17</a>), the shared <code>contracts/notification-response.example.json</code> fixture (<a href="19-activity-contracts.html">Chapter 19</a>) and the protobuf in <code>events-proto</code> (<a href="23-rust-realtime.html">Chapter 23</a>).</li>
+  <li><strong>Config</strong>: how a service finds the others. Everything that differs between environments arrives as an environment variable: <code>SPRING_DATASOURCE_URL</code>, <code>KAFKA_BOOTSTRAP_SERVERS</code>, <code>ANALYTICS_GRPC_URL</code>, the <code>VITE_*</code> build args. Compose sets them from literals, ECS from Terraform outputs, <code>run-apps-local.sh</code> from Secrets Manager and SSM. Same keys, three sources.</li>
+  <li><strong>Identity</strong>: who is allowed to talk. One HS256 key signs tokens in the api and verifies them in notification-service, assistant-service and event-gateway (<a href="09-security-jwt.html">Chapter 9</a>). In the cloud, IAM task roles say which secrets and buckets each service may touch, and per-service database roles say which database (<a href="18-notification-service.html">Chapter 18</a>).</li>
+  <li><strong>Network</strong>: which packets can arrive at all. Ports, the compose network, security groups that reference each other instead of CIDRs, ALB path rules, and the one port that must never be public: gRPC 50051.</li>
+  <li><strong>Observability</strong>: how you'd know the link broke. A trace id that survives the outbox (<a href="21-observability.html">Chapter 21</a>), logs you can join on it, and metrics like outbox lag that turn red before a customer complains.</li>
+</ol>
+
+<figure class="diagram">
+  <svg viewBox="0 0 780 320" role="img" aria-label="Six components across the top: the UIs, api, notification, assistant, gateway and analytics. Five rails below them: contracts, config, identity, network and observability. Filled dots show which component takes part in which link; hollow dots mean possible but not wired today.">
+    <defs>
+      <marker id="g25a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    </defs>
+    <rect class="box" x="170" y="20" width="90" height="48" rx="8"/>
+    <rect class="box" x="270" y="20" width="90" height="48" rx="8"/>
+    <rect class="box" x="370" y="20" width="90" height="48" rx="8"/>
+    <rect class="box" x="470" y="20" width="90" height="48" rx="8"/>
+    <rect class="box" x="570" y="20" width="90" height="48" rx="8"/>
+    <rect class="box" x="670" y="20" width="90" height="48" rx="8"/>
+    <text class="lbl" x="215" y="40" text-anchor="middle">UIs</text><text class="sm" x="215" y="57" text-anchor="middle">Ch 13–16</text>
+    <text class="lbl" x="315" y="40" text-anchor="middle">api</text><text class="sm" x="315" y="57" text-anchor="middle">Ch 4–12, 17</text>
+    <text class="lbl" x="415" y="40" text-anchor="middle">notification</text><text class="sm" x="415" y="57" text-anchor="middle">Ch 18</text>
+    <text class="lbl" x="515" y="40" text-anchor="middle">assistant</text><text class="sm" x="515" y="57" text-anchor="middle">Ch 22</text>
+    <text class="lbl" x="615" y="40" text-anchor="middle">gateway</text><text class="sm" x="615" y="57" text-anchor="middle">Ch 23</text>
+    <text class="lbl" x="715" y="40" text-anchor="middle">analytics</text><text class="sm" x="715" y="57" text-anchor="middle">Ch 23</text>
+    <g stroke-opacity=".35">
+      <path class="ln dash" d="M215 68V290"/><path class="ln dash" d="M315 68V290"/><path class="ln dash" d="M415 68V290"/>
+      <path class="ln dash" d="M515 68V290"/><path class="ln dash" d="M615 68V290"/><path class="ln dash" d="M715 68V290"/>
+    </g>
+    <path class="ln" d="M160 110H770"/><path class="ln" d="M160 155H770"/><path class="ln" d="M160 200H770"/><path class="ln" d="M160 245H770"/><path class="ln acc" d="M160 290H770"/>
+    <text class="lbl" x="16" y="108">Contracts</text><text class="sm" x="16" y="123">REST, event JSON, proto</text>
+    <text class="lbl" x="16" y="153">Config</text><text class="sm" x="16" y="168">env vars, three sources</text>
+    <text class="lbl" x="16" y="198">Identity</text><text class="sm" x="16" y="213">JWT key, IAM, roles</text>
+    <text class="lbl" x="16" y="243">Network</text><text class="sm" x="16" y="258">ports, SGs, ALB paths</text>
+    <text class="lbl acc" x="16" y="288">Observability</text><text class="sm" x="16" y="303">traceparent, logs, metrics</text>
+    <g fill="currentColor">
+      <circle cx="215" cy="110" r="6"/><circle cx="315" cy="110" r="6"/><circle cx="415" cy="110" r="6"/><circle cx="515" cy="110" r="6"/><circle cx="615" cy="110" r="6"/><circle cx="715" cy="110" r="6"/>
+      <circle cx="215" cy="155" r="6"/><circle cx="315" cy="155" r="6"/><circle cx="415" cy="155" r="6"/><circle cx="515" cy="155" r="6"/><circle cx="615" cy="155" r="6"/><circle cx="715" cy="155" r="6"/>
+      <circle cx="215" cy="200" r="6"/><circle cx="315" cy="200" r="6"/><circle cx="415" cy="200" r="6"/><circle cx="515" cy="200" r="6"/><circle cx="615" cy="200" r="6"/>
+      <circle cx="215" cy="245" r="6"/><circle cx="315" cy="245" r="6"/><circle cx="415" cy="245" r="6"/><circle cx="515" cy="245" r="6"/><circle cx="615" cy="245" r="6"/><circle cx="715" cy="245" r="6"/>
+    </g>
+    <circle cx="315" cy="290" r="6" fill="#ff7a1a"/><circle cx="415" cy="290" r="6" fill="#ff7a1a"/>
+    <circle cx="615" cy="290" r="6" fill="none" stroke="#ff7a1a" stroke-width="2"/><circle cx="715" cy="290" r="6" fill="none" stroke="#ff7a1a" stroke-width="2"/>
+    <text class="sm" x="726" y="190">no JWT</text>
+    <text class="sm" x="470" y="310">assistant: no OTel yet</text>
+  </svg>
+  <figcaption>The five links, per component. Filled: wired today. Hollow: the Rust services can export spans over OTLP (<code>event-core/telemetry.rs</code>) but compose doesn't point them at Grafana yet. The assistant has no tracing at all. Analytics trusts the network instead of a token. Every gap in this grid is a sentence in the "known gaps" section below.</figcaption>
+</figure>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Notice what's <em>not</em> on that list: a shared library. Teams love to link services with a <code>common-models.jar</code>, and it feels efficient for about a year. Then you can't deploy one service without rebuilding all of them, which is a distributed monolith with extra steps. We deliberately duplicated the small <code>CustomerEvent</code> record in each consumer (Java records in notification and assistant, a tolerant serde struct in Rust) and pinned the shape with tests and a fixture instead. Duplicating a ten-line record is cheap. Coupling every deploy isn't.</p>
+</div>
+
+<h3>Environment parity, and where it breaks on purpose</h3>
+<p>The twelve-factor idea of <em>dev/prod parity</em> says the gap between your laptop and production should be small: same backing services, same versions, same config mechanism. We got close, and the places where we didn't are worth knowing by heart, because each is a place where "works locally" can lie to you:</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Thing</th><th>Compose (laptop)</th><th>LocalStack</th><th>Real AWS</th></tr></thead>
+  <tbody>
+    <tr><td data-l="Thing">Postgres</td><td data-l="Compose">19 (<code>pgvector/pgvector:1.0.0-pg19</code>)</td><td data-l="LocalStack">RDS 18 (runs 18.7)</td><td data-l="Real AWS">RDS 18 in <code>envs/aws</code>; check if 19 is offered</td></tr>
+    <tr><td data-l="Thing">Kafka</td><td data-l="Compose"><code>apache/kafka:4.4.0</code></td><td data-l="LocalStack"><code>fsp-kafka</code> container (no MSK in this licence)</td><td data-l="Real AWS">MSK, <code>enable_msk = true</code></td></tr>
+    <tr><td data-l="Thing">Secrets</td><td data-l="Compose">literals and <code>${JWT_SECRET:-…}</code></td><td data-l="LocalStack">Secrets Manager + SSM</td><td data-l="Real AWS">Secrets Manager + SSM, IAM enforced</td></tr>
+    <tr><td data-l="Thing">TLS</td><td data-l="Compose">none</td><td data-l="LocalStack">none (<code>sslmode = "disable"</code>)</td><td data-l="Real AWS"><code>rds.force_ssl</code>, <code>sslmode = "require"</code>, ACM on the ALB</td></tr>
+    <tr><td data-l="Thing">IAM</td><td data-l="Compose">n/a</td><td data-l="LocalStack">created, not enforced (unless <code>ENFORCE_IAM=1</code>)</td><td data-l="Real AWS">enforced</td></tr>
+    <tr><td data-l="Thing">DB master</td><td data-l="Compose"><code>amigoscode</code>, superuser</td><td data-l="LocalStack">real <code>Superuser</code></td><td data-l="Real AWS">member of <code>rds_superuser</code>, not a superuser</td></tr>
+  </tbody>
+</table></div>
+<p>The Postgres row is the one I'd worry about most. Our migrations ran unchanged on 18.7 (the notes from the earlier full run show Flyway applying V1–V5 against LocalStack RDS), but "ran unchanged" is a fact about today's migrations, not a promise about tomorrow's. If you ever use a 19-only feature, the LocalStack run is the test that catches it.</p>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>The Twelve-Factor App was written by Adam Wiggins and colleagues at Heroku and published in 2011. "Dev/prod parity" is factor X, and "store config in the environment" is factor III. Both are older than Docker's first public release in 2013, which is partly why containers caught on so fast: they made two of the twelve factors almost free.</p>
+</div>
+
+<h3>The thin-root pattern pays off</h3>
+<p>Back in <a href="08-terraform-foundations.html#layout">Chapter 8</a> we split Terraform into three layers: <code>modules/</code> (building blocks), <code>stack/</code> (our system) and thin roots in <code>envs/</code>. I promised it would pay off. Here's the payoff: this is the <em>entire</em> difference between the LocalStack lab and production, side by side.</p>
+<figure class="code"><figcaption>infra/terraform/envs/localstack/main.tf</figcaption>
+<pre><code class="language-hcl"># Thin root module: everything interesting happens in ../../stack.
+module "stack" {
+  source = "../../stack"
+
+  name                    = var.name
+  region                  = var.region
+  lab_mode                = true # fast destroy: no snapshots, no recovery windows
+  rds_engine_version      = var.rds_engine_version
+  rds_require_ssl         = false     # LocalStack Postgres has no TLS
+  db_locale               = "C.UTF-8" # en_US.UTF-8 is not installed in LocalStack's Postgres
+  customer_bucket_name    = "${var.name}-customer-images"
+  enable_msk              = var.enable_msk
+  kafka_bootstrap_servers = var.kafka_bootstrap_servers
+  enable_ecs              = var.enable_ecs
+  ecs_assign_public_ip    = true # no NAT gateway in the lab
+  ecs_desired_count       = var.ecs_desired_count
+  enable_frontend         = var.enable_frontend
+
+  # optional services, see infra/README.md "Optional services"
+  enable_assistant          = var.enable_assistant
+  enable_pgvector_extension = var.enable_pgvector_extension
+  enable_realtime           = var.enable_realtime
+}</code></pre></figure>
+<figure class="code"><figcaption>infra/terraform/envs/aws/main.tf</figcaption>
+<pre><code class="language-hcl"># Same stack as LocalStack - only the knobs differ.
+# NOT applied in the course: this would create billable resources (see README cost table).
+module "stack" {
+  source = "../../stack"
+
+  name                 = "fsp-${var.environment}"
+  region               = var.region
+  lab_mode             = false # deletion protection, final snapshot, secret recovery window
+  rds_engine_version   = "18"
+  rds_instance_class   = "db.t4g.micro"
+  rds_multi_az         = true
+  rds_require_ssl      = true
+  customer_bucket_name = var.customer_bucket_name
+  enable_msk           = true
+  enable_ecs           = true
+  ecs_assign_public_ip = false # tasks in private subnets ...
+  image_tag            = var.image_tag
+  enable_frontend      = true # real AWS: put CloudFront + OAC in front instead (see notes)
+
+  # optional services, see infra/README.md "Optional services"
+  enable_assistant          = var.enable_assistant
+  enable_pgvector_extension = var.enable_pgvector_extension
+  enable_realtime           = var.enable_realtime
+}
+
+# ... which then need a way to reach ECR/Secrets Manager/CloudWatch:
+# either the network module's NAT gateway (enable_nat_gateway = true) or VPC
+# interface endpoints. Left as an exercise; see infra/README.md.</code></pre></figure>
+<p>Read them as a diff and every line tells a story:</p>
+<ul>
+  <li><strong><code>lab_mode</code></strong> flips four safety features at once: deletion protection, final snapshots, the secret recovery window and force-deleting buckets and repositories. True only in the lab.</li>
+  <li><strong><code>rds_require_ssl</code></strong>: LocalStack's Postgres has no TLS. AWS gets <code>rds.force_ssl = 1</code> through the parameter group.</li>
+  <li><strong><code>db_locale = "C.UTF-8"</code></strong>: the LocalStack image doesn't ship <code>en_US.UTF-8</code>, which broke <code>CREATE DATABASE notification</code> the first time (Chapter 18's gotcha).</li>
+  <li><strong><code>enable_msk</code></strong> and <code>kafka_bootstrap_servers</code>: MSK in AWS, the <code>fsp-kafka</code> container in the lab. The apps only ever see a bootstrap string.</li>
+  <li><strong><code>ecs_assign_public_ip</code></strong>: tasks in public subnets in the lab (no NAT), private subnets in AWS, which is why the comment at the bottom of <code>envs/aws/main.tf</code> says they then need a NAT gateway or VPC endpoints.</li>
+  <li><strong><code>rds_multi_az</code></strong>, <strong><code>rds_instance_class</code></strong>, <strong><code>image_tag</code></strong>: production sizing and an immutable image tag (a git SHA, never <code>latest</code>).</li>
+</ul>
+<p>The provider files differ the same way. Compare them with <code>diff infra/terraform/envs/{localstack,aws}/providers.tf</code>: LocalStack gets fake <code>test</code>/<code>test</code> keys, four <code>skip_*</code> flags, path-style S3 and an <code>endpoints</code> block sending fifteen services to <code>localhost:4566</code>; AWS gets none of that, only a comment that credentials come from SSO, a profile or a CI OIDC role. The <code>postgresql</code> provider switches from <code>sslmode = "disable"</code> to <code>"require"</code> and gains <code>postgres_host_override</code> for an SSM tunnel, because a private RDS instance isn't reachable from your laptop. Both keep <code>superuser = false</code>, so the code that works on LocalStack also works against a real, non-superuser RDS master.</p>
+
+<div class="exercise"><p class="t">Name the knob</p><p>Without looking above: production needs (1) a database that survives an availability-zone outage, (2) a <code>terraform destroy</code> that refuses to delete the database, (3) tasks that aren't reachable from the internet. Which variable in <code>envs/aws/main.tf</code> provides each?</p>
+<details><summary>Hint</summary><p>One of them is a single flag that controls several resources inside <code>stack/</code>.</p></details>
+<details><summary>Solution</summary><p>(1) <code>rds_multi_az = true</code>. (2) <code>lab_mode = false</code>, which the stack turns into <code>deletion_protection = !var.lab_mode</code> on the RDS module (plus final snapshots and a 7-day secret recovery window). (3) <code>ecs_assign_public_ip = false</code>, which the stack turns into <code>task_subnet_ids = module.network.private_subnet_ids</code>. That last one is also why the stack needs egress for private subnets before it can work on AWS.</p></details></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> and type <code>envs/aws/main</code>, then <kbd>Space</kbd><kbd>|</kbd> and open <code>envs/localstack/main.tf</code> in the right split</li>
+  <li><code>:windo diffthis</code> turns the two splits into a diff; <code>:diffoff!</code> turns it off again</li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to hop between the two roots</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens the explorer, so you can see <code>stack/</code> and both <code>envs/</code> folders side by side</li>
+</ul></div>
+
+<h3>What changes for real AWS</h3>
+<p>Validating <code>envs/aws</code> in CI is free; applying it isn't. The notes from the earlier full run put this stack at roughly $200–250 a month in eu-west-1 on demand (RDS ~$15–30, MSK ~$75–80, ALB ~$20, Fargate ~$30, NAT ~$35, check current pricing). That's why the course never applied it. Here's what you'd have to handle on the day you do:</p>
+<ul>
+  <li><strong>MSK instead of the Kafka container.</strong> <code>enable_msk = true</code> creates two brokers across the private subnets with <code>auto.create.topics.enable=false</code>, and the stack reads <code>module.msk[0].bootstrap_brokers</code> into SSM and every service's env. Creation takes 20–40 minutes. The apps speak PLAINTEXT today; production wants TLS plus SASL/IAM, which is an app config change (<code>aws-msk-iam-auth</code> on the classpath), not just Terraform.</li>
+  <li><strong>RDS Postgres versions.</strong> Run <code>aws rds describe-db-engine-versions --engine postgres</code> before you pick. We pin 18 in <code>envs/aws</code> to match what we tested on LocalStack; moving to 19 is a deliberate, tested change (the parameter group family changes with it, and the module's <code>create_before_destroy</code> handles that).</li>
+  <li><strong>NAT and cost.</strong> Private Fargate tasks must reach ECR, Secrets Manager, CloudWatch and, for the assistant, the model download. Either the network module's <code>enable_nat_gateway</code> (~$32/month plus data) or VPC interface endpoints (~$7–8 each per AZ, the S3 gateway endpoint is free). Left as a graduation mission below.</li>
+  <li><strong>TLS everywhere.</strong> An ACM certificate, a 443 listener with an 80→443 redirect, Route 53 pointing at the ALB, CloudFront with Origin Access Control in front of a <em>private</em> frontend bucket instead of the public S3 website.</li>
+  <li><strong>OIDC in CI.</strong> No access keys in GitHub secrets. A workflow with <code>permissions: id-token: write</code> assumes an IAM role whose trust policy names your repository and branch. <a href="24-cicd.html#terraform-ci">Chapter 24</a> sketched the plan-only job.</li>
+  <li><strong>Secrets rotation.</strong> The RDS master secret is owned and rotatable by RDS already (<code>manage_master_user_password</code>). The per-service DB passwords and the JWT key come from <code>random_password</code>, so they sit in state and rotate only when you taint them. Rotating the JWT key also logs everyone out, unless you teach the verifiers to accept two keys for a while (that's what a <code>kid</code> header is for).</li>
+  <li><strong>State.</strong> The S3 backend block in <code>envs/aws/versions.tf</code> is commented out on purpose: create a versioned, encrypted, private bucket first, then uncomment. <code>use_lockfile = true</code> gives native locking without DynamoDB (Terraform 1.10+).</li>
+</ul>
+
+<div class="callout warn"><p class="t">Gotcha: a quirk nobody noticed because nothing ran</p><p>In the LocalStack env, ECS tasks get <code>KAFKA_BOOTSTRAP_SERVERS=localhost:19092</code>, the host port of the <code>fsp-kafka</code> container. Inside a task container, <code>localhost</code> is the task itself, so a running task would never reach Kafka. It never surfaced because the tasks never ran (Docker's disk was full, <a href="12-containers-ecs.html#honest">Chapter 12</a>) and the apps ran through <code>run-apps-local.sh</code> on the host instead, where <code>localhost:19092</code> is correct. On AWS it's moot: MSK's bootstrap string is a real DNS name. Lesson: an untested path is an unknown path, even when the code looks obviously right.</p></div>
+
+<h2 id="plan">The plan</h2>
+<p>No new services today. Instead we link up what exists, and prove it. By the end of this chapter you will have:</p>
+<ul>
+  <li>read the final <code>infra/terraform/stack/main.tf</code> block by block and know which chapter added each block and why;</li>
+  <li>brought the whole stack up on LocalStack with <code>up.sh</code> (optionally with the assistant and the Rust pipeline), smoke-tested it, run the apps against it, deployed the React build, and torn it all down cleanly;</li>
+  <li>run the whole system in docker compose with the observability overlay, knowing every port and the order things start in;</li>
+  <li>followed one sign-up through every component, naming the chapter that built each hop;</li>
+  <li>seen the whole test suite as one picture and have one script that runs all of it;</li>
+  <li>revisited Chapter 1's ADRs and written down the gaps we know about.</li>
+</ul>
+<p><strong>Done</strong> means: <code>infra/scripts/test.sh</code> is green (you'll run it below; it needs no LocalStack), and you can explain every arrow in the sign-up sequence diagram without looking.</p>
+
+<h2 id="stack">The final stack, block by block</h2>
+<p>Every chapter since <a href="08-terraform-foundations.html#stack">Chapter 8</a> has added a block to one file and promised "the final version is in Chapter 25". Here it is. First the picture of how it grew:</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 830 300" role="img" aria-label="A timeline of the Terraform stack. Chapter 8 adds network and RDS, 9 secrets, 10 S3, 12 IAM and ECS, 14 the frontend bucket, 17 MSK, 18 db-bootstrap and the second service, 22 the assistant flag, 23 the realtime flag, and Chapter 25 links it all: 85 resources by default, 125 with both flags.">
+    <defs>
+      <marker id="g25b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    </defs>
+    <path class="ln" d="M20 160H812" marker-end="url(#g25b-a)"/>
+    <!-- ticks -->
+    <g fill="currentColor">
+      <circle cx="80" cy="160" r="5"/><circle cx="154" cy="160" r="5"/><circle cx="228" cy="160" r="5"/><circle cx="302" cy="160" r="5"/><circle cx="376" cy="160" r="5"/>
+      <circle cx="450" cy="160" r="5"/><circle cx="524" cy="160" r="5"/><circle cx="598" cy="160" r="5"/><circle cx="672" cy="160" r="5"/>
+    </g>
+    <circle cx="746" cy="160" r="7" fill="#ff7a1a"/>
+    <!-- connectors -->
+    <path class="ln" d="M80 155V120"/><path class="ln" d="M154 165V200"/><path class="ln" d="M228 155V120"/><path class="ln" d="M302 165V200"/><path class="ln" d="M376 155V120"/>
+    <path class="ln" d="M450 165V200"/><path class="ln" d="M524 155V120"/><path class="ln" d="M598 165V200"/><path class="ln" d="M672 155V120"/><path class="ln acc" d="M746 167V200"/>
+    <!-- above boxes -->
+    <rect class="box" x="12" y="30" width="136" height="90" rx="8"/>
+    <rect class="box" x="160" y="30" width="136" height="90" rx="8"/>
+    <rect class="box" x="308" y="30" width="136" height="90" rx="8"/>
+    <rect class="box" x="456" y="30" width="136" height="90" rx="8"/>
+    <rect class="box sky" x="604" y="30" width="136" height="90" rx="8"/>
+    <!-- below boxes -->
+    <rect class="box" x="86" y="200" width="136" height="90" rx="8"/>
+    <rect class="box" x="234" y="200" width="136" height="90" rx="8"/>
+    <rect class="box" x="382" y="200" width="136" height="90" rx="8"/>
+    <rect class="box sky" x="530" y="200" width="136" height="90" rx="8"/>
+    <rect class="box hl" x="678" y="200" width="136" height="90" rx="8"/>
+    <g text-anchor="middle">
+      <text class="lbl acc" x="80" y="50">Ch 8</text><text class="lbl" x="80" y="68">network + rds</text><text class="sm" x="80" y="86">VPC, SG chain</text><text class="sm" x="80" y="102">RDS 18, no password</text>
+      <text class="lbl acc" x="228" y="50">Ch 10</text><text class="lbl" x="228" y="68">s3</text><text class="sm" x="228" y="86">private, versioned</text><text class="sm" x="228" y="102">profile-images/*</text>
+      <text class="lbl acc" x="376" y="50">Ch 14</text><text class="lbl" x="376" y="68">frontend</text><text class="sm" x="376" y="86">S3 website bucket</text><text class="sm" x="376" y="102">deploy-frontend.sh</text>
+      <text class="lbl acc" x="524" y="50">Ch 18</text><text class="lbl" x="524" y="68">db-bootstrap</text><text class="sm" x="524" y="86">roles + 2nd database</text><text class="sm" x="524" y="102">notification service</text>
+      <text class="lbl acc" x="672" y="50">Ch 23</text><text class="lbl" x="672" y="68">enable_realtime</text><text class="sm" x="672" y="86">gateway + analytics</text><text class="sm" x="672" y="102">+19 → 104</text>
+      <text class="lbl acc" x="154" y="220">Ch 9</text><text class="lbl" x="154" y="238">secrets</text><text class="sm" x="154" y="256">JWT key</text><text class="sm" x="154" y="272">config in SSM</text>
+      <text class="lbl acc" x="302" y="220">Ch 12</text><text class="lbl" x="302" y="238">iam + ecs</text><text class="sm" x="302" y="256">ECR, Fargate, ALB</text><text class="sm" x="302" y="272">api, parked at 0</text>
+      <text class="lbl acc" x="450" y="220">Ch 17</text><text class="lbl" x="450" y="238">msk</text><text class="sm" x="450" y="256">count = 0 locally</text><text class="sm" x="450" y="272">Kafka container</text>
+      <text class="lbl acc" x="598" y="220">Ch 22</text><text class="lbl" x="598" y="238">enable_assistant</text><text class="sm" x="598" y="256">pgvector, Claude key</text><text class="sm" x="598" y="272">+21 → 106</text>
+      <text class="lbl acc" x="746" y="220">Ch 25</text><text class="lbl" x="746" y="238">link it all</text><text class="sm" x="746" y="256">85 by default</text><text class="sm" x="746" y="272">125 with both flags</text>
+    </g>
+  </svg>
+  <figcaption>The stack grew one module per chapter, always at the moment the code needed it. Blue: opt-in feature flags. Resource counts are from a full plan with mocked providers (the default 85 also matches the real LocalStack apply from the earlier full run).</figcaption>
+</figure>
+
+<div class="tiles">
+  <div class="tile"><b>85</b><span>resources, both flags off (the default)</span></div>
+  <div class="tile"><b>106</b><span><code>enable_assistant = true</code> (+21)</span></div>
+  <div class="tile"><b>104</b><span><code>enable_realtime = true</code> (+19)</span></div>
+  <div class="tile"><b>125</b><span>both flags on (+40)</span></div>
+</div>
+<p>Where do those numbers come from? 85 is what the real LocalStack apply printed in the earlier full run (<code>Apply complete! Resources: 85 added</code>). The flag counts come from the infra notes: LocalStack wasn't running when the flags were added, so the plans were produced by <code>terraform test -verbose</code> against a scratch copy of <code>envs/localstack</code> with mocked providers. The same harness on the code from before the flags gave 85 too, so it counts like the real thing. And a diff of the sorted resource addresses, flags off versus before, printed nothing.</p>
+
+<div class="callout senior">
+  <p class="t">Senior's note: "same count" is not "same plan"</p>
+  <p>The first version of the assistant flag set the ALB's <code>idle_timeout</code> to a default of 60. Count: still 85. But a diff of the full plan text showed one new line, <code>+ idle_timeout = 60</code>. Harmless, since 60 is AWS's default, yet no longer "exactly as before". The fix was a <code>null</code> default, which leaves the argument unset. When you promise a refactor changes nothing, diff the whole plan, not the summary line.</p>
+</div>
+
+<p>Now the file itself, top to bottom. I've kept the real comments; they're part of the teaching.</p>
+
+<h3>The header and the locals (Chapters 18, 22, 23)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 1–63)</figcaption>
+<pre><code class="language-hcl"># -----------------------------------------------------------------------------
+# Stack = the whole system, wired from small modules.
+#
+# Each env (envs/localstack, envs/aws) is a thin ROOT module that only
+# configures providers + variables and calls this module. That way LocalStack
+# and real AWS run exactly the same infrastructure code.
+#
+#            network ──────────────┬──────────────┬──────────────┐
+#               │                  │              │              │
+#              rds ── db-bootstrap │             msk            ecs ── iam
+#               │         │        │              │              │
+#               └──── secrets (JWT + SSM config) ─┘             s3
+#
+# Optional services (off by default, so the default plan is unchanged):
+#   enable_assistant -&gt; assistant-service (8082): database "assistant" with
+#                       pgvector, task role, placeholder ANTHROPIC_API_KEY
+#                       secret, ECS service behind /api/v1/assistant*
+#   enable_realtime  -&gt; event-gateway (8083, WebSocket/SSE via the ALB) and
+#                       event-analytics (8084 via the ALB, gRPC 50051 internal
+#                       only, found through Cloud Map)
+# -----------------------------------------------------------------------------
+
+locals {
+  recovery_window = var.lab_mode ? 0 : 7
+
+  kafka_bootstrap = var.enable_msk ? module.msk[0].bootstrap_brokers : var.kafka_bootstrap_servers
+
+  # the two Spring Boot services and the databases/roles they own
+  core_db_services = {
+    api          = { database = "customer", role = "customer_svc" }
+    notification = { database = "notification", role = "notification_svc" }
+  }
+
+  # Optional entries use a filtering for expression `{ for ... : k =&gt; v if flag }`
+  # (an empty map when the flag is off). `flag ? {...} : {}` works too; the
+  # for form just reads the same for every optional piece below.
+  assistant_db_services = {
+    for k, v in {
+      assistant = {
+        database   = "assistant"
+        role       = "assistant_svc"
+        extensions = var.enable_pgvector_extension ? ["vector"] : []
+      }
+    } : k =&gt; v if var.enable_assistant
+  }
+
+  db_services = merge(local.core_db_services, local.assistant_db_services)
+
+  # Ports the ALB may reach on the app tier (network module default = [8080, 8081]).
+  app_ports = concat(
+    [8080, 8081],
+    var.enable_assistant ? [8082] : [],
+    var.enable_realtime ? [8083, 8084] : [],
+  )
+
+  # The assistant's /ask/stream SSE can be silent while Claude thinks
+  # (SseEmitter timeout: 3 min); the Rust services send keep-alives every 10-15 s,
+  # so they are fine with the AWS default of 60 s. null = leave the default
+  # (and the default plan) untouched.
+  alb_idle_timeout = var.enable_assistant ? 180 : null
+
+  analytics_grpc_port = 50051
+}</code></pre></figure>
+<p>The header comment is the module map from Chapter 8, plus a paragraph per feature flag. The <code>locals</code> block is where the system's <em>shape</em> lives. <code>core_db_services</code> arrived in Chapter 18 when the api stopped using the master user. <code>assistant_db_services</code> arrived in Chapter 22 using the filtering-for pattern: the map has one entry when the flag is on and is empty when it's off, and <code>merge()</code> folds it into the core. That's Terraform's equivalent of <code>@ConditionalOnProperty</code>. <code>app_ports</code> grew from the network module's default <code>[8080, 8081]</code> to include 8082 and 8083/8084 behind their flags. With both flags off, it's exactly the old default, so no security-group rule keys change.</p>
+
+<h3>Network and RDS (Chapter 8)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 65–91)</figcaption>
+<pre><code class="language-hcl"># ---- 1. Network -------------------------------------------------------------
+module "network" {
+  source = "../modules/network"
+
+  name               = var.name
+  vpc_cidr           = var.vpc_cidr
+  app_ports          = local.app_ports
+  internal_app_ports = var.enable_realtime ? [local.analytics_grpc_port] : []
+  tags               = var.tags
+}
+
+# ---- 2. RDS PostgreSQL ------------------------------------------------------
+module "rds" {
+  source = "../modules/rds"
+
+  name                = var.name
+  engine_version      = var.rds_engine_version
+  instance_class      = var.rds_instance_class
+  multi_az            = var.rds_multi_az
+  require_ssl         = var.rds_require_ssl
+  db_name             = "customer"
+  subnet_ids          = module.network.private_subnet_ids
+  security_group_ids  = [module.network.db_security_group_id]
+  deletion_protection = !var.lab_mode
+  skip_final_snapshot = var.lab_mode
+  tags                = var.tags
+}</code></pre></figure>
+<p>These two blocks are the oldest code in the file and they've barely changed. The network block gained two lines: <code>app_ports</code> (explicit now) and <code>internal_app_ports</code>, which is <code>[50051]</code> only when the Rust pipeline is on. That becomes a security-group rule from the app SG to itself: gRPC reachable by app tasks, never by the ALB or the internet. RDS is exactly the Chapter 8 block: private subnets, the DB security group, a master password RDS generates and keeps in a secret it owns, and <code>lab_mode</code> deciding deletion protection.</p>
+
+<h3>Per-service databases (Chapter 18, extended in 22)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 93–108)</figcaption>
+<pre><code class="language-hcl"># Roles + second database + per-service secrets (uses the postgresql provider
+# configured by the root module).
+module "db_bootstrap" {
+  source = "../modules/db-bootstrap"
+
+  name                        = var.name
+  db_host                     = module.rds.address
+  db_port                     = module.rds.port
+  initial_database            = module.rds.db_name
+  services                    = local.db_services
+  admin_role                  = module.rds.master_username
+  extension_drop_cascade      = var.lab_mode
+  db_locale                   = var.db_locale
+  secret_recovery_window_days = local.recovery_window
+  tags                        = var.tags
+}</code></pre></figure>
+<p>This is the block that made the system "microservices" at the data layer. It uses a second provider, <code>cyrilgdn/postgresql</code>, configured in the env root from RDS's outputs, to create one login role per service, the <code>notification</code> (and optionally <code>assistant</code>) database, the grants, and one Secrets Manager secret per service. <code>admin_role</code> and <code>extension_drop_cascade</code> came with the assistant in Chapter 22: Terraform, as the RDS master, runs <code>CREATE EXTENSION vector</code> because on RDS only <code>rds_superuser</code> may create pgvector.</p>
+
+<h3>S3, secrets and IAM (Chapters 9, 10, 12)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 110–165)</figcaption>
+<pre><code class="language-hcl"># ---- 3. S3 ------------------------------------------------------------------
+module "s3" {
+  source = "../modules/s3"
+
+  bucket_name   = var.customer_bucket_name
+  force_destroy = var.lab_mode
+  tags          = var.tags
+}
+
+# ---- 4. Secrets + SSM config ------------------------------------------------
+module "secrets" {
+  source = "../modules/secrets"
+
+  name                        = var.name
+  secret_recovery_window_days = local.recovery_window
+  tags                        = var.tags
+
+  # created empty; set the real key with `aws secretsmanager put-secret-value`
+  placeholder_secrets = var.enable_assistant ? ["anthropic-api-key"] : []
+
+  parameters = merge(
+    {
+      "db/host"                  = module.rds.address
+      "db/port"                  = tostring(module.rds.port)
+      "db/customer/jdbc-url"     = module.db_bootstrap.jdbc_urls["api"]
+      "db/notification/jdbc-url" = module.db_bootstrap.jdbc_urls["notification"]
+      "kafka/bootstrap-servers"  = local.kafka_bootstrap
+      "s3/customer-bucket"       = module.s3.bucket_name
+    },
+    { for k, v in { "db/assistant/jdbc-url" = try(module.db_bootstrap.jdbc_urls["assistant"], "") } : k =&gt; v if var.enable_assistant },
+  )
+}
+
+module "iam" {
+  source = "../modules/iam"
+
+  name               = var.name
+  bucket_arn         = module.s3.bucket_arn
+  jwt_secret_arn     = module.secrets.jwt_secret_arn
+  db_secret_arns     = module.db_bootstrap.secret_arns
+  ssm_parameter_arns = values(module.secrets.parameter_arns)
+  tags               = var.tags
+
+  # assistant-service: its DB secret, the JWT secret, the Anthropic key secret
+  extra_services = {
+    for k, v in {
+      assistant = {
+        secret_arns = [
+          try(module.db_bootstrap.secret_arns["assistant"], ""),
+          module.secrets.jwt_secret_arn,
+          try(module.secrets.placeholder_secret_arns["anthropic-api-key"], ""),
+        ]
+      }
+    } : k =&gt; v if var.enable_assistant
+  }
+}</code></pre></figure>
+<p>Three chapters meet here. Chapter 10's bucket is private, versioned, encrypted and TLS-only. Chapter 9's secrets module created the JWT key; its <code>parameters</code> map is the best place to watch the system grow, because each chapter added a line: the DB host and port (Chapter 8's RDS, published from 9 on), the bucket (10), the Kafka bootstrap (17), the per-service JDBC URLs (18), the assistant's URL (22). Chapter 12's IAM module turns all of that into least-privilege task roles. Notice <code>db_secret_arns = module.db_bootstrap.secret_arns</code>: in Chapter 12 it pointed at the RDS master secret, and Chapter 18 swapped it. The api's role can read its own DB secret and not notification's, and there's a unit test with the real AWS provider that proves it on the rendered JSON.</p>
+
+<h3>Kafka (Chapter 17)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 167–177)</figcaption>
+<pre><code class="language-hcl"># ---- 5. Kafka (MSK) ---------------------------------------------------------
+# count = 0/1 is the classic way to make a whole module optional.
+module "msk" {
+  source = "../modules/msk"
+  count  = var.enable_msk ? 1 : 0
+
+  name               = var.name
+  subnet_ids         = module.network.private_subnet_ids
+  security_group_ids = [module.network.kafka_security_group_id]
+  tags               = var.tags
+}</code></pre></figure>
+<p><code>count = 0/1</code> makes a whole module optional. On LocalStack it's 0 and <code>local.kafka_bootstrap</code> falls back to the container's address. On AWS it's 1, and <code>module.msk[0].bootstrap_brokers</code> flows into SSM and every service.</p>
+
+<h3>Compute (Chapter 12, grown in 17, 18, 22, 23)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 179–242)</figcaption>
+<pre><code class="language-hcl"># ---- 6. Compute (ECR + ECS Fargate + ALB) -----------------------------------
+module "ecs" {
+  source = "../modules/ecs"
+  count  = var.enable_ecs ? 1 : 0
+
+  name                      = var.name
+  region                    = var.region
+  vpc_id                    = module.network.vpc_id
+  public_subnet_ids         = module.network.public_subnet_ids
+  task_subnet_ids           = var.ecs_assign_public_ip ? module.network.public_subnet_ids : module.network.private_subnet_ids
+  assign_public_ip          = var.ecs_assign_public_ip
+  alb_security_group_id     = module.network.alb_security_group_id
+  app_security_group_id     = module.network.app_security_group_id
+  force_delete_repositories = var.lab_mode
+  alb_idle_timeout          = local.alb_idle_timeout
+  tags                      = var.tags
+
+  services = merge(local.core_ecs_services, local.assistant_ecs_services, local.realtime_ecs_services)
+}
+
+locals {
+  core_ecs_services = {
+    api = {
+      repository    = "amigoscode/amigoscode-api"
+      image_tag     = var.image_tag
+      port          = 8080
+      priority      = 10
+      desired_count = var.ecs_desired_count
+      path_patterns = ["/api/v1/customers*", "/api/v1/auth*"]
+      task_role_arn = module.iam.task_role_arns["api"]
+      environment = {
+        SPRING_DATASOURCE_URL      = module.db_bootstrap.jdbc_urls["api"]
+        SPRING_DATASOURCE_USERNAME = module.db_bootstrap.roles["api"]
+        KAFKA_BOOTSTRAP_SERVERS    = local.kafka_bootstrap
+        AWS_REGION                 = var.region
+        AWS_S3_MOCK                = "false"
+        AWS_S3_BUCKETS_CUSTOMER    = module.s3.bucket_name
+      }
+      secrets = {
+        # "&lt;secret arn&gt;:&lt;json key&gt;::" pulls one key out of a JSON secret
+        SPRING_DATASOURCE_PASSWORD = "${module.db_bootstrap.secret_arns["api"]}:password::"
+        JWT_SECRET                 = module.secrets.jwt_secret_arn
+      }
+    }
+    notification = {
+      repository    = "amigoscode/notification-service"
+      image_tag     = var.image_tag
+      port          = 8081
+      priority      = 20
+      desired_count = var.ecs_desired_count
+      path_patterns = ["/api/v1/notifications*"]
+      task_role_arn = module.iam.task_role_arns["notification"]
+      environment = {
+        SPRING_DATASOURCE_URL      = module.db_bootstrap.jdbc_urls["notification"]
+        SPRING_DATASOURCE_USERNAME = module.db_bootstrap.roles["notification"]
+        KAFKA_BOOTSTRAP_SERVERS    = local.kafka_bootstrap
+      }
+      secrets = {
+        SPRING_DATASOURCE_PASSWORD = "${module.db_bootstrap.secret_arns["notification"]}:password::"
+        JWT_SECRET                 = module.secrets.jwt_secret_arn
+      }
+    }
+  }</code></pre></figure>
+<p>The <code>ecs</code> module takes a <em>map of services</em>, and that design decision from Chapter 12 is why every later service cost a map entry instead of a copy-pasted module. Each entry is everything one service needs: image repository, port, ALB path patterns and priority, task role, plain environment and secrets by reference. Read the api entry and you can trace four chapters: the bucket env vars (10), the task role (12), <code>KAFKA_BOOTSTRAP_SERVERS</code> (17), and the per-service JDBC URL, role and password secret (18). The <code>"&lt;arn&gt;:password::"</code> syntax pulls one key out of a JSON secret, so the password goes from Secrets Manager into the container without ever being written into the task definition.</p>
+<p>The two optional services follow the same shape, merged in only when their flag is on:</p>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (excerpt, lines 243–335)</figcaption>
+<pre><code class="language-hcl">  # ---- optional: assistant-service (Spring Boot + pgvector + Claude) --------
+  assistant_ecs_services = {
+    for k, v in {
+      assistant = {
+        repository    = "amigoscode/assistant-service"
+        image_tag     = var.image_tag
+        port          = 8082
+        priority      = 30
+        desired_count = var.ecs_desired_count
+        path_patterns = ["/api/v1/assistant*"]
+        task_role_arn = try(module.iam.task_role_arns["assistant"], null)
+        # ... trimmed: cpu, memory, env and secrets (and event-analytics); see Chapters 22 and 23 ...
+      }
+    } : k =&gt; v if var.enable_assistant
+  }
+
+  # ---- optional: Rust real-time pipeline ------------------------------------
+  # Cloud Map name of the analytics tasks (namespace created by the ecs module)
+  analytics_grpc_url = "http://event-analytics.${var.name}.internal:${local.analytics_grpc_port}"
+
+  realtime_ecs_services = {
+    for k, v in {
+      "event-gateway" = {
+        repository    = "amigoscode/event-gateway"
+        image_tag     = var.image_tag
+        port          = 8083
+        priority      = 40
+        desired_count = var.ecs_desired_count
+        path_patterns = ["/ws/events*", "/sse/events*"]
+        health_path   = "/health"
+        task_role_arn = null # makes no AWS API calls itself
+        # ... trimmed: cpu, memory, env and secrets (and event-analytics); see Chapters 22 and 23 ...
+    } : k =&gt; v if var.enable_realtime
+  }
+}</code></pre></figure>
+<p>Two details reward a second look. The Rust services set <code>task_role_arn = null</code>: they make no AWS calls, so they get no AWS permissions. Least privilege by omission. And the gateway finds analytics at <code>event-analytics.&lt;name&gt;.internal:50051</code> through a Cloud Map namespace that the ecs module creates only if some service is <code>discoverable</code>.</p>
+
+<h3>Frontend and the guard rail (Chapters 14 and 17)</h3>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (lines 337–355)</figcaption>
+<pre><code class="language-hcl"># ---- 7. Frontend ------------------------------------------------------------
+module "frontend" {
+  source = "../modules/frontend"
+  count  = var.enable_frontend ? 1 : 0
+
+  bucket_name   = var.frontend_bucket_name != "" ? var.frontend_bucket_name : "${var.name}-frontend"
+  force_destroy = true
+  tags          = var.tags
+}
+
+# ---- Guard rails ------------------------------------------------------------
+# A check block validates the whole configuration and reports a warning
+# (it does not stop the apply) - great for "this combination makes no sense".
+check "kafka_configured" {
+  assert {
+    condition     = var.enable_msk || var.kafka_bootstrap_servers != ""
+    error_message = "enable_msk is false and kafka_bootstrap_servers is empty: the apps will have no Kafka."
+  }
+}</code></pre></figure>
+<p>The frontend bucket is standalone: Terraform owns the bucket, <code>deploy-frontend.sh</code> owns the files. The <code>check</code> block is a whole-configuration assertion: with no MSK and no bootstrap string, the apps would have no Kafka, so plan and apply print a warning. It doesn't block, which is right for "this looks wrong" rather than "this is invalid".</p>
+<p><strong>This file now matches the repo</strong>, all 355 lines.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Why do the optional-services tests live in <code>stack/tests/</code> and not in <code>envs/localstack/tests/</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Because <code>envs/localstack</code> configures the LocalStack endpoints, and tests can't use a configured provider</button>
+    <button data-k="b" type="button">Because a test can only read outputs of the module it runs in and of that module's direct child modules, and the assertions need <code>module.network</code> and <code>module.ecs</code></button>
+    <button data-k="c" type="button">Because <code>terraform test</code> only works in modules without a backend block</button>
+  </div>
+  <p class="explain">From <code>stack/tests</code>, assertions can read <code>module.network.app_ingress_sources</code> or <code>module.ecs[0].alb_target_ports</code>. From <code>envs/localstack</code> only <code>module.stack.*</code> outputs would be visible. Tests sit next to the module whose internals they need to see.</p>
+</div>
+
+<h2 id="localstack-run">Step by step: the whole stack on LocalStack</h2>
+<p>Here's the full lifecycle, in the order you'd run it. Commands are real. Outputs marked <em>from the earlier full run</em> come from the verified LocalStack run recorded while building the infrastructure (the same run Course 1's <a href="../tutorial/15-terraform-localstack.html">Terraform chapter</a> quotes). I didn't start LocalStack for this chapter; the offline checks I did run today are marked as such.</p>
+
+<ol class="steps">
+<li><h4>Have the token, pick the image</h4>
+<p>LocalStack Pro needs your auth token in the environment, and only there: never in a file in the repo, never in <code>terraform.tfvars</code>. You set it up in <a href="02-workstation-repo.html#localstack">Chapter 2</a>. The compose file defaults to <code>localstack/localstack-pro:latest</code>; the course was verified with the <code>:dev</code> image, and a stale cached <code>:latest</code> (4.5 from 2025) fails on the ALB with <code>Key health_check_logs.s3.enabled not valid</code>.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">export LOCALSTACK_AUTH_TOKEN=...            # in your shell profile, not in the repo
+export LOCALSTACK_IMAGE=localstack/localstack-pro:dev
+docker system df                            # check Docker's disk before anything else</code></pre></figure>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Put the two exports in a <a href="https://direnv.net/">direnv</a> <code>.envrc</code> <em>outside</em> the repo, or in a shell function like <code>fsp-up() { LOCALSTACK_IMAGE=localstack/localstack-pro:dev infra/scripts/up.sh "$@"; }</code>. And keep <code>.envrc</code> in your global gitignore, so it can never be committed by accident.</p></div>
+</li>
+
+<li><h4>Bring it up: <code>up.sh</code></h4>
+<p>One script starts LocalStack and the fallback Kafka, waits for health, runs <code>terraform init</code> and <code>apply</code>, and prints the outputs. Terraform reads <code>TF_VAR_*</code> on its own, so the optional services need no script change.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">infra/scripts/up.sh                                   # default stack: 85 resources
+SKIP_APPLY=1 infra/scripts/up.sh                      # only start the containers
+TF_VAR_enable_assistant=true TF_VAR_enable_realtime=true infra/scripts/up.sh   # 125</code></pre></figure>
+<figure class="code"><figcaption>Output from the earlier full run (abridged; 2 min 02 s wall clock)</figcaption>
+<pre><code class="language-text">     LocalStack 2026.9.0.dev500:c6630ba1 pro
+Plan: 85 to add, 0 to change, 0 to destroy.
+...
+module.stack.module.rds.aws_db_instance.this: Creation complete after 1m30s [id=db-E55F71E1]
+module.stack.module.db_bootstrap.postgresql_role.service["api"]: Creation complete ...
+...
+Apply complete! Resources: 85 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+alb_dns_name = "fsp-localstack-alb.elb.localhost.localstack.cloud"
+customer_bucket = "fsp-localstack-customer-images"
+db_roles = {
+  "api" = "customer_svc"
+  "notification" = "notification_svc"
+}
+ecs_cluster_name = "fsp-localstack-cluster"
+frontend_bucket = "fsp-localstack-frontend"
+jdbc_urls = {
+  "api" = "jdbc:postgresql://localhost.localstack.cloud:4510/customer"
+  "notification" = "jdbc:postgresql://localhost.localstack.cloud:4510/notification"
+}
+kafka_bootstrap_servers = "localhost:19092"
+rds_endpoint = "localhost.localstack.cloud:4510"
+rds_engine_version = "18"</code></pre></figure>
+<p>Read the outputs like a map of the seams: one RDS endpoint (port 4510, because LocalStack hands each instance a port in 4510–4559; on AWS the same code reads back 5432), two databases with two roles, one ALB name, one Kafka string. <code>localhost.localstack.cloud</code> is a public DNS name that resolves to 127.0.0.1, which is how LocalStack gives you real-looking endpoints.</p>
+<div class="callout warn"><p class="t">Gotcha: state is a belief</p><p>LocalStack runs with <code>PERSISTENCE=0</code>. Restart the container and every resource is gone, but <code>terraform.tfstate</code> still lists all 85. The next plan will try to update things that don't exist. <code>down.sh</code> deletes the state only after the container is gone, for exactly this reason. If you restarted by hand, <code>terraform plan -refresh-only</code> shows how far belief and reality have drifted.</p></div>
+</li>
+
+<li><h4>Prove it: <code>smoke.sh</code></h4>
+<p>The smoke test checks properties, not just existence: the DB security group has exactly one ingress rule; RDS is private and encrypted; each service role can log in to its own database with its own secret; the bucket blocks public access; the JWT key is long enough for HS256. When the outputs say the optional services exist, an "Optional services" section also checks the assistant's database, role and <code>vector</code> extension, the Anthropic secret, both Rust ECR repos and ECS services, the Cloud Map namespace, and that there is <em>no</em> target group on port 50051.</p>
+<figure class="code"><figcaption>Output from the earlier full run (default stack, apps running)</figcaption>
+<pre><code class="language-text">$ infra/scripts/smoke.sh
+==&gt; LocalStack
+  ✔ health endpoint answers
+==&gt; Network
+  ✔ VPC vpc-3a320b9cec3cbeb4e exists
+  ✔ 4 subnets (2 public, 2 private)
+  ✔ DB SG: exactly one ingress rule, 5432 from app SG only
+==&gt; RDS
+  ✔ instance available
+  ✔ not publicly accessible
+  ✔ storage encrypted
+     engine 18 at localhost.localstack.cloud:4510
+     databases: customer,notification,postgres
+  ✔ master can log in, databases customer + notification exist
+  ✔ api role 'customer_svc' can log in to 'customer' with its secret
+     customer flyway version: 5
+  ✔ notification role 'notification_svc' can log in to 'notification' with its secret
+     notification flyway version: 1
+==&gt; S3
+  ✔ bucket fsp-localstack-customer-images versioning Enabled
+  ✔ bucket encrypted (AES256)
+  ✔ public access fully blocked
+==&gt; Secrets Manager / SSM
+  ✔ JWT secret is &gt;= 32 chars (HS256)
+  ✔ SSM /fsp-localstack/kafka/bootstrap-servers set
+  ✔ SSM /fsp-localstack/db/customer/jdbc-url set
+==&gt; IAM
+  ✔ api task role exists
+  ✔ notification task role exists
+==&gt; ECS / ECR / ALB
+  ✔ ECS cluster ACTIVE
+  ✔ ECR repo amigoscode/amigoscode-api
+  ✔ ALB default route returns 404
+     ECS running tasks: api=0 notification=0
+==&gt; Apps (optional: started by run-apps-local.sh)
+  ✔ app on :18080 is UP
+  ✔ app on :18081 is UP
+
+  ✔ all checks passed</code></pre></figure>
+<p>"customer flyway version: 5" dates that run: it happened before Chapter 21 added V6 (the trace column) and V7 (the backoff column). Run it today and you'll see 7. And <code>api=0 notification=0</code> is honest: the ECS services were parked with <code>ecs_desired_count = 0</code> because Docker couldn't pull images into a full disk.</p>
+</li>
+
+<li><h4>Run the static checks and unit tests: <code>test.sh</code></h4>
+<p>This one needs no LocalStack and no AWS account, which is why it's the one CI should run. I ran it for this chapter, today:</p>
+<figure class="code"><figcaption>Terminal (real output, run for this chapter; colour codes stripped)</figcaption>
+<pre><code class="language-text">$ infra/scripts/test.sh
+==&gt; terraform fmt -check
+  ✔ formatting
+==&gt; terraform validate envs/localstack
+Success! The configuration is valid.
+
+==&gt; terraform validate envs/aws
+Success! The configuration is valid.
+
+==&gt; terraform test modules/network (unit, mocked)
+tests/unit.tftest.hcl... in progress
+  run "subnets_are_spread_over_two_azs"... pass
+  run "database_only_reachable_from_app_tier"... pass
+  run "apps_only_reachable_from_alb"... pass
+  run "no_nat_gateway_by_default"... pass
+  run "rejects_single_az"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 5 passed, 0 failed.
+==&gt; terraform test modules/rds (unit, mocked)
+tests/unit.tftest.hcl... in progress
+  run "database_is_private_and_encrypted"... pass
+  run "parameter_group_matches_major_version"... pass
+  run "backups_are_on"... pass
+  run "needs_two_subnets"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 4 passed, 0 failed.
+==&gt; terraform test modules/s3 (unit, mocked)
+tests/unit.tftest.hcl... in progress
+  run "bucket_is_locked_down"... pass
+  run "rejects_invalid_bucket_name"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 2 passed, 0 failed.
+==&gt; terraform test modules/iam (unit, mocked)
+tests/unit.tftest.hcl... in progress
+  run "api_policy_is_least_privilege"... pass
+  run "no_extra_roles_by_default"... pass
+  run "extra_service_reads_only_its_secrets"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 3 passed, 0 failed.
+==&gt; terraform test stack (optional services, mocked)
+tests/optional_services.tftest.hcl... in progress
+  run "flags_off_add_nothing"... pass
+  run "assistant_enabled"... pass
+  run "assistant_without_pgvector_extension"... pass
+  run "realtime_enabled"... pass
+  run "both_enabled"... pass
+tests/optional_services.tftest.hcl... tearing down
+tests/optional_services.tftest.hcl... pass
+
+Success! 5 passed, 0 failed.
+  ✔ all Terraform checks passed</code></pre></figure>
+<p>That's <code>fmt</code>, two <code>validate</code>s (including <code>envs/aws</code>, with no credentials, thanks to <code>-backend=false</code>), and <strong>19 <code>terraform test</code> runs</strong> across five test files: network 5, rds 4, s3 2, iam 3 and the stack's optional-services file 5. The integration layer is opt-in, because it creates real resources in LocalStack and takes about three minutes:</p>
+<figure class="code"><figcaption>Output from the earlier full run</figcaption>
+<pre><code class="language-text">$ INTEGRATION=1 infra/scripts/test.sh     # or, directly:
+$ cd infra/terraform/modules/rds &amp;&amp; terraform test -filter=tests/integration.tftest.hcl
+tests/integration.tftest.hcl... in progress
+  run "network"... pass
+  run "rds_comes_up"... pass
+tests/integration.tftest.hcl... tearing down
+tests/integration.tftest.hcl... pass
+
+Success! 2 passed, 0 failed.</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal; run <code>infra/scripts/test.sh</code> there and <kbd>Esc</kbd><kbd>Esc</kbd> to get back to normal mode and scroll the output</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>optional_services</code> opens the stack test; <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists its <code>run</code> blocks as symbols</li>
+  <li><kbd>*</kbd> on <code>flags_off_add_nothing</code>, then <kbd>n</kbd> to jump through every mention</li>
+</ul></div>
+</li>
+
+<li><h4>Run the real apps against the "cloud": <code>run-apps-local.sh</code></h4>
+<p>Because ECS tasks couldn't run here, the apps run on your machine with <code>java -jar</code>, configured purely from Terraform outputs, Secrets Manager and SSM. No code changes, only env vars: that's the config link doing its job.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">(cd backend &amp;&amp; mvn -q -DskipTests package)
+(cd notification-service &amp;&amp; mvn -q -DskipTests package)
+infra/scripts/run-apps-local.sh          # api on :18080, notification on :18081, logs in infra/.run/
+infra/scripts/run-apps-local.sh stop</code></pre></figure>
+<figure class="code"><figcaption>Backend and notification-service logs, from the earlier full run</figcaption>
+<pre><code class="language-text">FlywayExecutor : Database: jdbc:postgresql://localhost.localstack.cloud:4510/customer (PostgreSQL 18.7)
+DbMigrate      : Successfully applied 5 migrations to schema "public", now at version v5 (execution time 00:00.116s)
+Main           : Started Main in 5.838 seconds
+
+DbMigrate : Successfully applied 1 migration to schema "public", now at version v1
+KafkaMessageListenerContainer : notification-service: partitions assigned: [customer.events-0, customer.events-1, customer.events-2]</code></pre></figure>
+<p>And the chain worked end to end through the emulated cloud: register through the api (200 plus a JWT), upload a profile image (stored under <code>profile-images/2/…</code> in the bucket), then <code>GET /api/v1/notifications</code> on the notification service with the same JWT returned the WELCOME notification. RDS, outbox, Kafka, the second service, its own database, the shared key from Secrets Manager and S3, all linked.</p>
+</li>
+
+<li><h4>Ship the React build: <code>deploy-frontend.sh</code></h4>
+<p>The script builds <code>frontend/react</code> with both API base URLs set to the ALB (path rules send <code>/api/v1/customers|auth</code> to the api and <code>/api/v1/notifications</code> to notification-service, so the browser needs one origin), writes the build outside the project, and syncs it to the website bucket with <code>index.html</code> marked <code>no-cache</code>.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">infra/scripts/deploy-frontend.sh
+# → Website: http://fsp-localstack-frontend.s3-website.localhost.localstack.cloud:4566/</code></pre></figure>
+<p>In the earlier full run the site answered 200, the built JavaScript contained the ALB address, and CORS preflights from the website origin got 204 from both APIs.</p>
+</li>
+
+<li><h4>Tear it down: <code>down.sh</code></h4>
+<figure class="code"><figcaption>Output from the earlier full run (after the apps had run Flyway)</figcaption>
+<pre><code class="language-text">$ infra/scripts/run-apps-local.sh stop
+$ infra/scripts/down.sh
+==&gt; terraform destroy
+Destroy complete! Resources: 85 destroyed.
+==&gt; Stopping containers
+ Container fsp-kafka Removed
+ Container fsp-localstack Removed
+ Network fsp-localstack_default Removed</code></pre></figure>
+<p>"After the apps had run Flyway" matters. An empty database destroys fine. The first destroy after real use failed with <code>role "customer_svc" cannot be dropped because some objects depend on it</code>, because Flyway, running as <code>customer_svc</code>, owned the tables. That's why <code>db-bootstrap</code> sets <code>skip_drop_role</code> for the initial database's role (<a href="18-notification-service.html#terraform">Chapter 18</a>). Test <code>destroy</code> too, and test it with data in it.</p>
+</li>
+</ol>
+
+<div class="checkpoint"><p class="t">Checkpoint: the offline proof</p>
+<p>Without LocalStack, run <code>infra/scripts/test.sh</code>. Expect <code>✔ formatting</code>, two <code>Success! The configuration is valid.</code>, five <code>Success!</code> lines adding up to 19 passed runs, and <code>✔ all Terraform checks passed</code>. If you have LocalStack and disk to spare, do the full lifecycle: <code>up.sh</code> → <code>smoke.sh</code> → <code>run-apps-local.sh</code> → <code>down.sh</code>, and look for <code>85 added</code> and <code>85 destroyed</code>.</p></div>
+
+<div class="exercise"><p class="t">Predict the plan</p><p>The stack is applied with both flags off. You run <code>TF_VAR_enable_realtime=true terraform plan</code>. Without running it, list the kinds of resources you expect to be added, and the total.</p>
+<details><summary>Hint</summary><p>Two ECS services through the existing map, each with the same set of per-service resources; a service-discovery namespace; and the network rules for three new ports.</p></details>
+<details><summary>Solution</summary><p>19 to add, 0 to change. Per Rust service: ECR repository and lifecycle policy, log group, task definition, service, target group, listener rule (7 × 2 = 14). Cloud Map: the private DNS namespace and the <code>event-analytics</code> service (2). Network: <code>app_from_alb["8083"]</code>, <code>app_from_alb["8084"]</code> and <code>app_internal["50051"]</code> (3). No database, no secret, no IAM role. If your plan also shows a <em>change</em> on an existing resource, something leaked from the flag into the default path.</p></details></div>
+
+<h2 id="compose">The compose side: everything on one laptop</h2>
+<p>Terraform describes the cloud. Docker compose is how you run the whole system on one machine in a minute, and it's what you'll use every day. Here's the final file. It grew from "just Postgres" in <a href="06-postgres-flyway.html#compose">Chapter 6</a>, to the api in <a href="12-containers-ecs.html#compose">Chapter 12</a>, Kafka in <a href="17-kafka-outbox.html#compose">Chapter 17</a>, and so on.</p>
+<figure class="code"><figcaption>docker-compose.yml (final; this now matches the repo)</figcaption>
+<pre><code class="language-yaml">services:
+  db:
+    container_name: postgres
+    # Postgres 19 + the pgvector 1.0.0 extension (same layout as the official image, which it is built on).
+    # assistant-service needs it for VECTOR(384) columns and HNSW indexes; the other databases don't care.
+    image: pgvector/pgvector:1.0.0-pg19
+    environment:
+      POSTGRES_USER: amigoscode
+      POSTGRES_PASSWORD: password
+    volumes:
+      # Postgres 18+ images keep data in /var/lib/postgresql/&lt;major&gt;/docker (no PGDATA override) -&gt; mount the parent dir
+      - db:/var/lib/postgresql
+      # creates the "customer", "notification" and "assistant" databases on first start
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5332:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amigoscode -d notification"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  kafka:
+    container_name: kafka
+    image: apache/kafka:4.4.0
+    environment:
+      # single node KRaft cluster (no ZooKeeper): this node is both broker and controller
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # HOST     -&gt; clients on your laptop:            localhost:9092
+      # DOCKER   -&gt; clients inside the compose network: kafka:29092
+      KAFKA_LISTENERS: HOST://0.0.0.0:9092,DOCKER://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9092,DOCKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka:/var/lib/kafka/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 &gt; /dev/null 2&gt;&amp;1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  kafka-ui:
+    container_name: kafka-ui
+    image: kafbat/kafka-ui:latest
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    ports:
+      - "8090:8080"
+    networks:
+      - backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  amigoscode-api:
+    container_name: amigoscode-api
+    image: amigoscode/amigoscode-api
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/customer
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # both services MUST share the same HMAC secret (backend signs, notification-service verifies)
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+    ports:
+      - "8088:8080"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  notification-service:
+    container_name: notification-service
+    image: amigoscode/notification-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/notification
+      SPRING_DATASOURCE_USERNAME: amigoscode
+      SPRING_DATASOURCE_PASSWORD: password
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # both services MUST share the same HMAC secret (backend signs, notification-service verifies)
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+    ports:
+      - "8081:8081"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -&gt; plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3&lt;&gt;/dev/tcp/localhost/8081 &amp;&amp; printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' &gt;&amp;3 &amp;&amp; grep -q UP &lt;&amp;3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  assistant-service:
+    container_name: assistant-service
+    image: amigoscode/assistant-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/assistant
+      SPRING_DATASOURCE_USERNAME: amigoscode
+      SPRING_DATASOURCE_PASSWORD: password
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # same HMAC secret as the backend: this service verifies the backend's tokens
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+      # empty = no Claude: the assistant answers with the top passages only (retrieval-only mode)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ASSISTANT_CORPUS_PATH: /corpus
+      # the embedding model (~87 MB) and DJL's native libs (~200 MB) are downloaded once into this volume
+      ASSISTANT_MODEL_CACHE: /models/onnx
+      DJL_CACHE_DIR: /models/djl
+    volumes:
+      # the tutorial chapters ARE the knowledge base; read-only, re-index with POST /api/v1/assistant/reindex
+      - ./tutorial:/corpus:ro
+      - assistant-models:/models
+    ports:
+      - "8082:8082"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -&gt; plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3&lt;&gt;/dev/tcp/localhost/8082 &amp;&amp; printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' &gt;&amp;3 &amp;&amp; grep -q UP &lt;&amp;3"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      # first start downloads the model and embeds the whole course
+      start_period: 120s
+    restart: unless-stopped
+
+  # --- Rust real-time pipeline (rust/) ------------------------------------
+  event-analytics:
+    container_name: event-analytics
+    image: amigoscode/event-analytics
+    build:
+      context: rust
+      dockerfile: crates/event-analytics/Dockerfile
+    environment:
+      HTTP_ADDR: 0.0.0.0:8084
+      GRPC_ADDR: 0.0.0.0:50051
+      # the Dioxus dashboard (dx serve --port 8085) calls the stats API from the browser
+      CORS_ALLOWED_ORIGINS: http://localhost:8085,http://127.0.0.1:8085
+      RUST_LOG: info
+      LOG_FORMAT: json
+    ports:
+      - "8084:8084"
+    # gRPC stays on the compose network: only the gateway talks to it
+    expose:
+      - "50051"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  event-gateway:
+    container_name: event-gateway
+    image: amigoscode/event-gateway
+    build:
+      context: rust
+      dockerfile: crates/event-gateway/Dockerfile
+    environment:
+      HTTP_ADDR: 0.0.0.0:8083
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # same HMAC secret as the backend: browsers connect with the backend's tokens
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+      ANALYTICS_GRPC_URL: http://event-analytics:50051
+      RUST_LOG: info,rdkafka=warn
+      LOG_FORMAT: json
+    ports:
+      - "8083:8083"
+    networks:
+      - backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+      event-analytics:
+        condition: service_started
+    healthcheck:
+      # debian-slim has bash but no curl -&gt; plain HTTP request via /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3&lt;&gt;/dev/tcp/localhost/8083 &amp;&amp; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' &gt;&amp;3 &amp;&amp; grep -q UP &lt;&amp;3"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
+  amigoscode-react:
+    container_name: amigoscode-react
+    image: amigoscode/amigoscode-react
+    build:
+      context: frontend/react
+      args:
+        api_base_url: http://localhost:8088
+        notification_api_base_url: http://localhost:8081
+        assistant_api_base_url: http://localhost:8082
+    ports:
+      - "3000:5173"
+    depends_on:
+      - amigoscode-api
+      - notification-service
+      - assistant-service
+    restart: unless-stopped
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  db:
+  kafka:
+  assistant-models:</code></pre></figure>
+<p>And the overlay from <a href="21-observability.html#stack">Chapter 21</a>. The base file stays untouched; Compose merges the <code>environment</code> maps key by key, so the overlay only adds Grafana LGTM, a webhook "pager", and four env vars to each Spring service.</p>
+<figure class="code"><figcaption>docker-compose.observability.yml (final)</figcaption>
+<pre><code class="language-yaml"># Observability overlay (Chapter 16): Grafana + Loki + Tempo + Prometheus + OTel Collector.
+#
+#   docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml up -d
+#
+# Grafana:  http://localhost:3001  (anonymous admin: a dev-only setting baked into otel-lgtm)
+# Webhook receiver (see alert notifications arrive):  docker compose -p fsp-obs logs -f alert-webhook
+#
+# The base file stays untouched: this overlay only ADDS two services and some env vars
+# to the two Spring Boot apps (Compose merges `environment` maps key by key).
+services:
+  lgtm:
+    container_name: lgtm
+    # one container, five processes: OTel Collector, Prometheus, Loki, Tempo, Grafana (+ Pyroscope)
+    image: grafana/otel-lgtm:0.43.0
+    ports:
+      - "3001:3000"   # Grafana UI (host 3000 is taken by the React app)
+      - "4317:4317"   # OTLP gRPC  -&gt; collector
+      - "4318:4318"   # OTLP HTTP  -&gt; collector (what our apps use)
+      - "9090:9090"   # Prometheus UI/API (handy for PromQL experiments)
+      - "3100:3100"   # Loki API   (LogQL from curl / logcli)
+      - "3200:3200"   # Tempo API
+    volumes:
+      # our dashboard + alerting provisioning, next to the datasources otel-lgtm already provisions
+      - ./observability/grafana/provisioning/dashboards/full-stack-professional.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/full-stack-professional.yaml:ro
+      - ./observability/grafana/dashboards:/otel-lgtm/fsp-dashboards:ro
+      - ./observability/grafana/provisioning/alerting:/otel-lgtm/grafana/conf/provisioning/alerting:ro
+    tmpfs:
+      # all telemetry lives in RAM: nothing to clean up, nothing filling your disk
+      - /data:size=1g
+    networks:
+      - backend
+    restart: unless-stopped
+
+  alert-webhook:
+    container_name: alert-webhook
+    # echoes every HTTP request it receives to stdout: our "pager" for Grafana alerts
+    image: mendhak/http-https-echo:39
+    environment:
+      HTTP_PORT: 8080
+      LOG_IGNORE_PATH: /ping
+    ports:
+      - "8091:8080"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  amigoscode-api:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      # JSON logs on stdout (docker logs); Loki gets the logs via OTLP either way
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    depends_on:
+      lgtm:
+        condition: service_started
+
+  notification-service:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    # !override replaces the base "8081:8081" (Compose &gt;= 2.24). Set NOTIFICATION_HOST_PORT
+    # if 8081 is busy on your machine, e.g. NOTIFICATION_HOST_PORT=18081 (not 8082: assistant-service uses it).
+    ports: !override
+      - "${NOTIFICATION_HOST_PORT:-8081}:8081"
+    depends_on:
+      lgtm:
+        condition: service_started</code></pre></figure>
+
+<h3>The port map</h3>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Port (host)</th><th>What</th><th>Chapter</th></tr></thead>
+  <tbody>
+    <tr><td data-l="Port">5332</td><td data-l="What">Postgres (container 5432): customer, notification, assistant</td><td data-l="Chapter">6, 18, 22</td></tr>
+    <tr><td data-l="Port">9092</td><td data-l="What">Kafka for host clients (in-network <code>kafka:29092</code>)</td><td data-l="Chapter">17</td></tr>
+    <tr><td data-l="Port">8090</td><td data-l="What">Kafka UI</td><td data-l="Chapter">17</td></tr>
+    <tr><td data-l="Port">8088</td><td data-l="What">api (listens on 8080 inside the container)</td><td data-l="Chapter">12</td></tr>
+    <tr><td data-l="Port">8081</td><td data-l="What">notification-service</td><td data-l="Chapter">18</td></tr>
+    <tr><td data-l="Port">8082</td><td data-l="What">assistant-service</td><td data-l="Chapter">22</td></tr>
+    <tr><td data-l="Port">8083</td><td data-l="What">event-gateway (WebSocket, SSE, <code>/health</code>)</td><td data-l="Chapter">23</td></tr>
+    <tr><td data-l="Port">8084</td><td data-l="What">event-analytics HTTP (gRPC 50051 is <code>expose</code>d to the network only)</td><td data-l="Chapter">23</td></tr>
+    <tr><td data-l="Port">8085</td><td data-l="What">Dioxus dashboard (<code>dx serve</code>, not in compose)</td><td data-l="Chapter">23</td></tr>
+    <tr><td data-l="Port">3000</td><td data-l="What">React (the image runs the Vite dev server on 5173 inside)</td><td data-l="Chapter">13, 14</td></tr>
+    <tr><td data-l="Port">4200</td><td data-l="What">Angular dev server (not in compose)</td><td data-l="Chapter">15</td></tr>
+    <tr><td data-l="Port">3001</td><td data-l="What">Grafana (overlay); 4317/4318 OTLP, 9090 Prometheus, 3100 Loki, 3200 Tempo</td><td data-l="Chapter">21</td></tr>
+    <tr><td data-l="Port">8091</td><td data-l="What">alert webhook echo (overlay)</td><td data-l="Chapter">21</td></tr>
+    <tr><td data-l="Port">4566, 4510–4559, 19092</td><td data-l="What">LocalStack edge, LocalStack service ports (RDS got 4510), <code>fsp-kafka</code></td><td data-l="Chapter">8, 17</td></tr>
+    <tr><td data-l="Port">18080, 18081</td><td data-l="What"><code>run-apps-local.sh</code> (apps against LocalStack)</td><td data-l="Chapter">18</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Startup order and health checks</h3>
+<p>Compose starts containers in dependency order, but <code>depends_on</code> alone only waits for a container to <em>start</em>, not to be ready. That's why the file uses <code>condition: service_healthy</code> and real health checks:</p>
+<ol>
+  <li><strong>db</strong> is healthy when <code>pg_isready -d notification</code> succeeds. Checking the <code>notification</code> database (not just the server) means <code>init.sql</code> has finished creating the three databases.</li>
+  <li><strong>kafka</strong> is healthy when <code>kafka-broker-api-versions.sh</code> can talk to the broker, with a 15-second <code>start_period</code> for KRaft to elect itself.</li>
+  <li><strong>kafka-ui, the api, notification-service and assistant-service</strong> wait for both to be healthy. The Spring services then report their own readiness through <code>/actuator/health/readiness</code>, probed with bash's <code>/dev/tcp</code> because the Temurin image has no curl. The assistant gets a 120-second <code>start_period</code>: its first start downloads the embedding model and embeds the whole course.</li>
+  <li><strong>event-analytics</strong> has no dependencies (it just listens). <strong>event-gateway</strong> waits for Kafka to be healthy and analytics to be <em>started</em>, which is enough because the gateway's gRPC pusher reconnects with jittered backoff anyway.</li>
+  <li><strong>amigoscode-react</strong> only needs its APIs to exist; the browser calls them, not the container.</li>
+</ol>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d --wait                       # returns when every health check passes
+docker compose ps                                 # STATUS column shows (healthy)
+docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml up -d
+docker compose logs -f notification-service       # follow one service</code></pre></figure>
+
+<div class="callout warn"><p class="t">Known local conflicts on the course machine</p>
+<p><strong>Ports 8080 and 8081.</strong> Other projects on the course machine already listen on 8080, so compose publishes the api on <code>8088:8080</code>. The app still listens on 8080 inside its container, and every in-network caller uses <code>amigoscode-api:8080</code>. 8081 can be taken too; the observability overlay lets you move notification-service with <code>NOTIFICATION_HOST_PORT</code>. The comment warns against 8082: since <a href="22-ai-assistant.html">Chapter 22</a> that's the assistant's port. Find what's holding a port with <code>lsof -nP -iTCP:8080 -sTCP:LISTEN</code>.</p>
+<p><strong>A stale container named <code>postgres</code>.</strong> <code>container_name</code> is global on your Docker host. A stopped container called <code>postgres</code> from another project makes compose fail with <code>The container name "/postgres" is already in use</code> (the error <a href="06-postgres-flyway.html#compose">Chapter 6</a> hit). Remove it if it's yours and disposable, or rename ours. Check with <code>docker ps -a --filter name=^/postgres$</code>.</p></div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Fixed <code>container_name</code>s are convenient for <code>docker exec -it postgres psql</code> and painful for everything else: you can't run two copies of the stack, and they collide with other projects. On a team I'd drop them and use <code>docker compose exec db psql</code>, which goes through the service name and the project. We kept them because the course commands are shorter, and I'd rather you know the trade-off than discover it at 6 p.m. on a Friday.</p>
+</div>
+
+<div class="exercise"><p class="t">Free a port without guessing</p><p><code>docker compose up</code> fails with <code>Bind for 0.0.0.0:8083 failed: port is already allocated</code>. Find out what's holding 8083, and run the gateway on 18083 instead without editing <code>docker-compose.yml</code>.</p>
+<details><summary>Hint</summary><p><code>lsof</code> finds the process. Compose reads extra files with <code>-f</code>, and <code>!override</code> replaces a list instead of appending to it (Compose 2.24+), the same trick the observability overlay uses.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml"># lsof -nP -iTCP:8083 -sTCP:LISTEN   → shows the PID and command holding the port
+# docker-compose.ports.yml (local only, not committed)
+services:
+  event-gateway:
+    ports: !override
+      - "18083:8083"</code></pre>
+<p>Run it with <code>docker compose -f docker-compose.yml -f docker-compose.ports.yml up -d event-gateway</code>. Without <code>!override</code>, Compose would merge the lists and publish both 8083 and 18083, and fail the same way.</p></details></div>
+
+<h2 id="signup-trace">One sign-up, traced through everything</h2>
+<p>Now the fun part. Ada opens the React app (or the Angular one, they speak the same contract) and signs up. Let's follow that one click through every component we built, and at each hop name the chapter that built it and the link (contract, config, identity, network, observability) that holds it together.</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 900 690" role="img" aria-label="Sequence diagram of one sign-up. The browser posts to the api, which writes an audit row in its own transaction, then the customer row and an outbox row in one transaction, and returns a JWT. The outbox relay locks unpublished rows with SKIP LOCKED, sends them to Kafka and marks them published. Kafka delivers to three consumer groups: notification-service stores a WELCOME notification through its inbox, assistant-service embeds the activity, and event-gateway pushes to WebSocket and SSE subscribers and streams to event-analytics over gRPC, which feeds the Dioxus dashboard. Later the browser reads its notifications with the same JWT. Grafana sees the Java hops as one trace.">
+    <defs>
+      <marker id="g25d-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      <marker id="g25d-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+    </defs>
+    <!-- heads -->
+    <rect class="box sky" x="10" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="98" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="186" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="274" y="10" width="80" height="40" rx="6"/>
+    <rect class="box hl" x="362" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="450" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="538" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="626" y="10" width="80" height="40" rx="6"/>
+    <rect class="box" x="714" y="10" width="80" height="40" rx="6"/>
+    <rect class="box sky" x="802" y="10" width="88" height="40" rx="6"/>
+    <g text-anchor="middle">
+      <text class="lbl" x="50" y="35">Browser</text>
+      <text class="lbl" x="138" y="35">api</text>
+      <text class="lbl" x="226" y="35">Postgres</text>
+      <text class="lbl" x="314" y="35">relay</text>
+      <text class="lbl" x="402" y="35">Kafka</text>
+      <text class="lbl" x="490" y="35">notification</text>
+      <text class="lbl" x="578" y="35">assistant</text>
+      <text class="lbl" x="666" y="35">gateway</text>
+      <text class="lbl" x="754" y="35">analytics</text>
+      <text class="lbl" x="846" y="35">dashboard</text>
+    </g>
+    <g stroke-opacity=".35">
+      <path class="ln dash" d="M50 50V640"/><path class="ln dash" d="M138 50V640"/><path class="ln dash" d="M226 50V640"/><path class="ln dash" d="M314 50V640"/><path class="ln dash" d="M402 50V640"/>
+      <path class="ln dash" d="M490 50V640"/><path class="ln dash" d="M578 50V640"/><path class="ln dash" d="M666 50V640"/><path class="ln dash" d="M754 50V640"/><path class="ln dash" d="M846 50V640"/>
+    </g>
+    <!-- 1 request -->
+    <path class="ln" d="M50 82H134" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="56" y="76">POST /customers</text>
+    <text class="sm" x="146" y="86">① Ch 13/15 → 5</text>
+    <!-- 2 audit -->
+    <path class="ln" d="M138 112H222" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="234" y="116">② audit row, REQUIRES_NEW, commits at once (Ch 11)</text>
+    <!-- 3 tx -->
+    <rect x="132" y="128" width="12" height="62" fill="#ff7a1a" fill-opacity=".35"/>
+    <path class="ln acc" d="M138 142H222" marker-end="url(#g25d-b)"/>
+    <text class="sm" x="234" y="146">③ BEGIN · INSERT customer (Ch 6)</text>
+    <path class="ln acc" d="M138 172H222" marker-end="url(#g25d-b)"/>
+    <text class="sm" x="234" y="176">④ INSERT outbox_event + trace_parent · COMMIT (Ch 17, 21)</text>
+    <!-- 5 response -->
+    <path class="ln dash" d="M138 206H54" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="56" y="224">⑤ 200 + Authorization: Bearer JWT (Ch 9)</text>
+    <!-- relay -->
+    <path class="ln" d="M314 252H230" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="326" y="256">⑥ SELECT … FOR UPDATE SKIP LOCKED (Ch 17)</text>
+    <path class="ln acc" d="M314 282H398" marker-end="url(#g25d-b)"/>
+    <text class="sm" x="410" y="286">⑦ send customer.events, key = customer id, traceparent header</text>
+    <path class="ln" d="M314 312H230" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="326" y="316">⑧ mark published (on failure: attempts++, backoff, V7)</text>
+    <!-- consumers -->
+    <path class="ln" d="M402 358H486" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="498" y="354">⑨ group notification-service (Ch 18)</text>
+    <text class="sm" x="498" y="370">inbox processed_event + WELCOME row · poison → .DLT</text>
+    <path class="ln" d="M402 408H574" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="586" y="404">⑩ group assistant-service</text>
+    <text class="sm" x="586" y="420">embed activity sentence (Ch 22)</text>
+    <path class="ln" d="M402 458H662" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="674" y="454">⑪ group event-gateway</text>
+    <text class="sm" x="674" y="470">(Ch 23)</text>
+    <path class="ln dash" d="M666 500H54" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="70" y="494">⑫ WebSocket / SSE push to every subscribed tab (JWT checked on connect)</text>
+    <path class="ln acc" d="M666 534H750" marker-end="url(#g25d-b)"/>
+    <text class="sm" x="560" y="550">⑬ gRPC bidi :50051</text>
+    <path class="ln" d="M754 568H842" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="680" y="586">⑭ SSE /api/stats/stream</text>
+    <!-- read back -->
+    <path class="ln" d="M50 618H486" marker-end="url(#g25d-a)"/>
+    <text class="sm" x="60" y="612">⑮ GET /api/v1/notifications, same JWT (Activity page, Ch 19)</text>
+    <!-- grafana band -->
+    <rect class="box hl" x="10" y="648" width="880" height="34" rx="6"/>
+    <text class="sm" x="450" y="670" text-anchor="middle">Grafana (Ch 21): one trace for ① ③ ④ ⑦ ⑨ · logs in Loki joined on trace id · outbox and notification metrics in Prometheus</text>
+  </svg>
+  <figcaption>One sign-up, fifteen steps, ten components. Orange: the steps that must never be split (one transaction) and the two private hops. The Grafana band covers the api and notification-service, which is what the observability overlay wires today.</figcaption>
+</figure>
+
+<h3>The narrative, hop by hop</h3>
+<ol class="steps">
+<li><h4>① The click (Chapters 13, 15, 5)</h4>
+<p>The signup form posts <code>{name, email, password, age, gender}</code> to <code>POST /api/v1/customers</code> through the axios client (React) or <code>HttpClient</code> (Angular). The path, the body and the status codes are the contract we wrote in <a href="01-design.html#contract">Chapter 1</a> before any code existed. Link: <em>contract</em> and <em>config</em> (the base URL is a <code>VITE_API_BASE_URL</code> build arg or an Angular environment file).</p></li>
+<li><h4>② The audit row escapes (Chapter 11)</h4>
+<p><code>CustomerService.addCustomer</code> is <code>@Transactional</code>, but its very first line calls <code>auditLogService.record("CUSTOMER_REGISTRATION_ATTEMPT", ...)</code>, which runs in <code>REQUIRES_NEW</code>: the proxy suspends the outer transaction, opens a second one, commits it, and resumes. If the sign-up fails a moment later (duplicate email, 409), the attempt is still on record. That's the whole point of an audit log.</p></li>
+<li><h4>③④ One transaction, two rows (Chapters 6, 17, 21)</h4>
+<p>The customer <code>INSERT</code> and the outbox <code>INSERT</code> happen in the same transaction: <code>CustomerEventOutbox.append</code> is <code>Propagation.MANDATORY</code>, so it refuses to run without one. Both rows commit or neither does. That's the dual-write bug from <a href="01-design.html#dual-write">Chapter 1</a> designed out. The outbox row also carries the request's W3C <code>traceparent</code> in its <code>trace_parent</code> column (V6), because the relay will publish it later on another thread, where the thread-local trace context is long gone.</p></li>
+<li><h4>⑤ A token comes back (Chapter 9)</h4>
+<p>The api answers 200 with <code>Authorization: Bearer eyJhbGciOiJIUzI1NiJ9…</code>. The frontend stores it, and from now on every call carries it. Four services will verify that one token with one shared HS256 key. Link: <em>identity</em>.</p></li>
+<li><h4>⑥⑦⑧ The relay (Chapters 17, 21)</h4>
+<p>On a schedule, <code>OutboxRelay</code> selects unpublished rows whose <code>next_attempt_at</code> has passed, with <code>FOR UPDATE SKIP LOCKED</code>, so several api instances can relay concurrently without sending a row twice. It keeps per-aggregate order (one customer's events go out oldest first), restores the stored <code>traceparent</code> as the parent of the Kafka send, and keys the record by customer id, so all of one customer's events land on the same partition. On success it stamps <code>published_at</code>. On failure it bumps <code>attempts</code> and pushes <code>next_attempt_at</code> out with capped exponential backoff plus jitter (<code>RetryBackoff</code>, V7). Delivery is <em>at least once</em>: a crash after the send and before the stamp sends the event again.</p></li>
+<li><h4>⑨ notification-service (Chapter 18)</h4>
+<p>Kafka keeps one offset per consumer group, so every group gets every event. The notification listener first inserts the event id into <code>processed_event</code> (the inbox); a duplicate hits the primary key and is skipped, which turns at-least-once delivery into effectively-once processing. Then it stores a <code>WELCOME</code> notification in its <em>own</em> database. A poison record is retried with backoff by <code>DefaultErrorHandler</code> and then parked on <code>customer.events.DLT</code>, so one bad message can't block the partition.</p></li>
+<li><h4>⑩ assistant-service (Chapter 22)</h4>
+<p>A second group, <code>assistant-service</code>, turns the event into a sentence (<code>ActivitySentences</code>), embeds it with the local ONNX model, and stores it in <code>activity_event</code> with a 384-dimension vector, so "who signed up recently?" finds Ada by meaning, not keywords. No Claude call happens here; embeddings are local.</p></li>
+<li><h4>⑪⑫⑬⑭ The Rust pipeline (Chapter 23)</h4>
+<p>A third group, <code>event-gateway</code>, reads the same event with rdkafka and hands it to its hub, which is lossy for browsers (a slow tab drops messages rather than slowing everyone) and lossless for analytics. Every WebSocket or SSE subscriber with a valid token (verified with the same key Java signed with) gets a push. The pusher batches events onto a gRPC bidirectional stream to <code>event-analytics</code> on 50051, the port that never leaves the private network. Analytics updates its sliding windows and HyperLogLog, and the Dioxus dashboard, subscribed to <code>/api/stats/stream</code>, ticks up by one.</p></li>
+<li><h4>⑮ The loop closes (Chapter 19)</h4>
+<p>Ada opens the Activity page. It calls <code>GET /api/v1/notifications</code> on notification-service with the same JWT and shows "Welcome to Amigoscode, Ada!". The type names it understands come from <code>contracts/notification-response.example.json</code>, the fixture both frontends test against.</p></li>
+<li><h4>And Grafana watched (Chapter 21)</h4>
+<p>With the overlay on, one trace id spans the HTTP request, the inserts, the relay's producer span and notification-service's consumer span, and the logs of both services carry it, so in Grafana you can jump from a slow span to its log lines. The verified part of that is the OTLP export and one trace id across HTTP, outbox, Kafka and consumer (captured by a small receiver); the Grafana UI itself couldn't be started on the course machine.</p></li>
+</ol>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Ada signs up with an email that already exists. What's in the database afterwards?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Nothing at all: the whole method rolled back</button>
+    <button data-k="b" type="button">An audit row and an outbox row, but no customer row</button>
+    <button data-k="c" type="button">Only the audit row: it committed in its own REQUIRES_NEW transaction before the duplicate check threw</button>
+  </div>
+  <p class="explain">The duplicate check throws <code>DuplicateResourceException</code> (409) before the customer insert, so the outer transaction rolls back with no customer and no outbox row, and therefore no event. The audit row was committed by its own inner transaction, which is exactly why it uses <code>REQUIRES_NEW</code>.</p>
+</div>
+
+<div class="exercise"><p class="t">Where did the event get stuck?</p><p>The api returned 200 for a sign-up, but there's no WELCOME notification after a minute. Write the SQL you'd run against the <code>customer</code> database first, and say what each possible answer tells you.</p>
+<details><summary>Hint</summary><p>The outbox row tells you whether the relay has done its job. Look at <code>published_at</code>, <code>attempts</code> and <code>next_attempt_at</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT id, event_type, aggregate_id, created_at, published_at, attempts, next_attempt_at
+FROM outbox_event
+ORDER BY created_at DESC
+LIMIT 5;</code></pre>
+<p>No row: the event was never written, so look at the api (did that code path append to the outbox?). Row with <code>published_at IS NULL</code> and <code>attempts &gt; 0</code>: the relay can't reach Kafka, check its logs and the backoff in <code>next_attempt_at</code>. Row published: the problem is downstream, so look at notification-service, its consumer-group lag in Kafka UI (port 8090), and whether the record went to <code>customer.events.DLT</code>. Work along the arrows, one seam at a time.</p></details></div>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>The <code>traceparent</code> header we smuggle through the outbox is a W3C Recommendation, "Trace Context", published in 2020. Its first two characters are a version field, and so far the only version is <code>00</code>, which is why every trace id you've seen in this course starts with <code>00-</code>.</p>
+</div>
+
+<h2 id="tests">The whole test suite as one picture</h2>
+<p>We wrote tests in every chapter, next to the code they prove. Here's what that added up to. These are the verified final totals from one clean run of every suite, plus today's Terraform run:</p>
+<div class="tiles">
+  <div class="tile"><b>101</b><span>backend: 87 unit/slice + 14 integration</span></div>
+  <div class="tile"><b>43</b><span>notification-service</span></div>
+  <div class="tile"><b>92</b><span>assistant-service (1 opt-in live Claude test skipped)</span></div>
+  <div class="tile"><b>75</b><span>React: 71 Vitest + 4 Playwright</span></div>
+  <div class="tile"><b>53</b><span>Angular: 47 Vitest + 6 Playwright</span></div>
+  <div class="tile"><b>62</b><span>Rust workspace</span></div>
+  <div class="tile"><b>8</b><span>full-stack E2E journeys</span></div>
+  <div class="tile"><b>19</b><span><code>terraform test</code> runs + fmt/validate</span></div>
+</div>
+<p>That's <strong>434 application tests plus 19 Terraform runs: 453 checks</strong>, and on top of them the LocalStack integration test and <code>smoke.sh</code> for the infrastructure.</p>
+<div class="bars">
+  <div class="row"><span>backend</span><div class="track"><div class="fill" style="width:100%">101</div></div></div>
+  <div class="row"><span>assistant</span><div class="track"><div class="fill" style="width:91%">92</div></div></div>
+  <div class="row"><span>React</span><div class="track"><div class="fill" style="width:74%">75</div></div></div>
+  <div class="row"><span>Rust</span><div class="track"><div class="fill" style="width:61%">62</div></div></div>
+  <div class="row"><span>Angular</span><div class="track"><div class="fill" style="width:52%">53</div></div></div>
+  <div class="row"><span>notification</span><div class="track"><div class="fill" style="width:43%">43</div></div></div>
+  <div class="row"><span>Terraform</span><div class="track"><div class="fill acc" style="width:19%">19</div></div></div>
+  <div class="row"><span>E2E</span><div class="track"><div class="fill acc" style="width:8%">8</div></div></div>
+</div>
+
+<figure class="diagram">
+  <svg viewBox="0 0 780 330" role="img" aria-label="The test shape we ended up with: a wide base of unit and slice tests, a thick middle of integration tests on real Postgres, Kafka and LocalStack, a thin layer of contract checks, and a small top of end-to-end journeys, with static checks underneath everything.">
+    <path class="box" d="M330 20L450 20L490 90L290 90Z"/>
+    <path class="box sky" d="M285 98L495 98L520 140L260 140Z"/>
+    <path class="box hl" d="M255 148L525 148L580 230L200 230Z"/>
+    <path class="box" d="M195 238L585 238L630 300L150 300Z"/>
+    <rect class="box" x="130" y="306" width="520" height="20" rx="4"/>
+    <g text-anchor="middle">
+      <text class="lbl" x="390" y="52">End-to-end</text><text class="sm" x="390" y="70">8 journeys + 10 Playwright</text>
+      <text class="lbl" x="390" y="124">Contract checks</text>
+      <text class="lbl" x="390" y="184">Integration</text><text class="sm" x="390" y="202">Testcontainers Postgres + Kafka,</text><text class="sm" x="390" y="218">MSW / HttpTestingController, LocalStack</text>
+      <text class="lbl" x="390" y="266">Unit and slice</text><text class="sm" x="390" y="284">Mockito, MockMvcTester, cargo test, terraform test + mocks</text>
+      <text class="sm" x="390" y="320">static: compiler, ArchUnit, clippy, fmt, validate</text>
+    </g>
+    <text class="sm" x="600" y="52">slow, few, honest</text>
+    <text class="sm" x="530" y="124">shared fixture + proto</text>
+    <text class="sm" x="590" y="190">the thick middle:</text>
+    <text class="sm" x="590" y="206">where our bugs were</text>
+    <text class="sm" x="640" y="270">fast, many</text>
+  </svg>
+  <figcaption>The shape we actually ended up with is closer to a <em>trophy</em> than a pyramid: a fat integration layer on real Postgres, real Kafka and LocalStack, because that's where the expensive bugs were. The counts don't split cleanly by layer (React's Vitest suite renders whole pages with MSW, which is integration-ish), so the numbers are on the suites, not the layers.</figcaption>
+</figure>
+
+<p>Look back at which tests caught the bugs that mattered. The notification-type mismatch: the E2E run (Chapter 20) and then the shared fixture (Chapter 19). The revoked-CONNECT gap: a live smoke check, not a unit test. The ALB that answers 200 with no targets: reading the emulator's behaviour, which turned into a smoke assertion on the body. The Mockito spy that broke the transaction proxy: an integration test on real Postgres (Chapter 17). Unit tests are how you move fast. Integration tests are where the seams get tested. That's why <a href="03-testing-mindset.html#shapes">Chapter 3</a> argued for our shape, and the bug list agrees with it.</p>
+
+<h3>How to run everything</h3>
+<p>One script, one log per suite, the same commands each CI workflow runs. It takes a while (the E2E suite builds both jars and boots the stack in Testcontainers), so run it before a release or after a dependency upgrade, not after every edit.</p>
+<figure class="code"><figcaption>verify-all.sh (keep it in your own scripts folder, or add it to the repo as a mission)</figcaption>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# Run every test suite in the repo, one log per suite.
+#   ./verify-all.sh            (from the repo root; Docker running, Node 24 on PATH)
+set -u
+R="$(cd "$(dirname "$0")" &amp;&amp; pwd)"
+L="$R/.verify"; mkdir -p "$L"
+run() { name=$1; shift; echo "=== $name START $(date +%T)"
+        ( "$@" ) &gt; "$L/$name.log" 2&gt;&amp;1; echo "=== $name EXIT $? $(date +%T)"; }
+
+run backend      bash -c "cd $R/backend &amp;&amp; mvn -B -ntp verify"
+run notification bash -c "cd $R/notification-service &amp;&amp; mvn -B -ntp verify"
+run assistant    bash -c "cd $R/assistant-service &amp;&amp; mvn -B -ntp verify"
+run react        bash -c "cd $R/frontend/react &amp;&amp; npm run test:run &amp;&amp; npm run build &amp;&amp; npm run e2e"
+run angular      bash -c "cd $R/frontend/angular &amp;&amp; npm test &amp;&amp; npm run build &amp;&amp; npm run e2e"
+run rust         bash -c "cd $R/rust &amp;&amp; cargo fmt --all --check &amp;&amp; cargo clippy --workspace --all-targets -- -D warnings &amp;&amp; cargo test --workspace"
+run e2e          bash -c "cd $R/e2e-tests &amp;&amp; ./run.sh"
+run terraform    bash -c "cd $R &amp;&amp; infra/scripts/test.sh"
+echo "logs in $L"</code></pre></figure>
+<p>This is the same shape as the script used to verify the course's final totals (that one also pointed <code>NODE_DIR</code> at a Node 24 install for the E2E suite). Each line is exactly what that suite's CI workflow runs, so a green local run predicts a green PR.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Run the suites that don't share Docker resources in parallel: <code>react</code>, <code>angular</code>, <code>rust</code> and <code>terraform</code> need no containers, so start them with <code>&amp;</code> and <code>wait</code> while the Maven suites take turns with Testcontainers. And remember the flags you learned: <code>mvn -Dtest=CustomerServiceTest</code>, <code>npx vitest run src/components/Login</code>, <code>cargo test -p event-core</code>, <code>terraform test -filter=tests/unit.tftest.hcl</code>, <code>SKIP_BUILD=1 ./run.sh</code>.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs every test file neotest knows about in the current project; <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the summary tree</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>O</kbd> toggles the output panel while a long suite runs</li>
+  <li>For the logs: <kbd>Space</kbd><kbd>/</kbd> and search <code>BUILD FAILURE</code> or <code>FAIL</code> across <code>.verify/</code></li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit to check you're verifying the commit you think you are</li>
+</ul></div>
+
+<h2 id="retro">ADR retrospective: what held, what we'd change</h2>
+<p>In <a href="01-design.html#adrs">Chapter 1</a> we wrote ten decisions down with their costs, and a line for "what would make us revisit this". Decisions expire, so let's check them now that the code exists.</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>ADR</th><th>Held?</th><th>What we learned</th></tr></thead>
+  <tbody>
+    <tr><td data-l="ADR">01 Monorepo</td><td data-l="Held?">Yes</td><td data-l="Learned">One PR could change the contract fixture and both frontends together. The cost showed up exactly where predicted: path filters. <code>contracts/**</code> is in none of them.</td></tr>
+    <tr><td data-l="ADR">02 Spring Boot 4 / Java 25</td><td data-l="Held?">Yes</td><td data-l="Learned">Bleeding edge meant reading release notes instead of blog posts (Jackson 3's <code>tools.jackson</code> package caught everyone once). The lambda security DSL, <code>MockMvcTester</code> and <code>@ServiceConnection</code> paid it back.</td></tr>
+    <tr><td data-l="ADR">03 Postgres, DB per service, Flyway</td><td data-l="Held?">Yes</td><td data-l="Learned">Per-service roles found a real hole (PUBLIC CONNECT). Flyway numbering out of order (V4/V5 before V3) worked but confused readers.</td></tr>
+    <tr><td data-l="ADR">04 Stateless JWT (HS256)</td><td data-l="Held?">Partly</td><td data-l="Learned">One shared secret across four verifiers is the weak spot: rotation logs everyone out, and every verifier could also <em>sign</em>. I'd move to RS256/ES256 with a JWKS endpoint so only the api holds the private key.</td></tr>
+    <tr><td data-l="ADR">05 Transactional outbox</td><td data-l="Held?">Yes</td><td data-l="Learned">It also turned out to be the natural place to carry the trace context and to measure lag. The extra table was worth it.</td></tr>
+    <tr><td data-l="ADR">06 Kafka</td><td data-l="Held?">Yes</td><td data-l="Learned">Three consumer groups were added without touching the producer. That's the decision's whole argument, proven three times.</td></tr>
+    <tr><td data-l="ADR">07 Two frontends</td><td data-l="Held?">For a course, yes</td><td data-l="Learned">Every feature cost twice, and the contract mismatch hit both. On a product team I'd pick one.</td></tr>
+    <tr><td data-l="ADR">08 Terraform on LocalStack</td><td data-l="Held?">Yes, with caveats</td><td data-l="Learned">Great for fast, free, repeatable applies and for testing destroy. The emulator lied in useful-to-know ways (superuser master, 200 with no targets, perpetual diffs). Necessary, not sufficient.</td></tr>
+    <tr><td data-l="ADR">09 Rust gateway</td><td data-l="Held?">Yes</td><td data-l="Learned">The load test showed zero loss up to 50,000 events per second through Kafka, and the gateway sat at about 37 MB RSS after 6.7 million events. The cost is a second toolchain and CI that's slower to cache.</td></tr>
+    <tr><td data-l="ADR">10 pgvector</td><td data-l="Held?">Yes</td><td data-l="Learned">One database to back up, transactions with the rest of the data, hybrid search in SQL. Creating the extension needed Terraform as the RDS master, a wrinkle the ADR didn't foresee.</td></tr>
+  </tbody>
+</table></div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>If I could only rewrite one decision, it'd be ADR-04, and not because HS256 is weak (it isn't). It's that "shared secret" quietly turned into "every service holds a key that can mint admin tokens". That wasn't true when the ADR was written, with two services. It became true one chapter at a time. Most bad architecture happens like that: no single bad decision, just a good one stretched past the conditions it was made in. Re-reading your ADRs is how you notice.</p>
+</div>
+
+<div class="exercise"><p class="t">Write ADR-11</p><p>Write the ADR that supersedes ADR-04: asymmetric JWT signing. Keep it to Context, Decision, Consequences and "Revisit when". One paragraph each.</p>
+<details><summary>Hint</summary><p>Consequences should include at least one downside: what does every verifier now need at start-up, and what happens when the api rotates its key?</p></details>
+<details><summary>Solution</summary><p><strong>Context:</strong> four services verify tokens with one HS256 secret; any of them could sign a token, and rotating the secret means a coordinated redeploy and a global logout. <strong>Decision:</strong> the api signs with an ES256 private key held only in its Secrets Manager entry and publishes public keys at <code>/.well-known/jwks.json</code>; tokens carry a <code>kid</code>; verifiers fetch and cache the JWKS. <strong>Consequences:</strong> a compromised consumer can no longer mint tokens; rotation becomes "publish the new key, sign with it, retire the old one after the token lifetime"; but verifiers now depend on the api at start-up (cache plus a fallback), the Rust gateway needs an ES256-capable JWT library, and every test helper that minted HS256 tokens must change. <strong>Revisit when:</strong> we add an external identity provider, at which point the api stops signing at all.</p></details></div>
+
+<h2 id="gaps">Known gaps, honestly</h2>
+<p>Every real system ships with a list like this. The difference between a good team and a bad one isn't whether the list exists; it's whether it's written down. These are the ones we found while building, each with where it came from:</p>
+<h3>In the code</h3>
+<ul>
+  <li><strong>Any customer can modify any customer.</strong> <code>PUT</code> and <code>DELETE /api/v1/customers/{id}</code> check that you're logged in, not that you're <em>you</em>. Listed as a non-goal in <a href="01-design.html">Chapter 1</a>, and the first graduation mission below.</li>
+  <li><strong>Email uniqueness isn't enforced by the database.</strong> The service checks <code>existsCustomerWithEmail</code> first, which gives a nice 409, but two concurrent sign-ups can both pass the check. <a href="07-sql-exercises.html#mission">Chapter 7's mission</a> adds the unique index.</li>
+  <li><strong>The catch-all exception handler turns client errors into 500.</strong> Malformed JSON, a non-numeric id, or a wrong method should be 400/404/405, but <code>DefaultExceptionHandler</code>'s <code>Exception</code> handler catches them first (<a href="05-customer-api.html#exception-handler">Chapter 5</a>).</li>
+  <li><strong>The Angular interceptor sends the token to the login call.</strong> It attaches <code>Authorization</code> to every request, including <code>POST /api/v1/auth/login</code> (<a href="15-angular-app.html#auth-plumbing">Chapter 15</a>). Harmless today, sloppy and a leak if the login ever moves to another origin.</li>
+  <li><strong>A package cycle between <code>customer</code> and <code>jwt</code>.</strong> ArchUnit sees it (<a href="09-security-jwt.html#archunit">Chapter 9</a>); we chose to see it rather than hide it.</li>
+  <li><strong>The gateway stores Kafka offsets at hand-off.</strong> The offset is committed once the event is handed to the hub, before analytics acknowledges it, so a crash in that window can lose events for analytics (<a href="23-rust-realtime.html">Chapter 23</a>). The pusher's replay of unacked batches covers reconnects, not a gateway crash.</li>
+</ul>
+<h3>In the pipelines</h3>
+<ul>
+  <li><strong><code>contracts/**</code> is in no CI path filter.</strong> Change the shared fixture alone and no workflow runs, not even the ones whose tests import it (<a href="24-cicd.html#path-filters">Chapter 24</a>).</li>
+  <li><strong><code>rust-ci.yml</code> declares no <code>permissions</code>.</strong> Every other workflow has <code>contents: read</code>; this one gets the repository default token permissions (<a href="24-cicd.html#checkpoint">Chapter 24</a>).</li>
+  <li><strong>No Terraform pipeline.</strong> <code>test.sh</code> is CI-ready, but no workflow runs it yet.</li>
+</ul>
+<h3>Never verified live</h3>
+<ul>
+  <li><strong>The Grafana stack.</strong> The <code>otel-lgtm</code> image couldn't be pulled on the course machine (Docker disk full). The OTLP export and one trace id across the chain were verified with a small receiver; dashboards, alerts and the Tempo waterfall weren't.</li>
+  <li><strong>ECS tasks.</strong> Cluster, task definitions, services and ALB were created and checked; no task ever ran, so secret injection through <code>valueFrom</code> and log streaming are validated, not observed.</li>
+  <li><strong>Cloud Map</strong> on LocalStack, and DNS resolution of <code>event-analytics.&lt;name&gt;.internal</code> from inside a task.</li>
+  <li><strong>pgvector on LocalStack RDS.</strong> Evidence suggests it works (LocalStack's apt cache holds a <code>postgresql-18-pgvector</code> package), and <code>TF_VAR_enable_pgvector_extension=false</code> is the fallback. Also unverified: the admin CONNECT/CREATE grant against a real, non-superuser RDS master, and a whitespace-only placeholder secret being accepted.</li>
+  <li><strong>MSK and <code>envs/aws</code>.</strong> Validated, never applied.</li>
+</ul>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Which of these gaps would no unit test in the repo ever catch, however many you added in the same style?</p>
+  <div class="opts">
+    <button data-k="a" type="button"><code>contracts/**</code> missing from the CI path filters</button>
+    <button data-k="b" type="button">The catch-all handler returning 500 for malformed JSON</button>
+    <button data-k="c" type="button">Any customer being able to delete any other customer</button>
+  </div>
+  <p class="explain">(b) and (c) are application behaviour: a slice test sending broken JSON, or an integration test where Bob deletes Ada, would catch them. A path filter is a property of the pipeline configuration; only a check on the workflow files themselves (or noticing that a fixture-only PR ran nothing) finds it. Different seams need different tests.</p>
+</div>
+
+<h2 id="missions">Graduation missions</h2>
+<p>These are bigger than chapter missions: each touches several services and at least two kinds of test. Pick one, open a branch, and treat it like a real ticket, ADR included.</p>
+
+<div class="mission"><p class="t">Customers can only change themselves</p>
+<p>Close the biggest gap: only the customer themselves may <code>PUT</code>, <code>DELETE</code> or upload a profile image for their id, and everyone else gets 403. Ship it across the backend, both frontends (hide the buttons on other people's cards) and the E2E suite.</p>
+<details><summary>Hint</summary><p>The JWT subject is the email. Compare it with the target customer's email in the service layer, not the controller, so every entry point is covered. Write the integration test first: Ada and Bob sign up, Bob tries to delete Ada, expect 403 and Ada still there.</p></details>
+<details><summary>Solution outline</summary><ol>
+  <li>Backend: a <code>CustomerAccessDeniedException</code> mapped to 403 in <code>DefaultExceptionHandler</code>; in <code>CustomerService.updateCustomer</code>, <code>deleteCustomerById</code> and the upload, load the customer and compare <code>customer.getEmail()</code> with <code>SecurityContextHolder</code>'s authenticated name (or pass the principal in from the controller to keep the service testable).</li>
+  <li>Tests: a Mockito unit test for the rule; a <code>CustomerControllerTest</code> slice test that a 403 stays a 403; a <code>CustomerIT</code> journey with two real users; update the E2E <code>deleteCustomer</code> journey so it deletes <em>itself</em>.</li>
+  <li>Frontends: decode the token's <code>sub</code> (both apps already do for the header) and render update/delete only on your own card; MSW and <code>HttpTestingController</code> tests for the 403 toast.</li>
+  <li>Docs: an ADR that removes the non-goal from Chapter 1 and records the decision to enforce in the service layer.</li>
+</ol></details></div>
+
+<div class="mission"><p class="t">One trace, really everything</p>
+<p>Make the Grafana trace cover the assistant and the Rust pipeline too, so one sign-up shows the api, relay, notification, assistant, gateway and analytics spans in one waterfall.</p>
+<details><summary>Hint</summary><p>The assistant needs what the api and notification-service got in Chapter 21 (the OpenTelemetry starter, <code>OBSERVABILITY_ENABLED</code>, the overlay env vars). The Rust side already exports over OTLP when <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> is set; the missing piece is <em>extracting</em> the <code>traceparent</code> header from each Kafka record and making it the parent of the consumer span, and propagating it on the gRPC stream.</p></details>
+<details><summary>Solution outline</summary><ol>
+  <li>assistant-service: add <code>spring-boot-starter-opentelemetry</code> and the logback appender as in Chapter 21; mirror the notification-service overlay block for <code>assistant-service</code>.</li>
+  <li>Overlay: <code>OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317</code> for <code>event-gateway</code> and <code>event-analytics</code> (gRPC endpoint for the Rust exporter).</li>
+  <li>Gateway: read rdkafka headers, extract with the W3C <code>TraceContextPropagator</code>, set the span's parent with <code>tracing-opentelemetry</code>'s <code>set_parent</code>; inject into tonic request metadata on the push stream; extract in analytics.</li>
+  <li>Prove it: a Rust unit test that a record with a known <code>traceparent</code> produces a span with that trace id; then a TraceQL query <code>{ resource.service.name = "event-gateway" }</code> in Grafana.</li>
+</ol></details></div>
+
+<div class="mission"><p class="t">Close the pipeline gaps</p>
+<p>Add <code>terraform-ci.yml</code> that runs <code>infra/scripts/test.sh</code> on every PR touching <code>infra/terraform/**</code>, plus a plan-only job for <code>envs/aws</code> through OIDC; add <code>contracts/**</code> to every workflow whose tests read the fixture; give <code>rust-ci.yml</code> least-privilege permissions.</p>
+<details><summary>Hint</summary><p>Reuse Chapter 24's path-filter exercise for the <code>on:</code> block. <code>hashicorp/setup-terraform</code> installs a pinned version. OIDC needs <code>permissions: id-token: write</code> on the plan job only.</p></details>
+<details><summary>Solution outline</summary><ol>
+  <li><code>terraform-ci.yml</code>: <code>permissions: contents: read</code>; job <code>static</code> runs <code>infra/scripts/test.sh</code> (no secrets needed, mocked providers); job <code>plan-aws</code>, only on <code>main</code> pushes, uses <code>aws-actions/configure-aws-credentials</code> with a role ARN, runs <code>terraform plan</code> and uploads it as an artifact. Never <code>apply</code> from a PR.</li>
+  <li>Path filters: add <code>contracts/**</code> to <code>frontend-react-ci</code>, <code>frontend-angular-ci</code>, <code>notification-service-ci</code> and <code>e2e</code>.</li>
+  <li><code>rust-ci.yml</code>: top-level <code>permissions: contents: read</code>.</li>
+  <li>Prove it: a PR that only edits the fixture now triggers the four workflows; re-run Chapter 24's checkpoint script and see <code>permissions={'contents': 'read'}</code> on every line.</li>
+</ol></details></div>
+
+<div class="mission"><p class="t">Make envs/aws production-shaped (plan only)</p>
+<p>Without applying anything, make <code>envs/aws</code> something you'd sign off: VPC endpoints instead of a NAT gateway, HTTPS on the ALB with an 80→443 redirect, CloudFront with OAC in front of a private frontend bucket, and a <code>terraform test</code> that proves the only internet-facing ingress is 443 on the ALB.</p>
+<details><summary>Hint</summary><p>Interface endpoints: <code>ecr.api</code>, <code>ecr.dkr</code>, <code>logs</code>, <code>secretsmanager</code>, <code>ssm</code>, with private DNS and a security group allowing 443 from the app SG; plus the free S3 gateway endpoint on the private route table. Put them behind a variable in the network module so LocalStack keeps its simpler path.</p></details>
+<details><summary>Solution outline</summary><ol>
+  <li>network module: <code>var.interface_endpoints</code> (set of service names, default empty) → <code>for_each</code> over <code>aws_vpc_endpoint</code>; an <code>aws_vpc_endpoint</code> of type Gateway for S3.</li>
+  <li>ecs module: <code>var.certificate_arn</code> (default null) → a 443 listener when set, and the 80 listener becomes a redirect; ALB SG ingress 443.</li>
+  <li>frontend module: a CloudFront distribution with an Origin Access Control and a bucket policy that only allows that distribution; no website configuration when CloudFront is on.</li>
+  <li>Test (mocked, in <code>stack/tests</code>): with the AWS knobs, assert every ingress rule with a CIDR source is on the ALB SG and port 443, and that the app and DB SGs have none. Then compare the cost table with the NAT version.</li>
+</ol></details></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Services are linked by five things: <strong>contracts, config, identity, network, observability</strong>. Name all five for every arrow and you know where the next outage lives.</li>
+  <li>Environment parity is a goal with known, written-down exceptions: Postgres 19 vs 18, Kafka container vs MSK, no TLS and no IAM enforcement locally, a superuser master on LocalStack only.</li>
+  <li>The thin-root pattern paid off: the whole difference between the lab and production is two short <code>main.tf</code> files and their providers.</li>
+  <li>The final <code>stack/main.tf</code> grew one block per chapter (8 network + rds, 9 secrets, 10 s3, 12 iam + ecs, 14 frontend, 17 msk, 18 db-bootstrap, 22 assistant, 23 realtime): <strong>85</strong> resources by default, 106 / 104 / 125 with the flags.</li>
+  <li>The lifecycle is five scripts: <code>up.sh</code> → <code>smoke.sh</code> → <code>run-apps-local.sh</code> → <code>deploy-frontend.sh</code> → <code>down.sh</code>, with <code>test.sh</code> (19 runs, offline) for CI.</li>
+  <li>Compose runs the whole system with health-checked startup order; the observability overlay adds Grafana without touching the base file. Know your ports, and the 8080 and <code>postgres</code> name clashes.</li>
+  <li>One sign-up crosses ten components in fifteen steps, and every step was built and tested in a chapter you've done.</li>
+  <li>434 application tests + 19 Terraform runs = <strong>453 checks</strong>, and the bugs that mattered were caught in the integration layer.</li>
+  <li>Most ADRs held. The one I'd change is the shared HS256 key. The known gaps are written down, which is the first step to fixing them.</li>
+</ul>
+<p>That's the course. You started with an empty folder in <a href="02-workstation-repo.html#git-init">Chapter 2</a> and you've ended with a system you can design, build, test, deploy and explain arrow by arrow. Head back to the <a href="index.html">course home</a> for the map, or try <a href="../tutorial/index.html">Course 1, the upgrade tour</a>, which walks the same codebase from the other direction: an existing app, moved to 2026, one change at a time.</p>
+<div class="callout human">
+  <p class="t">One last thing</p>
+  <p>Don't keep this repo as a trophy. Break it. Pull Kafka out from under it and watch the outbox grow. Delete a migration and read the error. Pick a graduation mission and get it wrong twice. Everything you understand about this system, you understand because something in it failed in front of you and you worked out why. Keep doing that, and you'll be the senior someone else is pairing with.</p>
+</div>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

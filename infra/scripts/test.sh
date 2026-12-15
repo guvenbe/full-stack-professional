@@ -20,6 +20,10 @@ for m in network rds s3 iam; do
   terraform -chdir="$TF/modules/$m" test -filter=tests/unit.tftest.hcl
 done
 
+log "terraform test stack (optional services, mocked)"
+terraform -chdir="$TF/stack" init -input=false >/dev/null
+terraform -chdir="$TF/stack" test
+
 if [[ "${INTEGRATION:-0}" == "1" ]]; then
   log "terraform test modules/rds (integration, LocalStack)"
   terraform -chdir="$TF/modules/rds" test -filter=tests/integration.tftest.hcl

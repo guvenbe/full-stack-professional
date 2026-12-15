@@ -1,0 +1,1617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 6: Postgres 19, Flyway and Testcontainers · Full Stack Greenfield</title>
+<meta name="claude:search" content="Give the customer API a real database: data modelling theory (keys, constraints, normalisation, surrogate vs natural keys, why email should be unique), Postgres 19 in a first docker compose file, Flyway migrations V1 and V2, a JDBC DAO with RowMapper, a JPA entity, repository and DAO, switching implementations with Qualifier, a random-customer seeder, and tests against real Postgres with Testcontainers singleton containers on tmpfs, ServiceConnection and DataJpaTest. Includes six SQL exercises in psql with real output.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 6</p>
+    <h1>Postgres 19, Flyway and Testcontainers: a real database, really tested</h1>
+    <p class="lede">Our customers stop vanishing on restart. We design the table properly, let Flyway own the schema, write two more DAO strategies (hand-written SQL and JPA), and test them against the same Postgres 19 we run in production, started in RAM by Testcontainers.</p>
+    <div class="meta"><span>~100 min</span><span>data modelling</span><span>Postgres 19</span><span>Flyway</span><span>JDBC + JPA</span><span>Testcontainers</span><span>SQL exercises</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="On the left, the running app uses Flyway to migrate a Postgres 19 container from docker compose on port 5332, through either the JDBC or the JPA DAO. On the right, the test JVM starts its own Postgres 19 container through Testcontainers, with its data directory on tmpfs in RAM, and Flyway migrates it too.">
+      <defs>
+        <marker id="g06h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g06h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="16" y="40" width="200" height="90" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="200" width="200" height="90" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="300" y="40" width="200" height="90" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="300" y="200" width="200" height="90" rx="10" fill="#ff7a1a" fill-opacity=".22" stroke="#ff7a1a" stroke-width="2.4"/>
+        <path d="M216 85H296" marker-end="url(#g06h-a)"/>
+        <path d="M216 245H296" marker-end="url(#g06h-b)" stroke="#ff7a1a"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="116" y="70">amigoscode-api</text>
+        <text x="116" y="90" font-size="11">jdbc / jpa DAO</text>
+        <text x="116" y="108" font-size="11">Flyway V1, V2</text>
+        <text x="400" y="70">docker compose: db</text>
+        <text x="400" y="90" font-size="11">postgres:19.0-alpine</text>
+        <text x="400" y="108" font-size="11">localhost:5332 · volume</text>
+        <text x="116" y="230">test JVM</text>
+        <text x="116" y="250" font-size="11">SharedContainers</text>
+        <text x="116" y="268" font-size="11">@ServiceConnection</text>
+        <text x="400" y="230">Testcontainers Postgres</text>
+        <text x="400" y="250" font-size="11">postgres:19.0-alpine</text>
+        <text x="400" y="268" font-size="11">random port · tmpfs (RAM)</text>
+        <text x="256" y="76" font-size="11">JDBC</text>
+        <text x="256" y="236" font-size="11">JDBC</text>
+      </g>
+      <text x="260" y="24" fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">same database engine, dev and test</text>
+      <text x="260" y="320" fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">orange = what our tests talk to</text>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="what-were-designing">What we're designing: a table that protects its own data</h2>
+<p>An <code>ArrayList</code> forgets everything on restart, can't be shared between two instances of the app, and has no opinion about what you put in it. A relational database fixes all three. But the third one only if you <em>tell</em> it your opinions. That's what data modelling is: writing down, in a form the database enforces, what valid data looks like.</p>
+<p>Let me give you the theory you actually need, then we'll look at our one table with fresh eyes.</p>
+
+<h3>Keys: how a row is identified</h3>
+<p>A <strong>primary key</strong> is the column (or columns) that uniquely identifies a row. It must be unique and never null, and ideally it never changes, because other tables will point at it with foreign keys.</p>
+<p>Two families of candidates:</p>
+<ul>
+  <li><strong>Natural key</strong>: something that already identifies the thing in the real world. For a customer, the email address.</li>
+  <li><strong>Surrogate key</strong>: a value with no meaning, generated by the database just to be an identifier. A sequence number (1, 2, 3...) or a UUID.</li>
+</ul>
+<p>Why not make email the primary key? Because our API lets customers <em>change</em> their email (<code>PUT</code> with a new <code>email</code>, Chapter 5). A primary key that changes has to be updated in every table that references it: the outbox events in Chapter 17, the audit log in Chapter 11, the notification service's records in Chapter 18. Also, an email is personal data, and copying it into every foreign key spreads it around your schema. So: surrogate <code>id</code> as the primary key, and email as a <em>candidate key</em> with a <code>UNIQUE</code> constraint. Both are identifiers; only one is the one others point at.</p>
+
+<div class="callout senior"><p class="t">Senior's note: sequence or UUID?</p><p>Sequences (<code>BIGSERIAL</code>, or <code>GENERATED ... AS IDENTITY</code> since Postgres 10) are small, fast, sort by insertion time, and easy to say out loud ("customer 42"). UUIDs can be generated anywhere without asking the database, don't leak "you're our 42nd customer", and merge cleanly across systems. Our customer table uses a sequence. Our outbox table in Chapter 17 uses UUIDs, because the event id is created in Java before the row exists and travels to Kafka. Pick per table, for a reason.</p></div>
+
+<h3>Constraints: rules the database enforces</h3>
+<ul>
+  <li><code>NOT NULL</code>: the column must have a value.</li>
+  <li><code>UNIQUE</code>: no two rows share this value (Postgres builds an index to enforce it, which also makes lookups by that column fast).</li>
+  <li><code>CHECK (expression)</code>: a row-level rule, like <code>age BETWEEN 0 AND 150</code>.</li>
+  <li><code>FOREIGN KEY</code>: this value must exist as a key in another table. (We have one table today, so none yet.)</li>
+</ul>
+<p>Why bother when the service already checks things? Because the database is the only component that sees <em>every</em> write: the app, the second app instance, the migration someone runs at 2am, the support script. And, as Chapter 5 warned, "check then insert" in the service is a race. Two simultaneous sign-ups can both pass <code>existsCustomerWithEmail</code>. A <code>UNIQUE</code> constraint makes the second <code>INSERT</code> fail atomically. That's the reason email should be unique <em>in the database</em>, and not only in Java: the service check gives users a nice 409, the constraint guarantees the invariant.</p>
+
+<h3>Normalisation in five minutes</h3>
+<p>Normalisation is a set of rules for splitting data into tables so each fact is stored once. Imagine the spreadsheet a startup begins with:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>order_id</th><th>customer_email</th><th>customer_name</th><th>product</th><th>product_price</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>ada@amigoscode.com</td><td>Ada Lovelace</td><td>Notebook</td><td>4.50</td></tr>
+<tr><td>2</td><td>ada@amigoscode.com</td><td>Ada Lovelace</td><td>Pen</td><td>1.20</td></tr>
+<tr><td>3</td><td>alan@amigoscode.com</td><td>Alan Turing</td><td>Notebook</td><td>4.50</td></tr>
+</tbody></table></div>
+<p>Three classic problems (the "anomalies"): <strong>update</strong> (Ada changes her name, and you must change every one of her rows, or the data contradicts itself); <strong>insert</strong> (you can't record a customer who hasn't ordered yet); <strong>delete</strong> (delete order 3 and you've forgotten Alan exists). The normal forms are the cure:</p>
+<ul>
+  <li><strong>1NF</strong>: one value per cell, no lists in a column (no <code>"Notebook, Pen"</code>).</li>
+  <li><strong>2NF</strong>: every non-key column depends on the <em>whole</em> key, not part of it.</li>
+  <li><strong>3NF</strong>: non-key columns depend on the key and nothing else (<code>customer_name</code> depends on <code>customer_email</code>, not on <code>order_id</code>, so it moves to a customer table).</li>
+</ul>
+<p>Result: <code>customer</code>, <code>product</code>, <code>orders</code> with foreign keys. Our <code>customer</code> table is already in 3NF: every column is a fact about one customer, identified by <code>id</code>.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>Edgar F. Codd published the relational model in 1970 while at IBM, and the normal forms followed from his work. Generations of students have memorised 3NF with the line "every non-key attribute must depend on the key, the whole key, and nothing but the key, so help me Codd."</p></div>
+
+<h3>Our table, with fresh eyes</h3>
+
+<figure class="diagram"><svg viewBox="0 0 760 300" role="img" aria-label="The customer table after migrations V1 and V2. Columns: id bigint primary key from sequence customer_id_seq, name text not null, email text not null, password text not null, gender text not null, age integer not null, profile_image_id varchar 36 unique. Annotations: the primary key and the profile_image_id unique constraint exist; a unique constraint on email does not exist in the schema and is shown dashed; there is no check constraint on gender or age.">
+  <rect class="box hl" x="40" y="20" width="320" height="260" rx="8"/>
+  <text class="ttl" x="200" y="44" text-anchor="middle">customer</text>
+  <path class="ln" d="M40 54H360"/>
+  <text class="lbl" x="56" y="76">id</text><text class="sm" x="200" y="76">bigint · PK · customer_id_seq</text>
+  <text class="lbl" x="56" y="104">name</text><text class="sm" x="200" y="104">text · NOT NULL</text>
+  <text class="lbl" x="56" y="132">email</text><text class="sm" x="200" y="132">text · NOT NULL</text>
+  <text class="lbl" x="56" y="160">password</text><text class="sm" x="200" y="160">text · NOT NULL</text>
+  <text class="lbl" x="56" y="188">gender</text><text class="sm" x="200" y="188">text · NOT NULL</text>
+  <text class="lbl" x="56" y="216">age</text><text class="sm" x="200" y="216">integer · NOT NULL</text>
+  <text class="lbl" x="56" y="244">profile_image_id</text><text class="sm" x="200" y="262">varchar(36) · UNIQUE (V2)</text>
+  <rect class="box sky" x="430" y="30" width="300" height="50" rx="8"/>
+  <text class="lbl" x="580" y="52" text-anchor="middle">customer_pkey (PRIMARY KEY)</text>
+  <text class="sm" x="580" y="69" text-anchor="middle">exists · from V1</text>
+  <rect class="box" x="430" y="100" width="300" height="50" rx="8" stroke-dasharray="6 4"/>
+  <text class="lbl acc" x="580" y="122" text-anchor="middle">UNIQUE (email)</text>
+  <text class="sm" x="580" y="139" text-anchor="middle">missing: only the service checks</text>
+  <rect class="box" x="430" y="170" width="300" height="50" rx="8" stroke-dasharray="6 4"/>
+  <text class="lbl" x="580" y="192" text-anchor="middle">CHECK (gender IN ...), CHECK (age ...)</text>
+  <text class="sm" x="580" y="209" text-anchor="middle">missing: try them in the exercises</text>
+  <rect class="box sky" x="430" y="240" width="300" height="40" rx="8"/>
+  <text class="lbl" x="580" y="265" text-anchor="middle">profile_image_id_unique · exists (V2)</text>
+  <path class="ln dash" d="M360 132H426"/>
+  <path class="ln dash" d="M360 188H426"/>
+</svg><figcaption>The <code>customer</code> table as Flyway V1 and V2 leave it (this is real <code>\d customer</code> output, drawn). Dashed boxes are constraints a careful designer would add and the repo doesn't have.</figcaption></figure>
+
+<p>Here's the honest part, and Chapter 1 already flagged it: the repo's <code>V1</code> migration creates <strong>no</strong> <code>UNIQUE</code> constraint on <code>email</code>. The JPA entity declares one with <code>@UniqueConstraint</code>, but that annotation only creates anything if Hibernate generates the schema, and we run Hibernate with <code>ddl-auto: validate</code> (it checks, never creates). So today, uniqueness lives only in <code>CustomerService</code>. You'll prove it to yourself in an exercise below, in <code>psql</code>, with real output, and you'll see exactly what adding the constraint would change.</p>
+
+<div class="callout senior"><p class="t">Senior's note: why the repo doesn't just fix it</p><p>Adding <code>UNIQUE (email)</code> is a one-line migration. On a live database it's a one-line migration <em>that fails</em> if duplicates already exist, so the real job is: find duplicates, decide which account wins, merge or notify, then add the constraint. This course reproduces the repo faithfully, so the schema stays as it is, and later migrations are numbered V3 to V7. If this were my team's codebase, the next migration after V7 would add the constraint, and Chapter 7's SQL exercises show you how to prepare for it.</p></div>
+
+<h3>Mini ADR: who owns the schema?</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Option</th><th>Good</th><th>Bad</th></tr></thead>
+<tbody>
+<tr><td>Hibernate <code>ddl-auto: update</code></td><td>Zero effort</td><td>Never drops or renames anything, guesses types, no history, different results on different databases. Fine for a demo, dangerous for data you care about.</td></tr>
+<tr><td>Liquibase</td><td>Database-agnostic changelogs (XML/YAML/SQL), rollbacks</td><td>More ceremony than we need</td></tr>
+<tr><td><strong>Flyway + <code>ddl-auto: validate</code></strong></td><td>Plain SQL files in version order, a history table, Hibernate double-checks the mapping at startup</td><td>You write SQL (which is a feature)</td></tr>
+</tbody></table></div>
+<p><strong>Decision:</strong> Flyway owns the schema; Hibernate only validates that the entity still matches it. The schema is code, reviewed in pull requests, applied identically on every laptop, in every test and in every environment.</p>
+
+<h2 id="the-plan">The plan</h2>
+<ul>
+  <li>Postgres 19 in a first <code>docker-compose.yml</code> (database only, for now).</li>
+  <li>Persistence dependencies in the pom, datasource config in <code>application.yml</code>.</li>
+  <li>Flyway migrations <code>V1</code> and <code>V2</code>, and a look inside <code>flyway_schema_history</code>.</li>
+  <li>SQL exercises against your own database, sprinkled through the chapter.</li>
+  <li><code>CustomerRowMapper</code> + <code>CustomerJDBCDataAccessService</code> (strategy "jdbc").</li>
+  <li>JPA annotations on <code>Customer</code>, <code>CustomerRepository</code>, <code>CustomerJPADataAccessService</code> (strategy "jpa").</li>
+  <li>Switch the service to <code>@Qualifier("jdbc")</code>; add <code>RandomCustomerSeeder</code>.</li>
+  <li>Testcontainers: <code>SharedContainers</code> on tmpfs, <code>AbstractTestcontainers</code> with <code>@ServiceConnection</code>, then JDBC tests, a <code>@DataJpaTest</code>, and two small unit tests.</li>
+  <li>Split fast and slow tests: Surefire for <code>*Test</code>, Failsafe for <code>*IT</code>.</li>
+</ul>
+<p><strong>Done looks like:</strong> <code>mvn -B -ntp verify</code> runs 49 tests, including 23 against a real Postgres 19, in well under a minute; the running app migrates the compose database and survives restarts.</p>
+
+<h2 id="compose">Step 1: Postgres 19 in docker compose</h2>
+<ol class="steps">
+<li><h4>The compose file (database only, for now)</h4>
+<p>At the <strong>repo root</strong>, not in <code>backend/</code>: by the end of the course this file runs the whole platform.</p>
+<figure class="code"><figcaption>docker-compose.yml (for now: Chapter 12 adds the api service, 14 the React app, 17 Kafka and Kafka UI, 18 the notification service, 22 the pgvector image and the assistant, 23 the Rust services)</figcaption>
+<pre><code class="language-yaml">services:
+  db:
+    container_name: postgres
+    image: postgres:19.0-alpine
+    environment:
+      POSTGRES_USER: amigoscode
+      POSTGRES_PASSWORD: password
+    volumes:
+      # Postgres 18+ images keep data in /var/lib/postgresql/&lt;major&gt;/docker (no PGDATA override) -&gt; mount the parent dir
+      - db:/var/lib/postgresql
+      # creates the "customer" database on first start
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5332:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amigoscode -d customer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  db:</code></pre></figure>
+<figure class="code"><figcaption>docker/postgres/init.sql (for now: Chapter 18 adds the notification database, Chapter 22 the assistant database)</figcaption>
+<pre><code class="language-sql">-- Runs once, on the first start of an EMPTY data volume (docker-entrypoint-initdb.d).
+-- For now one database; Chapter 18 adds "notification", Chapter 22 "assistant".
+CREATE DATABASE customer;</code></pre></figure>
+<p>Line by line, the things that matter:</p>
+<ul>
+  <li><code>image: postgres:19.0-alpine</code>: pinned to a full version. <code>postgres:latest</code> would silently become Postgres 20 one day. The final compose uses <code>pgvector/pgvector:1.0.0-pg19</code> (the same Postgres 19 with the vector extension the assistant service needs in Chapter 22).</li>
+  <li><code>POSTGRES_USER</code>/<code>POSTGRES_PASSWORD</code>: the image creates this superuser on first start. Local-dev credentials only; Chapter 8 puts real ones in AWS Secrets Manager.</li>
+  <li><code>db:/var/lib/postgresql</code>: a <em>named volume</em>, so data survives <code>docker compose down</code> (but not <code>down -v</code>). Since Postgres 18 the official image keeps data under <code>/var/lib/postgresql/&lt;major&gt;/docker</code>, so we mount the parent directory, as the comment says. Mount the old path <code>/var/lib/postgresql/data</code> and you'll be confused about where your data went.</li>
+  <li><code>init.sql</code> in <code>/docker-entrypoint-initdb.d/</code>: scripts there run <em>once</em>, when the data directory is empty. Edit it later and nothing happens until you wipe the volume. That one surprises everyone once.</li>
+  <li><code>"5332:5432"</code>: host port 5332, container port 5432. Not 5432 on the host, because half the developers I know already have a Postgres there. Our <code>application.yml</code> points at 5332.</li>
+  <li><code>healthcheck</code> with <code>pg_isready</code>: compose knows when the database accepts connections, not just when the container started. <code>docker compose up --wait</code> uses it, and so will the api service in Chapter 12 (<code>depends_on: condition: service_healthy</code>).</li>
+</ul>
+</li>
+<li><h4>Start it and look inside</h4>
+<figure class="code"><figcaption>Terminal (repo root)</figcaption>
+<pre><code class="language-bash">docker compose up -d --wait db
+docker exec -it postgres psql -U amigoscode -c '\l'</code></pre></figure>
+<p>Real output from my machine (trimmed to the interesting columns):</p>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-bash">                    List of databases
+    Name    |   Owner    | Encoding | Locale Provider |  Collate
+------------+------------+----------+-----------------+------------
+ amigoscode | amigoscode | UTF8     | libc            | en_US.utf8
+ customer   | amigoscode | UTF8     | libc            | en_US.utf8
+ postgres   | amigoscode | UTF8     | libc            | en_US.utf8
+ template0  | amigoscode | UTF8     | libc            | en_US.utf8
+ template1  | amigoscode | UTF8     | libc            | en_US.utf8
+(5 rows)</code></pre></figure>
+<p><code>customer</code> is there, created by <code>init.sql</code>. (<code>amigoscode</code> exists because the image creates a database named after the user by default.) And <code>SELECT version()</code> answers <code>PostgreSQL 19.0 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit</code>.</p>
+</li>
+</ol>
+
+<div class="callout warn"><p class="t">Two errors I hit while writing this step</p><p><strong>1. A name clash.</strong> <code>container_name: postgres</code> is global on your Docker host. I already had a stopped container with that name from another project, and compose refused: <code>Conflict. The container name "/postgres" is already in use by container "48ba70...". You have to remove (or rename) that container to be able to reuse that name.</code> Either remove the old one (if it's yours and disposable) or temporarily change the name.</p>
+<p><strong>2. A full disk.</strong> The container then went into a restart loop. <code>docker logs</code> showed: <code>initdb: error: could not create directory "/var/lib/postgresql/19/docker/pg_wal": No space left on device</code>. Docker Desktop runs containers in a VM with its own virtual disk, and mine was full of old images. The database never initialised, so the healthcheck never passed. Check with <code>docker system df</code>; free space with <code>docker image prune</code> or <code>docker builder prune</code> (carefully: know what you're deleting), or raise the disk limit in Docker Desktop's settings. Remember this error. It comes back in the testing section, and that's where it taught this repo its best trick.</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>docker compose up -d --wait</code> returns only when every service with a healthcheck is healthy, so scripts can safely run the next step. <code>docker compose logs -f db</code> follows the database log. <code>docker compose down</code> stops and removes containers but keeps the volume; <code>down -v</code> also deletes the volume, which is how you re-run <code>init.sql</code> from scratch. And an alias for the shell: <code>alias cpsql='docker exec -it postgres psql -U amigoscode -d customer'</code>.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Enable <code>lang.sql</code> in <code>:LazyExtras</code> for vim-dadbod; <kbd>Space</kbd><kbd>D</kbd> toggles the DB UI</li>
+  <li>Add a connection with the URL <code>postgresql://amigoscode:password@localhost:5332/customer</code>, then browse tables and run queries from a buffer without leaving the editor</li>
+  <li><code>lang.docker</code> and <code>lang.yaml</code> give you completion and validation in <code>docker-compose.yml</code>; <kbd>]</kbd><kbd>d</kbd> jumps to the next schema warning</li>
+</ul></div>
+
+<h2 id="dependencies">Step 2: persistence dependencies and configuration</h2>
+<p>Now that there's a database to talk to, the dependencies we skipped in Chapter 4 come in. Add these to the pom:</p>
+<figure class="code"><figcaption>backend/pom.xml (additions)</figcaption>
+<pre><code class="language-xml">&lt;!-- in &lt;properties&gt; --&gt;
+&lt;datafaker.version&gt;3.0.0&lt;/datafaker.version&gt;
+
+&lt;!-- ===== Persistence ===== --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-data-jdbc&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-flyway&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;!-- Flyway 10+ ships database support as separate modules --&gt;
+    &lt;groupId&gt;org.flywaydb&lt;/groupId&gt;
+    &lt;artifactId&gt;flyway-database-postgresql&lt;/artifactId&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.postgresql&lt;/groupId&gt;
+    &lt;artifactId&gt;postgresql&lt;/artifactId&gt;
+    &lt;scope&gt;runtime&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;!-- used by RandomCustomerSeeder to seed a random customer at startup --&gt;
+    &lt;groupId&gt;net.datafaker&lt;/groupId&gt;
+    &lt;artifactId&gt;datafaker&lt;/artifactId&gt;
+    &lt;version&gt;${datafaker.version}&lt;/version&gt;
+&lt;/dependency&gt;
+
+&lt;!-- ===== Test ===== --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-data-jpa-test&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-testcontainers&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.testcontainers&lt;/groupId&gt;
+    &lt;artifactId&gt;testcontainers-junit-jupiter&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.testcontainers&lt;/groupId&gt;
+    &lt;artifactId&gt;testcontainers-postgresql&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;</code></pre></figure>
+<ul>
+  <li>Both <code>data-jpa</code> and <code>data-jdbc</code>: we're building both strategies. The JDBC one needs <code>JdbcTemplate</code> (which <code>data-jpa</code> brings too, but declaring what you use is clearer).</li>
+  <li>The PostgreSQL driver is <code>runtime</code> scope: our code never imports it, only the JDBC machinery loads it.</li>
+  <li>No versions on Testcontainers: Boot's BOM manages Testcontainers 2.0.5. Testcontainers 2 renamed every module with a <code>testcontainers-</code> prefix, so old <code>org.testcontainers:postgresql</code> coordinates from Boot 3 tutorials don't exist any more.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: "my migrations don't run" and "Unsupported Database"</p><p>Two traps from Course 1's upgrade. In Boot 4, Flyway's auto-configuration lives in its own module: with only <code>flyway-core</code> on the classpath, <em>nothing runs your migrations</em> at startup, and Hibernate's validation then fails on a missing table. Use <code>spring-boot-starter-flyway</code>. And since Flyway 10, Postgres support is a separate jar; forget <code>flyway-database-postgresql</code> and Flyway stops with <code>Unsupported Database: PostgreSQL</code>.</p></div>
+<p>Then tell Spring where the database is. Append to the <code>spring:</code> block of <code>application.yml</code>:</p>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (additions under spring:, these match the final file)</figcaption>
+<pre><code class="language-yaml">  datasource:
+    url: jdbc:postgresql://localhost:5332/customer
+    username: amigoscode
+    password: password
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+    show-sql: false
+    open-in-view: false</code></pre></figure>
+<ul>
+  <li><code>ddl-auto: validate</code>: Hibernate compares the entity to the real schema at startup and refuses to start on a mismatch (a missing column, an incompatible type). It never changes the schema. Flyway does that.</li>
+  <li><code>open-in-view: false</code>: by default Spring keeps a JPA session open for the whole HTTP request, so lazy loading "works" in controllers and JSON serialisation, at the cost of holding a database connection for the entire request and hiding N+1 queries. Turning it off is a best practice (and silences a startup warning).</li>
+  <li><code>show-sql: false</code> keeps logs readable; flip it to <code>true</code> when you want to see what Hibernate sends.</li>
+</ul>
+<p>One more thing: <strong>delete <code>MainTest.java</code></strong> from Chapter 4. A full <code>@SpringBootTest</code> now needs a running Postgres on 5332 and would fail on any machine (including CI) without one. Its job is taken over by the Testcontainers tests below and, in Chapter 9, by full-application integration tests.</p>
+
+<h2 id="flyway">Step 3: Flyway migrations V1 and V2</h2>
+<p>Flyway looks in <code>src/main/resources/db/migration</code> for files named <code>V&lt;version&gt;__&lt;description&gt;.sql</code> (two underscores), applies the ones it hasn't applied yet, in version order, and records each in a table called <code>flyway_schema_history</code>.</p>
+<figure class="code"><figcaption>backend/src/main/resources/db/migration/V1__Initial_Setup.sql (final)</figcaption>
+<pre><code class="language-sql">CREATE TABLE customer (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    password TEXT NOT NULL,
+    gender TEXT NOT NULL,
+    age INT NOT NULL
+);</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/resources/db/migration/V2__Add_Customer_Profile_Image.sql (final)</figcaption>
+<pre><code class="language-sql">ALTER TABLE customer
+ADD COLUMN profile_image_id VARCHAR(36);
+
+ALTER TABLE customer
+ADD CONSTRAINT profile_image_id_unique UNIQUE (profile_image_id);</code></pre></figure>
+<ul>
+  <li><code>BIGSERIAL</code> is shorthand for "a <code>bigint</code> column, plus a sequence named <code>customer_id_seq</code>, plus a default of <code>nextval('customer_id_seq')</code>". Modern Postgres prefers <code>GENERATED ALWAYS AS IDENTITY</code>; <code>BIGSERIAL</code> still works fine and is what the repo has.</li>
+  <li><code>TEXT</code> everywhere: in Postgres there's no performance difference between <code>TEXT</code>, <code>VARCHAR</code> and <code>VARCHAR(n)</code>; the length limit is just a constraint. <code>profile_image_id</code> is <code>VARCHAR(36)</code> because it holds a UUID string (36 characters with dashes).</li>
+  <li><code>gender TEXT</code> stores the enum's name (<code>'MALE'</code>/<code>'FEMALE'</code>). Readable in <code>psql</code>, robust to reordering the enum, and unconstrained, which an exercise below exploits.</li>
+  <li>Why add V2 now, when profile images arrive in Chapter 10? Because the repo's schema has it, our JPA entity maps it from today, and an extra nullable column costs nothing. It's also a nice example of the second kind of migration: altering, not creating.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: never edit an applied migration</p><p>Flyway stores a checksum of every applied file. Change <code>V1__Initial_Setup.sql</code> after it ran anywhere, and the next startup fails validation with a checksum mismatch. That's a feature: it stops two databases from silently having different schemas under the same version number. To change the schema, add <code>V3__...</code>. Locally, on a throwaway database, you can <code>docker compose down -v</code> and start over; never do that to a shared one.</p></div>
+
+<p>Flyway runs automatically when the app starts. I ran it against the compose database; here's the log (trimmed to Flyway's lines):</p>
+<figure class="code"><figcaption>Output (real, mvn spring-boot:run)</figcaption>
+<pre><code class="language-bash">INFO  o.f.core.FlywayExecutor        : Database: jdbc:postgresql://localhost:5332/customer (PostgreSQL 19.0)
+WARN  o.f.c.i.database.base.Database : Using PostgreSQL 19.0 which is newer than the version Flyway has been verified with. The latest verified version of PostgreSQL is 18.
+INFO  o.f.core.internal.command.DbValidate : Successfully validated 2 migrations (execution time 00:00.010s)
+INFO  o.f.core.internal.command.DbMigrate  : Migrating schema "public" to version "1 - Initial Setup"
+INFO  o.f.core.internal.command.DbMigrate  : Migrating schema "public" to version "2 - Add Customer Profile Image"
+INFO  o.f.core.internal.command.DbMigrate  : Successfully applied 2 migrations to schema "public", now at version v2 (execution time 00:00.01...)</code></pre></figure>
+<p>That <code>WARN</code> is honest and harmless: Flyway 12.11 was released before it was verified against Postgres 19, and our SQL is plain enough not to care. Now look at what Flyway wrote down:</p>
+<figure class="code"><figcaption>psql (real output)</figcaption>
+<pre><code class="language-sql">customer=# SELECT installed_rank, version, description, script, checksum, success FROM flyway_schema_history;
+ installed_rank | version |        description         |               script               |  checksum   | success
+----------------+---------+----------------------------+------------------------------------+-------------+---------
+              1 | 1       | Initial Setup              | V1__Initial_Setup.sql              | -1983050469 | t
+              2 | 2       | Add Customer Profile Image | V2__Add_Customer_Profile_Image.sql |   357509156 | t
+(2 rows)
+
+customer=# \d customer
+                                        Table "public.customer"
+      Column      |         Type          | Collation | Nullable |               Default
+------------------+-----------------------+-----------+----------+--------------------------------------
+ id               | bigint                |           | not null | nextval('customer_id_seq'::regclass)
+ name             | text                  |           | not null |
+ email            | text                  |           | not null |
+ password         | text                  |           | not null |
+ gender           | text                  |           | not null |
+ age              | integer               |           | not null |
+ profile_image_id | character varying(36) |           |          |
+Indexes:
+    "customer_pkey" PRIMARY KEY, btree (id)
+    "profile_image_id_unique" UNIQUE CONSTRAINT, btree (profile_image_id)</code></pre></figure>
+<p>Two indexes, no third one on <code>email</code>. That's the table diagram above, straight from the source.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>PostgreSQL began in 1986 at UC Berkeley as POSTGRES, Michael Stonebraker's successor to his earlier Ingres database: "post-Ingres". It only got SQL support in the mid-1990s and was renamed PostgreSQL to say so. Which is why, to this day, people argue whether it's pronounced "post-gres" or "post-gres-Q-L". (The project says "post-gres-Q-L"; most people say "postgres".)</p></div>
+
+<h2 id="sql-exercises">SQL exercises: get to know your table</h2>
+<p>Open <code>psql</code> on your compose database (<code>docker exec -it postgres psql -U amigoscode -d customer</code>) and work through these. I ran every one; outputs are real, but your counts will differ slightly depending on which random customer the seeder created and what you registered with <code>curl</code>. The exercises that change the schema run inside <code>BEGIN ... ROLLBACK</code>, so your database ends where it started.</p>
+
+<div class="exercise"><p class="t">SQL 1: seed a thousand customers in one statement</p><p>Insert 1,000 customers named "Customer 1" to "Customer 1000", emails <code>customer1@example.com</code> and so on, alternating gender, ages spread between 18 and 77. Then show the number of customers, average, minimum and maximum age per gender.</p>
+<details><summary>Hint</summary><p><code>generate_series(1, 1000)</code> produces rows; <code>INSERT ... SELECT</code> inserts them. <code>g % 2</code> and <code>18 + (g % 60)</code> do the spreading. Then <code>GROUP BY gender</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-sql">INSERT INTO customer (name, email, password, gender, age)
+SELECT 'Customer ' || g,
+       'customer' || g || '@example.com',
+       'password',
+       CASE WHEN g % 2 = 0 THEN 'MALE' ELSE 'FEMALE' END,
+       18 + (g % 60)
+FROM generate_series(1, 1000) AS g;
+
+SELECT gender, count(*) AS customers, round(avg(age), 1) AS avg_age, min(age), max(age)
+FROM customer
+GROUP BY gender
+ORDER BY gender;</code></pre>
+<pre><code class="language-bash">INSERT 0 1000
+ gender | customers | avg_age | min | max
+--------+-----------+---------+-----+-----
+ FEMALE |       502 |    47.6 |  19 |  77
+ MALE   |       500 |    46.7 |  18 |  76
+(2 rows)</code></pre><p>502 because my database already held the seeded customer and Ada from my <code>curl</code> test. <code>generate_series</code> is the fastest way to make test data in Postgres; Chapter 7 leans on it heavily.</p></details></div>
+
+<div class="exercise"><p class="t">SQL 2: prove the database allows duplicate emails, then try to forbid them</p><p>Insert a second customer with an email that already exists (pick one from <code>SELECT email FROM customer LIMIT 5</code>). Does Postgres accept it? Then write a query that finds every duplicated email with the ids involved. Finally, inside a transaction, try to add <code>UNIQUE (email)</code>, and roll back.</p>
+<details><summary>Hint</summary><p><code>GROUP BY email HAVING count(*) &gt; 1</code> finds duplicates; <code>array_agg(id ORDER BY id)</code> collects the ids. The constraint is <code>ALTER TABLE customer ADD CONSTRAINT customer_email_unique UNIQUE (email)</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-sql">INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Ada Clone', 'ada@amigoscode.com', 'password', 'FEMALE', 99);
+
+SELECT email, count(*) AS copies, array_agg(id ORDER BY id) AS ids
+FROM customer
+GROUP BY email
+HAVING count(*) &gt; 1;
+
+BEGIN;
+ALTER TABLE customer ADD CONSTRAINT customer_email_unique UNIQUE (email);
+ROLLBACK;</code></pre>
+<pre><code class="language-bash">INSERT 0 1
+       email        | copies |   ids
+--------------------+--------+----------
+ ada@amigoscode.com |      2 | {2,1003}
+(1 row)
+
+BEGIN
+ERROR:  could not create unique index "customer_email_unique"
+DETAIL:  Key (email)=(ada@amigoscode.com) is duplicated.
+ROLLBACK</code></pre><p>The database happily took the duplicate: only <code>CustomerService</code> stands between you and two Adas. And you can't add the constraint while a duplicate exists; that's the "find and resolve duplicates first" job from the senior's note, in two lines of output. Keep the clone for the next exercises; we'll remove it in SQL 4.</p></details></div>
+
+<div class="exercise"><p class="t">SQL 3: customers per email domain, and age bands</p><p>Two reporting queries. (a) How many customers per email domain (the part after <code>@</code>)? (b) How many customers in each age band: 18–29, 30–44, 45–59, 60+?</p>
+<details><summary>Hint</summary><p><code>split_part(email, '@', 2)</code> extracts the domain. For bands, a <code>CASE</code> expression, then group by its alias (Postgres allows grouping by an output column alias).</p></details>
+<details><summary>Solution</summary><pre><code class="language-sql">SELECT split_part(email, '@', 2) AS domain, count(*) AS customers
+FROM customer
+GROUP BY domain
+ORDER BY customers DESC;
+
+SELECT CASE
+         WHEN age &lt; 30 THEN '18-29'
+         WHEN age &lt; 45 THEN '30-44'
+         WHEN age &lt; 60 THEN '45-59'
+         ELSE '60+'
+       END AS age_band,
+       count(*) AS customers
+FROM customer
+GROUP BY age_band
+ORDER BY age_band;</code></pre>
+<pre><code class="language-bash">     domain     | customers
+----------------+-----------
+ example.com    |      1000
+ amigoscode.com |         3
+(2 rows)
+
+ age_band | customers
+----------+-----------
+ 18-29    |       203
+ 30-44    |       256
+ 45-59    |       255
+ 60+      |       289
+(4 rows)</code></pre><p>Sorting the bands works only because the labels happen to sort alphabetically in the right order. If you add an "under 18" band, it'll sort wrong; that's when you'd sort by <code>min(age)</code> instead.</p></details></div>
+
+<div class="exercise"><p class="t">SQL 4: what a unique constraint does for performance</p><p>Our JDBC DAO runs <code>SELECT count(id) FROM customer WHERE email = ?</code> on every registration. Look at its plan with <code>EXPLAIN</code>. Then, inside a transaction: delete the clone, add the unique constraint, look at the plan again, try the duplicate insert once more, and roll everything back.</p>
+<details><summary>Hint</summary><p><code>EXPLAIN</code> before a query shows the plan without running it. Look for "Seq Scan" versus "Index ... Scan".</p></details>
+<details><summary>Solution</summary><pre><code class="language-sql">EXPLAIN SELECT count(id) FROM customer WHERE email = 'customer500@example.com';
+
+BEGIN;
+DELETE FROM customer WHERE name = 'Ada Clone';
+ALTER TABLE customer ADD CONSTRAINT customer_email_unique UNIQUE (email);
+EXPLAIN SELECT count(id) FROM customer WHERE email = 'customer500@example.com';
+INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Ada Clone', 'ada@amigoscode.com', 'password', 'FEMALE', 99);
+ROLLBACK;</code></pre>
+<pre><code class="language-bash">                          QUERY PLAN
+---------------------------------------------------------------
+ Aggregate  (cost=16.65..16.66 rows=1 width=8)
+   -&gt;  Seq Scan on customer  (cost=0.00..16.65 rows=2 width=0)
+         Filter: (email = 'customer500@example.com'::text)
+
+BEGIN
+DELETE 1
+ALTER TABLE
+                                           QUERY PLAN
+-------------------------------------------------------------------------------------------------
+ Aggregate  (cost=8.29..8.30 rows=1 width=8)
+   -&gt;  Index Only Scan using customer_email_unique on customer  (cost=0.28..8.29 rows=1 width=0)
+         Index Cond: (email = 'customer500@example.com'::text)
+
+ERROR:  duplicate key value violates unique constraint "customer_email_unique"
+DETAIL:  Key (email)=(ada@amigoscode.com) already exists.
+ROLLBACK</code></pre><p>Without the constraint, every registration reads the whole table (a sequential scan: fine at 1,000 rows, painful at 10 million). With it, Postgres answers from the unique index without touching the table at all ("Index Only Scan"). And the duplicate insert fails atomically, race or no race. One constraint, two wins. Note that after <code>ROLLBACK</code> the clone is back too: <code>DELETE</code> was inside the transaction. Run <code>DELETE FROM customer WHERE name = 'Ada Clone';</code> on its own to really remove it.</p></details></div>
+
+<div class="callout senior"><p class="t">Senior's note: <code>EXPLAIN</code> is a conversation, not a verdict</p><p>Plans depend on table statistics. On a nearly empty table Postgres often prefers a sequential scan even when an index exists, because reading three pages beats walking a B-tree. Test with realistic volumes (that's what <code>generate_series</code> is for), and use <code>EXPLAIN ANALYZE</code> to see actual times and row counts rather than estimates. Chapter 7 has a whole section on reading plans.</p></div>
+
+<h2 id="jdbc">Step 4: the JDBC DAO and a RowMapper</h2>
+<p>First strategy: hand-written SQL through Spring's <code>JdbcTemplate</code>. You see every query, and there's no magic between your code and the database. The repo's <code>CustomerService</code> uses this one.</p>
+<ol class="steps">
+<li><h4>Give Customer its profileImageId</h4>
+<p>The column exists now (V2), so the entity grows one field, its getter and setter, and a seven-argument constructor. These match the final class:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (additions)</figcaption>
+<pre><code class="language-java">    private String profileImageId;
+
+    public Customer(Integer id,
+                    String name,
+                    String email,
+                    String password,
+                    Integer age,
+                    Gender gender,
+                    String profileImageId) {
+       this(id, name, email, password, age, gender);
+       this.profileImageId = profileImageId;
+    }
+
+    public String getProfileImageId() {
+        return profileImageId;
+    }
+
+    public void setProfileImageId(String profileImageId) {
+        this.profileImageId = profileImageId;
+    }
+    // ...and profileImageId joins equals(), hashCode() and toString()</code></pre></figure>
+</li>
+<li><h4>The RowMapper</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRowMapper.java (for now: Chapter 11 also reads the version column)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Component;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+
+@Component
+// Template Method / callback: JdbcTemplate owns the JDBC boilerplate and calls
+// mapRow() for each row of the ResultSet.
+public class CustomerRowMapper implements RowMapper&lt;Customer&gt; {
+    @Override
+    public Customer mapRow(ResultSet rs, int rowNum) throws SQLException {
+        return new Customer(
+                rs.getInt("id"),
+                rs.getString("name"),
+                rs.getString("email"),
+                rs.getString("password"),
+                rs.getInt("age"),
+                Gender.valueOf(rs.getString("gender")),
+                rs.getString("profile_image_id"));
+    }
+}</code></pre></figure>
+<div class="callout theory"><p class="t">Pattern: Template Method (callback flavour)</p><p>Raw JDBC is ceremony: get a connection, prepare a statement, bind parameters, execute, loop over the result set, close everything in the right order even when something throws, translate <code>SQLException</code>. <code>JdbcTemplate</code> owns that fixed algorithm and leaves one step open: "turn this row into an object". You supply that step as a <code>RowMapper</code>. Template Method, done with a callback instead of inheritance. You'll meet the same shape again in Chapter 17's <code>TransactionTemplate</code>.</p></div>
+</li>
+<li><h4>The JDBC DAO</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (for now: Ch 9 adds selectUserByEmail, Ch 10 updateCustomerProfileImageId, Ch 11 the version check in updateCustomer)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+import java.util.Optional;
+
+@Repository("jdbc")
+public class CustomerJDBCDataAccessService implements CustomerDao {
+
+    private static final Logger log = LoggerFactory.getLogger(CustomerJDBCDataAccessService.class);
+
+    private static final String SELECT_COLUMNS =
+            "SELECT id, name, email, password, age, gender, profile_image_id FROM customer";
+
+    private final JdbcTemplate jdbcTemplate;
+    private final CustomerRowMapper customerRowMapper;
+
+    public CustomerJDBCDataAccessService(JdbcTemplate jdbcTemplate,
+                                         CustomerRowMapper customerRowMapper) {
+        this.jdbcTemplate = jdbcTemplate;
+        this.customerRowMapper = customerRowMapper;
+    }
+
+    @Override
+    public List&lt;Customer&gt; selectAllCustomers() {
+        var sql = SELECT_COLUMNS + " LIMIT 1000";
+        return jdbcTemplate.query(sql, customerRowMapper);
+    }
+
+    @Override
+    public Optional&lt;Customer&gt; selectCustomerById(Integer id) {
+        var sql = SELECT_COLUMNS + " WHERE id = ?";
+        return jdbcTemplate.query(sql, customerRowMapper, id)
+                .stream()
+                .findFirst();
+    }
+
+    @Override
+    public Integer insertCustomer(Customer customer) {
+        // PostgreSQL's RETURNING hands us the generated id in the same round trip
+        var sql = """
+                INSERT INTO customer(name, email, password, age, gender)
+                VALUES (?, ?, ?, ?, ?)
+                RETURNING id
+                """;
+        return jdbcTemplate.queryForObject(
+                sql,
+                Integer.class,
+                customer.getName(),
+                customer.getEmail(),
+                customer.getPassword(),
+                customer.getAge(),
+                customer.getGender().name()
+        );
+    }
+
+    @Override
+    public boolean existsCustomerWithEmail(String email) {
+        var sql = """
+                SELECT count(id)
+                FROM customer
+                WHERE email = ?
+                """;
+        Integer count = jdbcTemplate.queryForObject(sql, Integer.class, email);
+        return count != null &amp;&amp; count &gt; 0;
+    }
+
+    @Override
+    public boolean existsCustomerById(Integer id) {
+        var sql = """
+                SELECT count(id)
+                FROM customer
+                WHERE id = ?
+                """;
+        Integer count = jdbcTemplate.queryForObject(sql, Integer.class, id);
+        return count != null &amp;&amp; count &gt; 0;
+    }
+
+    @Override
+    public void deleteCustomerById(Integer customerId) {
+        var sql = """
+                DELETE
+                FROM customer
+                WHERE id = ?
+                """;
+        int result = jdbcTemplate.update(sql, customerId);
+        log.debug("deleteCustomerById({}) affected {} row(s)", customerId, result);
+    }
+
+    /**
+     * Updates the non-null fields: COALESCE keeps the column's current value
+     * for fields left null. For now no version check (Chapter 11 adds it).
+     */
+    @Override
+    public void updateCustomer(Customer update) {
+        var sql = """
+                UPDATE customer
+                SET name  = COALESCE(?, name),
+                    email = COALESCE(?, email),
+                    age   = COALESCE(?, age)
+                WHERE id = ?
+                """;
+        jdbcTemplate.update(
+                sql,
+                update.getName(),
+                update.getEmail(),
+                update.getAge(),
+                update.getId()
+        );
+    }
+}</code></pre></figure>
+<p>What a senior notices reading this:</p>
+<ul>
+  <li><strong><code>?</code> placeholders everywhere.</strong> Values are sent separately from the SQL text, so a name like <code>Robert'); DROP TABLE customer;--</code> is just a strange name, not an attack. Never build SQL with string concatenation of user input. (<code>SELECT_COLUMNS + " LIMIT 1000"</code> concatenates constants, which is fine.)</li>
+  <li><strong>Explicit column lists</strong>, never <code>SELECT *</code>. When Chapter 11 adds a <code>version</code> column, nothing breaks until we choose to read it.</li>
+  <li><strong><code>RETURNING id</code></strong>: Postgres returns the generated id from the <code>INSERT</code> itself, one round trip, no "insert then select max(id)" race.</li>
+  <li><strong><code>COALESCE(?, name)</code></strong>: one <code>UPDATE</code> handles every combination of fields; a <code>null</code> parameter means "keep the current value". That matches the service's partial-update semantics from Chapter 5.</li>
+  <li><strong><code>LIMIT 1000</code> with no <code>ORDER BY</code></strong>: a safety cap so a big table can't blow up memory. But without <code>ORDER BY</code>, SQL makes no promise about <em>which</em> 1,000 rows you get. I learned that the fun way while preparing this chapter: after seeding 1,000 extra rows, a customer I'd inserted last simply wasn't in <code>GET /api/v1/customers</code>. Real pagination (<code>ORDER BY id LIMIT ? OFFSET ?</code>, or keyset pagination) is the proper fix; the repo keeps the cap.</li>
+  <li><strong><code>@Repository("jdbc")</code></strong> also means Spring translates <code>SQLException</code>s into its <code>DataAccessException</code> hierarchy, e.g. a constraint violation becomes <code>DataIntegrityViolationException</code>, regardless of the database vendor.</li>
+</ul>
+</li>
+</ol>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>CustomerDao</code> now lists two implementations; pick one to jump there</li>
+  <li><kbd>*</kbd> on <code>SELECT_COLUMNS</code> highlights every use; <kbd>n</kbd>/<kbd>N</kbd> step through them</li>
+  <li>The SQL inside text blocks is plain string to jdtls. To test a query, yank it (<kbd>V</kbd> to select lines, <kbd>y</kbd>), open the dadbod UI with <kbd>Space</kbd><kbd>D</kbd>, paste and run it against the compose database</li>
+</ul></div>
+
+<h2 id="jpa">Step 5: the JPA entity, repository and DAO</h2>
+<p>Second strategy: let Hibernate write the SQL. Less code, more magic, and a different set of trade-offs. First, teach JPA how <code>Customer</code> maps to the table:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (for now: annotations as in the final class, without UserDetails (Ch 9) and @Version (Ch 11); trimmed: constructors and accessors unchanged)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import jakarta.persistence.*;
+
+import java.util.Objects;
+
+@Entity
+@Table(
+        name = "customer",
+        uniqueConstraints = {
+                @UniqueConstraint(
+                        name = "customer_email_unique",
+                        columnNames = "email"
+                ),
+                @UniqueConstraint(
+                        name = "profile_image_id_unique",
+                        columnNames = "profileImageId"
+                )
+        }
+)
+public class Customer {
+
+    @Id
+    @SequenceGenerator(
+            name = "customer_id_seq",
+            sequenceName = "customer_id_seq",
+            allocationSize = 1
+    )
+    @GeneratedValue(
+            strategy = GenerationType.SEQUENCE,
+            generator = "customer_id_seq"
+    )
+    private Integer id;
+    @Column(
+            nullable = false
+    )
+    private String name;
+    @Column(
+            nullable = false
+    )
+    private String email;
+    @Column(
+            nullable = false
+    )
+    private Integer age;
+
+    @Column(
+            nullable = false
+    )
+    @Enumerated(EnumType.STRING)
+    private Gender gender;
+
+    @Column(
+            nullable = false
+    )
+    private String password;
+
+    @Column(
+            unique = true
+    )
+    private String profileImageId;
+
+    // constructors, getters, setters, equals/hashCode/toString as before
+}</code></pre></figure>
+<ul>
+  <li><code>@Entity</code> + <code>@Table(name = "customer")</code>: this class maps to that table. JPA needs the no-arg constructor we already have.</li>
+  <li><code>@SequenceGenerator(sequenceName = "customer_id_seq", allocationSize = 1)</code>: use the very sequence <code>BIGSERIAL</code> created. <code>allocationSize = 1</code> matters: Hibernate's default is 50 (it reserves ids in blocks to save round trips), and with a sequence that increments by 1, that mismatch produces duplicate or skipped ids. Match the sequence's increment.</li>
+  <li><code>@Enumerated(EnumType.STRING)</code>: store <code>'MALE'</code>, not the ordinal <code>0</code>. With <code>ORDINAL</code>, inserting a new enum constant in the middle silently changes the meaning of every existing row. Always <code>STRING</code>.</li>
+  <li><code>profileImageId</code> maps to <code>profile_image_id</code> without any <code>@Column(name=...)</code>: Spring Boot configures Hibernate's naming strategy to turn camelCase into snake_case.</li>
+  <li><code>@UniqueConstraint</code> and <code>unique = true</code> are <strong>schema-generation metadata</strong>. With <code>ddl-auto: validate</code>, Hibernate doesn't create or check them. They document intent, and the database ignores them, as SQL 2 proved.</li>
+  <li>Java <code>Integer</code> against a <code>bigint</code> column: Hibernate's validation accepts it (I ran it), but ids above about 2.1 billion would overflow the Java side. For this app, a wart worth knowing, not worth fixing.</li>
+</ul>
+<p>Then the repository. Spring Data writes the implementation at runtime from the interface:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRepository.java (for now: Ch 9 adds findCustomerByEmail, Ch 10 the profile-image @Query)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import jakarta.transaction.Transactional;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+@Transactional
+public interface CustomerRepository
+        extends JpaRepository&lt;Customer, Integer&gt; {
+
+    boolean existsCustomerByEmail(String email);
+    boolean existsCustomerById(Integer id);
+}</code></pre></figure>
+<p><code>JpaRepository&lt;Customer, Integer&gt;</code> brings <code>save</code>, <code>findById</code>, <code>findAll</code> (also with paging), <code>deleteById</code> and friends. The two extra methods are <strong>derived queries</strong>: Spring Data parses the method name (<code>exists</code> + <code>Customer</code> + <code>By</code> + <code>Email</code>) and generates the query. Misspell a property (<code>existsCustomerByEmial</code>) and the application fails at startup, which is the right time to find out.</p>
+<p>And the DAO that adapts the repository to our <code>CustomerDao</code> interface:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJPADataAccessService.java (for now: Ch 9 and Ch 10 each add one method)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+import java.util.Optional;
+
+@Repository("jpa")
+public class CustomerJPADataAccessService implements CustomerDao {
+
+    private final CustomerRepository customerRepository;
+
+    public CustomerJPADataAccessService(CustomerRepository customerRepository) {
+        this.customerRepository = customerRepository;
+    }
+
+    @Override
+    public List&lt;Customer&gt; selectAllCustomers() {
+        Page&lt;Customer&gt; page = customerRepository.findAll(Pageable.ofSize(1000));
+        return page.getContent();
+    }
+
+    @Override
+    public Optional&lt;Customer&gt; selectCustomerById(Integer id) {
+        return customerRepository.findById(id);
+    }
+
+    @Override
+    public Integer insertCustomer(Customer customer) {
+        return customerRepository.save(customer).getId();
+    }
+
+    @Override
+    public boolean existsCustomerWithEmail(String email) {
+        return customerRepository.existsCustomerByEmail(email);
+    }
+
+    @Override
+    public boolean existsCustomerById(Integer id) {
+        return customerRepository.existsCustomerById(id);
+    }
+
+    @Override
+    public void deleteCustomerById(Integer customerId) {
+        customerRepository.deleteById(customerId);
+    }
+
+    @Override
+    public void updateCustomer(Customer update) {
+        customerRepository.save(update);
+    }
+
+}</code></pre></figure>
+<p>This class is an <strong>Adapter</strong>: it makes Spring Data's interface look like ours. Same 1,000-row cap as the JDBC version, done with <code>Pageable.ofSize(1000)</code>.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>JDBC (<code>JdbcTemplate</code>)</th><th>JPA (Spring Data + Hibernate)</th></tr></thead>
+<tbody>
+<tr><td>SQL</td><td>You write it, you see it</td><td>Generated; visible with <code>show-sql</code></td></tr>
+<tr><td>Partial update</td><td>One <code>COALESCE</code> statement</td><td><code>save()</code> writes the whole entity</td></tr>
+<tr><td>Code volume</td><td>More</td><td>Much less</td></tr>
+<tr><td>Surprises</td><td>Few</td><td>Lazy loading, flush timing, N+1 queries</td></tr>
+<tr><td>Who uses it here</td><td><code>CustomerService</code></td><td><code>RandomCustomerSeeder</code> now, <code>CustomerUserDetailsService</code> in Ch 9</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note: you don't have to pick one forever</p><p>Plenty of production code uses JPA for straightforward CRUD and drops to SQL for the queries that matter: reports, bulk updates, anything with locking hints. This repo keeps both behind one interface because it's a teaching codebase, and it makes the Strategy pattern concrete. On a real team I'd pick one as the default and write down when the other is allowed. "Whatever the author felt like that day" is how you end up with three persistence styles and no one who understands all of them.</p></div>
+
+<h2 id="qualifier">Step 6: switch the strategy with one word</h2>
+<p>Three beans now implement <code>CustomerDao</code>: <code>list</code>, <code>jdbc</code> and <code>jpa</code>. Change one word in <code>CustomerService</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (constructor; this qualifier is final)</figcaption>
+<pre><code class="language-java">    public CustomerService(@Qualifier("jdbc") CustomerDao customerDao,
+                           CustomerDTOMapper customerDTOMapper) {
+        this.customerDao = customerDao;
+        this.customerDTOMapper = customerDTOMapper;
+    }</code></pre></figure>
+<figure class="diagram"><svg viewBox="0 0 760 270" role="img" aria-label="CustomerService asks for the bean named jdbc. The jdbc DAO uses JdbcTemplate and CustomerRowMapper to run hand-written SQL on Postgres. The jpa DAO wraps CustomerRepository, which Hibernate implements, and is used by RandomCustomerSeeder via the repository. The list DAO still exists but nothing uses it.">
+  <defs>
+    <marker id="g06b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g06b-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="190" height="50" rx="8"/>
+  <text class="lbl" x="115" y="52" text-anchor="middle">CustomerService</text>
+  <text class="sm" x="115" y="69" text-anchor="middle">@Qualifier("jdbc")</text>
+  <rect class="box" x="20" y="180" width="190" height="50" rx="8"/>
+  <text class="lbl" x="115" y="202" text-anchor="middle">RandomCustomerSeeder</text>
+  <text class="sm" x="115" y="219" text-anchor="middle">CommandLineRunner</text>
+  <rect class="box hl" x="270" y="30" width="170" height="50" rx="8"/>
+  <text class="lbl" x="355" y="52" text-anchor="middle">"jdbc" DAO</text>
+  <text class="sm" x="355" y="69" text-anchor="middle">JdbcTemplate + RowMapper</text>
+  <rect class="box" x="270" y="105" width="170" height="50" rx="8"/>
+  <text class="lbl" x="355" y="127" text-anchor="middle">"jpa" DAO</text>
+  <text class="sm" x="355" y="144" text-anchor="middle">adapter over repository</text>
+  <rect class="box" x="270" y="180" width="170" height="50" rx="8"/>
+  <text class="lbl" x="355" y="202" text-anchor="middle">CustomerRepository</text>
+  <text class="sm" x="355" y="219" text-anchor="middle">Spring Data / Hibernate</text>
+  <rect class="box" x="270" y="240" width="170" height="26" rx="6" stroke-dasharray="5 4"/>
+  <text class="sm" x="355" y="258" text-anchor="middle">"list" DAO (unused now)</text>
+  <rect class="box sky" x="540" y="90" width="190" height="80" rx="10"/>
+  <text class="ttl" x="635" y="122" text-anchor="middle">Postgres 19</text>
+  <text class="sm" x="635" y="142" text-anchor="middle">customer table</text>
+  <path class="ln acc" d="M210 55H266" marker-end="url(#g06b-b)"/>
+  <path class="ln" d="M210 205H266" marker-end="url(#g06b-a)"/>
+  <path class="ln" d="M355 155V176" marker-end="url(#g06b-a)"/>
+  <path class="ln acc" d="M440 55L536 110" marker-end="url(#g06b-b)"/>
+  <path class="ln" d="M440 205L536 150" marker-end="url(#g06b-a)"/>
+  <text class="sm" x="490" y="70" text-anchor="middle">SQL</text>
+  <text class="sm" x="490" y="196" text-anchor="middle">JPQL to SQL</text>
+</svg><figcaption>After this chapter: the service's rules run on hand-written SQL, the seeder uses Spring Data, both against the same table.</figcaption></figure>
+<p>That's the payoff of Chapter 5's Strategy: the service, its rules and its 13 unit tests didn't change, and they don't even know the storage changed. (Leave out the qualifier and Spring fails at startup with a <code>NoUniqueBeanDefinitionException</code>: it found three candidates and refuses to guess. Good.)</p>
+
+<div class="quiz" data-answer="c"><p class="q">Why is <code>id</code> (a surrogate key) the primary key of <code>customer</code>, rather than <code>email</code>?</p><div class="opts"><button data-k="a" type="button">Because Postgres can't index text columns</button><button data-k="b" type="button">Because emails aren't unique in the real world</button><button data-k="c" type="button">Because our API lets customers change their email, and a primary key that changes must be updated everywhere it's referenced</button><button data-k="d" type="button">Because JPA requires numeric primary keys</button></div><p class="explain">Primary keys should be stable: other tables point at them. Email is a perfectly good candidate key (and deserves a <code>UNIQUE</code> constraint), but it changes, and it's personal data you don't want copied into every foreign key. Postgres indexes text just fine, and JPA supports any key type.</p></div>
+
+<h2 id="seeder">Step 7: RandomCustomerSeeder</h2>
+<p>A fresh database with zero rows makes for a confusing first <code>GET</code>. The repo seeds one random customer at startup:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/RandomCustomerSeeder.java (for now: Chapter 9 hashes the password with a PasswordEncoder)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import net.datafaker.Faker;
+import net.datafaker.providers.base.Name;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
+import org.springframework.stereotype.Component;
+
+import java.util.concurrent.ThreadLocalRandom;
+
+/**
+ * Inserts one random customer at startup so a fresh database is never empty.
+ * &lt;p&gt;
+ * This used to be a {@code @Bean CommandLineRunner} inside {@code Main}. That
+ * broke every slice test ({@code @WebMvcTest}, {@code @JsonTest}, ...), because
+ * {@code @SpringBootApplication}'s own {@code @Bean} methods are always loaded,
+ * and this one needs a CustomerRepository that slices don't create. As a
+ * {@code @Component} it is only picked up by component scanning, which slices filter.
+ */
+@Component
+@ConditionalOnBooleanProperty(name = "app.seed-random-customer", matchIfMissing = true)
+public class RandomCustomerSeeder implements CommandLineRunner {
+
+    private static final Logger log = LoggerFactory.getLogger(RandomCustomerSeeder.class);
+
+    private final CustomerRepository customerRepository;
+
+    public RandomCustomerSeeder(CustomerRepository customerRepository) {
+        this.customerRepository = customerRepository;
+    }
+
+    @Override
+    public void run(String... args) {
+        Name name = new Faker().name();
+        String firstName = name.firstName();
+        String lastName = name.lastName();
+        int age = ThreadLocalRandom.current().nextInt(16, 99);
+        Gender gender = age % 2 == 0 ? Gender.MALE : Gender.FEMALE;
+        String email = firstName.toLowerCase() + "." + lastName.toLowerCase() + "@amigoscode.com";
+        customerRepository.save(new Customer(
+                firstName + " " + lastName,
+                email,
+                "password", // plain text for now: Chapter 9 hashes it
+                age,
+                gender));
+        log.info("Seeded random customer {}", email);
+    }
+}</code></pre></figure>
+<ul>
+  <li><code>CommandLineRunner.run</code> is called once, after the application context is ready.</li>
+  <li><strong>Why a <code>@Component</code> and not a <code>@Bean</code> in <code>Main</code>?</strong> This is the gotcha from Chapter 4, and the Javadoc tells the story. Slices (<code>@WebMvcTest</code>) filter out component-scanned classes they don't need, but always process <code>@Bean</code> methods on the application class. A seeder bean in <code>Main</code> would demand a <code>CustomerRepository</code> inside the controller slice, and every slice test would fail.</li>
+  <li><code>@ConditionalOnBooleanProperty(name = "app.seed-random-customer", matchIfMissing = true)</code>: on by default, off with <code>app.seed-random-customer=false</code> (the e2e harness in Chapter 20 turns it off so its assertions see a predictable database).</li>
+  <li>Datafaker generates realistic names. The email is built from them, so two runs can collide (two "John Smith"s), and since there's no unique constraint, the database won't stop it. Another tiny argument for SQL 2.</li>
+</ul>
+
+<p>Start the app (compose database running) and try it. Real log and <code>curl</code> output from my run:</p>
+<figure class="code"><figcaption>Output (real)</figcaption>
+<pre><code class="language-bash">INFO  com.amigoscode.Main             : Started Main in 3.264 seconds (process running for 3.551)
+INFO  c.a.customer.RandomCustomerSeeder : Seeded random customer carleen.pouros@amigoscode.com
+
+$ curl -s localhost:18082/api/v1/customers
+[{"id":1,"name":"Carleen Pouros","email":"carleen.pouros@amigoscode.com","gender":"FEMALE","age":47}]
+$ curl -s -X POST localhost:18082/api/v1/customers -H 'Content-Type: application/json' \
+    -d '{"name":"Ada Lovelace","email":"ada@amigoscode.com","password":"password","age":36,"gender":"FEMALE"}' -w '%{http_code}\n'
+200
+$ (same POST again)
+{"path":"/api/v1/customers","message":"email already taken","statusCode":409,"localDateTime":"2026-12-14T21:41:31.850687"}
+$ curl -s -X PUT localhost:18082/api/v1/customers/2 -H 'Content-Type: application/json' -d '{"age":37}' -w '%{http_code}\n'
+200
+$ curl -s localhost:18082/api/v1/customers
+[{"id":1,"name":"Carleen Pouros",...,"age":47},{"id":2,"name":"Ada Lovelace","email":"ada@amigoscode.com","gender":"FEMALE","age":37}]</code></pre></figure>
+<p>Ada appears <em>once</em> after the update this time: the JDBC strategy's <code>UPDATE ... WHERE id = ?</code> doesn't have the list DAO's bug. Restart the app and she's still there. Persistence, finally.</p>
+
+<div class="exercise"><p class="t">SQL 5: a bad row the database let in</p><p>Insert a customer with gender <code>'ROBOT'</code> directly in <code>psql</code>, note its id, and call <code>GET /api/v1/customers/{that id}</code>. What happens, and why? Then add <code>CHECK</code> constraints for gender and age inside a transaction and see them reject the row. Clean up afterwards.</p>
+<details><summary>Hint</summary><p>Follow the row through <code>CustomerRowMapper</code>: what does <code>Gender.valueOf("ROBOT")</code> do? And which exception handler catches whatever it throws?</p></details>
+<details><summary>Solution</summary><pre><code class="language-sql">INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Robo', 'robo@amigoscode.com', 'password', 'ROBOT', 3)
+RETURNING id;          -- I got 1008</code></pre>
+<pre><code class="language-bash">$ curl -s localhost:18082/api/v1/customers/1008
+{"path":"/api/v1/customers/1008","message":"No enum constant com.amigoscode.customer.Gender.ROBOT","statusCode":500,"localDateTime":"2026-12-14T21:42:39.096894"}</code></pre>
+<pre><code class="language-sql">DELETE FROM customer WHERE gender = 'ROBOT';
+
+BEGIN;
+ALTER TABLE customer
+    ADD CONSTRAINT customer_gender_check CHECK (gender IN ('MALE', 'FEMALE')),
+    ADD CONSTRAINT customer_age_check CHECK (age BETWEEN 0 AND 150);
+INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Robo', 'robo@amigoscode.com', 'password', 'ROBOT', 3);
+ROLLBACK;</code></pre>
+<pre><code class="language-bash">BEGIN
+ALTER TABLE
+ERROR:  new row for relation "customer" violates check constraint "customer_gender_check"
+DETAIL:  Failing row contains (1006, Robo, robo@amigoscode.com, password, ROBOT, 3, null).
+ROLLBACK</code></pre><p>The API can never <em>write</em> a <code>ROBOT</code> (Jackson rejects unknown enum names), but the database accepts one from anywhere else, and from then on every read of that row is a 500: <code>Gender.valueOf</code> throws <code>IllegalArgumentException</code>, and the catch-all handler from Chapter 5 turns it into a server error. One bad row poisons an endpoint. A <code>CHECK</code> constraint keeps the database consistent with the Java enum. Also funny: <code>GET /api/v1/customers</code> (the list) didn't fail for me, because the robot was row 1008 and the DAO's <code>LIMIT 1000</code> without <code>ORDER BY</code> never reached it. Two lessons for the price of one.</p></details></div>
+
+<div class="exercise"><p class="t">SQL 6: sequences don't roll back</p><p>Look at the ids in the previous exercise: the robot I inserted for real got 1008, and the one in the rolled-back transaction shows <code>1006</code> in the error. Run <code>SELECT last_value FROM customer_id_seq;</code>. Why are there gaps in the ids, and should you care?</p>
+<details><summary>Hint</summary><p>What would it cost if <code>nextval</code> had to wait for the transaction that called it to commit or roll back?</p></details>
+<details><summary>Solution</summary><pre><code class="language-bash">customer=# SELECT last_value FROM customer_id_seq;
+ last_value
+------------
+       1006
+(1 row)</code></pre><p>(That was before my final robot insert, which took the next values.) Sequences are deliberately <em>not</em> transactional: <code>nextval</code> hands out a number immediately and never takes it back, even if the transaction rolls back or the insert fails. If sequences were transactional, every insert would have to wait for every other in-flight insert to finish, and concurrency would collapse. So: gaps are normal, ids are unique but not contiguous, and you should never use an id to count customers or assume "no gaps" (I've seen invoice-numbering bugs born from exactly that assumption). If you need gap-free numbers, that's a different, much slower design.</p></details></div>
+
+<h2 id="why-real-db">Why test against a real database, not H2</h2>
+<p>The DAO strategies are written. Now: how do we test them? Our service tests mock the DAO, which was right for testing rules, but now the DAO <em>is</em> the thing under test, and the only meaningful question about a DAO is "does it work against the database?". You can't answer that with a mock of <code>JdbcTemplate</code>; you'd just be checking that your SQL string equals your SQL string.</p>
+<p>The classic shortcut is an in-memory database like H2, in "Postgres compatibility mode". It's fast and needs no Docker. And it's a different database pretending to be ours. The features this repo will use are exactly the ones such emulation gets wrong or lacks: <code>JSONB</code> columns and a partial index in the outbox table (Chapter 17), <code>FOR UPDATE SKIP LOCKED</code> in the outbox relay, Postgres-specific error messages that Chapter 11's transaction tests assert on ("cannot execute INSERT in a read-only transaction"), and plain semantics like how <code>COALESCE</code>, <code>RETURNING</code> and sequences behave. A green test on H2 tells you the code works on H2.</p>
+
+<div class="callout theory"><p class="t">Theory: what Testcontainers does</p><p>Testcontainers is a library that talks to your Docker daemon from inside the test JVM. It starts a real container (here <code>postgres:19.0-alpine</code>, the same engine as compose and production), maps its port to a random free port on your machine (so parallel builds never collide), waits until the database is actually accepting connections, and hands you the JDBC URL. It also starts a tiny sidecar container called Ryuk that watches the JVM: when the JVM exits, even if it crashes, Ryuk removes the containers. No leftover databases eating your disk.</p></div>
+
+<figure class="diagram"><svg viewBox="0 0 760 280" role="img" aria-label="The test JVM loads SharedContainers once. It asks the Docker daemon to start postgres:19.0-alpine with its data directory on tmpfs, plus the Ryuk reaper. The container's port 5432 is mapped to a random host port. ServiceConnection hands URL, user and password to Spring's datasource for Spring tests; AbstractTestcontainers builds a JdbcTemplate for plain JDBC tests and runs Flyway. When the JVM exits, Ryuk removes the container.">
+  <defs>
+    <marker id="g06c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g06c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="330" height="240" rx="10"/>
+  <text class="ttl" x="185" y="44" text-anchor="middle">test JVM (mvn test)</text>
+  <rect class="box hl" x="40" y="60" width="290" height="44" rx="8"/>
+  <text class="lbl" x="185" y="80" text-anchor="middle">SharedContainers.POSTGRES</text>
+  <text class="sm" x="185" y="96" text-anchor="middle">static: started once per JVM</text>
+  <rect class="box sky" x="40" y="124" width="135" height="56" rx="8"/>
+  <text class="lbl" x="107" y="146" text-anchor="middle">@ServiceConnection</text>
+  <text class="sm" x="107" y="164" text-anchor="middle">Spring tests</text>
+  <rect class="box sky" x="195" y="124" width="135" height="56" rx="8"/>
+  <text class="lbl" x="262" y="146" text-anchor="middle">getJdbcTemplate()</text>
+  <text class="sm" x="262" y="164" text-anchor="middle">plain JDBC tests</text>
+  <text class="sm" x="185" y="210" text-anchor="middle">Flyway migrates the container</text>
+  <text class="sm" x="185" y="228" text-anchor="middle">before the first test</text>
+  <rect class="box" x="430" y="20" width="310" height="240" rx="10"/>
+  <text class="ttl" x="585" y="44" text-anchor="middle">Docker</text>
+  <rect class="box hl" x="450" y="60" width="270" height="70" rx="8"/>
+  <text class="lbl" x="585" y="82" text-anchor="middle">postgres:19.0-alpine</text>
+  <text class="sm" x="585" y="100" text-anchor="middle">5432 mapped to a random port</text>
+  <text class="sm acc" x="585" y="118" text-anchor="middle">/var/lib/postgresql on tmpfs (RAM)</text>
+  <rect class="box" x="450" y="160" width="270" height="56" rx="8"/>
+  <text class="lbl" x="585" y="182" text-anchor="middle">testcontainers/ryuk</text>
+  <text class="sm" x="585" y="200" text-anchor="middle">removes containers when the JVM exits</text>
+  <path class="ln acc" d="M330 82H446" marker-end="url(#g06c-b)"/>
+  <text class="sm" x="388" y="74" text-anchor="middle">start</text>
+  <path class="ln" d="M446 110L334 150" marker-end="url(#g06c-a)"/>
+  <text class="sm" x="388" y="146" text-anchor="middle">JDBC URL</text>
+  <path class="ln dash" d="M350 190H446" marker-end="url(#g06c-a)"/>
+  <text class="sm" x="398" y="184" text-anchor="middle">watched</text>
+</svg><figcaption>One Postgres per test run, in RAM, wired into both Spring tests and plain JDBC tests, cleaned up automatically.</figcaption></figure>
+
+<h3>Integration vs unit: the trade-off, made explicit</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>Unit test (mock the DAO)</th><th>Integration test (real Postgres)</th></tr></thead>
+<tbody>
+<tr><td>Speed</td><td>Microseconds per test</td><td>Seconds to start the container once, then milliseconds per test</td></tr>
+<tr><td>Needs</td><td>A JVM</td><td>A JVM and Docker (with free disk)</td></tr>
+<tr><td>Catches</td><td>Logic errors in rules and branching</td><td>Wrong SQL, wrong column names, type mismatches, constraint violations, mapping bugs, migration errors</td></tr>
+<tr><td>Can't catch</td><td>Anything about the database</td><td>Which business rule should apply (too slow to test every branch this way)</td></tr>
+<tr><td>Failure tells you</td><td>Exactly which rule broke</td><td>Something between your code and the database broke</td></tr>
+<tr><td>Our examples</td><td><code>CustomerServiceTest</code>, <code>CustomerRowMapperTest</code>, <code>CustomerJPADataAccessServiceTest</code></td><td><code>CustomerJDBCDataAccessServiceTest</code>, <code>CustomerRepositoryTest</code>, <code>TestcontainersTest</code></td></tr>
+</tbody></table></div>
+<div class="bars">
+  <div class="row"><span>Unit (service)</span><div class="track"><div class="fill" style="width:12%">0.2 s for 13</div></div></div>
+  <div class="row"><span>JDBC on Postgres</span><div class="track"><div class="fill acc" style="width:20%">0.5 s for 14 (container already up)</div></div></div>
+  <div class="row"><span>Container start</span><div class="track"><div class="fill acc" style="width:55%">~3 s, once per run</div></div></div>
+  <div class="row"><span>@DataJpaTest</span><div class="track"><div class="fill acc" style="width:65%">~5 s (JPA context)</div></div></div>
+</div>
+<p>Those are real timings from the checkpoint run below. The surprise for most people: once the container is up, integration tests against Postgres are almost as fast as unit tests. The cost is the one-time start and the Docker dependency. That's why the repo starts the container <em>once</em>.</p>
+<div class="callout senior"><p class="t">Senior's note: test each thing at the cheapest level that can see it</p><p>The rule "duplicate email is rejected" is tested 3 times in this repo, at 3 levels, and that's not redundancy. The unit test proves the service's logic in a millisecond. The slice test proves it becomes a 409. The integration test (Chapter 9's <code>CustomerIT</code>) proves the whole path works with a real database. What I don't do is test every branch of the service against Postgres: that's slow and the failures are vague. Logic goes down the pyramid, wiring goes up.</p></div>
+
+<h2 id="shared-containers">Step 8: SharedContainers, on tmpfs</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java (for now: Postgres only; Chapter 17 adds Kafka and starts both in parallel)</figcaption>
+<pre><code class="language-java">package com.amigoscode.testsupport;
+
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.util.Map;
+
+/**
+ * "Singleton containers" pattern: one Postgres for the WHOLE test JVM, started
+ * once on first use and stopped by Testcontainers' Ryuk sidecar when the JVM
+ * exits. Much faster than @Testcontainers/@Container, which starts and stops
+ * containers for every test class.
+ * For now: Postgres only. Chapter 17 adds Kafka next to it.
+ */
+public final class SharedContainers {
+
+    // Testcontainers 2.x: package org.testcontainers.postgresql, no more generic self-type
+    public static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer("postgres:19.0-alpine")
+                    .withDatabaseName("amigoscode-test")
+                    .withUsername("amigoscode")
+                    .withPassword("password")
+                    // tmpfs: the data directory lives in RAM. Faster, and nothing is written to Docker's disk.
+                    // Since Postgres 18 the image keeps data under /var/lib/postgresql/&lt;major&gt;/docker.
+                    .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+    static {
+        POSTGRES.start();
+    }
+
+    private SharedContainers() {
+    }
+}</code></pre></figure>
+<ul>
+  <li><strong>Singleton containers.</strong> The container is a <code>static final</code> field started in a <code>static</code> block, so it starts the first time any test touches the class and lives until the JVM exits. The alternative, <code>@Testcontainers</code> + <code>@Container</code> on each test class, starts and stops a database per class. With five database test classes, that's five Postgres boots instead of one.</li>
+  <li><code>PostgreSQLContainer</code> lives in <code>org.testcontainers.postgresql</code> in Testcontainers 2, and lost its self-referencing generic (Boot 3 code says <code>PostgreSQLContainer&lt;?&gt;</code>).</li>
+  <li><code>"postgres:19.0-alpine"</code>: the same version as compose. Pinned, so your tests can't change behaviour on a random Tuesday when a new image is published.</li>
+</ul>
+
+<h3>The disk-full lesson: why tmpfs</h3>
+<p>Remember the <code>No space left on device</code> from the compose step? This repo hit the same wall in its test suite during the Boot 4 upgrade: Testcontainers failed with <code>initdb: could not create directory ... No space left on device</code>, because Docker Desktop's VM disk was at 100%. Every test run created a fresh Postgres data directory (tens of megabytes of files) on that disk, and the Kafka container added its log directories.</p>
+<p>The fix is one line: <code>.withTmpFs(Map.of("/var/lib/postgresql", "rw"))</code>. <strong>tmpfs</strong> is a filesystem that lives in RAM. The container's data directory is mounted there, so Postgres never writes to Docker's disk at all. It's also faster (no disk I/O for <code>initdb</code> or for every commit), and losing the data at the end is exactly what you want from a test database. It even fits the Postgres 18+ layout: mount the parent <code>/var/lib/postgresql</code> and the <code>19/docker</code> directory gets created inside the tmpfs.</p>
+<p>This chapter's checkpoint ran on the very machine where the compose volume failed to initialise. The Testcontainers database, on tmpfs, started fine.</p>
+<div class="callout warn"><p class="t">Gotcha: tmpfs is RAM</p><p>A test database with a few thousand rows uses a few dozen megabytes, no problem. If you load millions of rows in a test, that's memory inside Docker's VM. And never use tmpfs for anything you want to keep: that's what compose's named volume is for.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Want the container to survive between test runs (saving the start time while you iterate)? Put <code>testcontainers.reuse.enable=true</code> in <code>~/.testcontainers.properties</code> and add <code>.withReuse(true)</code> to the container. The final <code>SharedContainers</code> mentions this in its Javadoc. It's a local-only convenience: leave it off in CI, and remember that a reused database keeps its data between runs, so your tests must not assume an empty table (ours don't, see below).</p></div>
+
+<h2 id="service-connection">Step 9: @ServiceConnection and the test base class</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractTestcontainers.java (final: this matches the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import com.amigoscode.testsupport.SharedContainers;
+import net.datafaker.Faker;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.springframework.boot.jdbc.DataSourceBuilder;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import javax.sql.DataSource;
+
+/**
+ * Base class for persistence tests that only need PostgreSQL.
+ * &lt;ul&gt;
+ *   &lt;li&gt;Plain (non-Spring) tests use {@link #getJdbcTemplate()}.&lt;/li&gt;
+ *   &lt;li&gt;Spring slice tests such as {@code @DataJpaTest} get their DataSource from
+ *       {@code @ServiceConnection}: no more {@code @DynamicPropertySource}
+ *       boilerplate for url/username/password.&lt;/li&gt;
+ * &lt;/ul&gt;
+ */
+public abstract class AbstractTestcontainers {
+
+    @ServiceConnection
+    protected static final PostgreSQLContainer postgreSQLContainer = SharedContainers.POSTGRES;
+
+    protected static final Faker FAKER = new Faker();
+
+    private static DataSource dataSource;
+
+    @BeforeAll
+    static void beforeAll() {
+        // Spring tests run Flyway themselves; plain JDBC tests need it here.
+        // Flyway is idempotent, so running it again is harmless.
+        Flyway.configure()
+                .dataSource(postgreSQLContainer.getJdbcUrl(),
+                        postgreSQLContainer.getUsername(),
+                        postgreSQLContainer.getPassword())
+                .load()
+                .migrate();
+    }
+
+    private static synchronized DataSource getDataSource() {
+        if (dataSource == null) {
+            dataSource = DataSourceBuilder.create()
+                    .driverClassName(postgreSQLContainer.getDriverClassName())
+                    .url(postgreSQLContainer.getJdbcUrl())
+                    .username(postgreSQLContainer.getUsername())
+                    .password(postgreSQLContainer.getPassword())
+                    .build();
+        }
+        return dataSource;
+    }
+
+    protected static JdbcTemplate getJdbcTemplate() {
+        return new JdbcTemplate(getDataSource());
+    }
+}</code></pre></figure>
+<p>This base class serves two kinds of tests:</p>
+<ul>
+  <li><strong>Spring tests</strong> (like <code>@DataJpaTest</code>) see the <code>@ServiceConnection</code> field. Spring Boot recognises a <code>PostgreSQLContainer</code> and creates connection details from it, so <code>spring.datasource.url</code>, <code>username</code> and <code>password</code> point at the container instead of <code>localhost:5332</code>. Before Boot 3.1 you wrote this by hand:
+<pre><code class="language-java">// the old way, which @ServiceConnection replaces
+@DynamicPropertySource
+static void registerDataSourceProperties(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", postgreSQLContainer::getJdbcUrl);
+    registry.add("spring.datasource.username", postgreSQLContainer::getUsername);
+    registry.add("spring.datasource.password", postgreSQLContainer::getPassword);
+}</code></pre></li>
+  <li><strong>Plain JDBC tests</strong> (no Spring context at all) call <code>getJdbcTemplate()</code>. Since no Spring Boot runs, nobody runs Flyway for them, so <code>@BeforeAll</code> migrates the container. Flyway is idempotent: the second test class finds the history table up to date and does nothing.</li>
+</ul>
+<p>And the smallest possible proof that the plumbing works:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/TestcontainersTest.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+public class TestcontainersTest extends AbstractTestcontainers {
+
+    @Test
+    void canStartPostgresDB() {
+        assertThat(postgreSQLContainer.isRunning()).isTrue();
+        assertThat(postgreSQLContainer.isCreated()).isTrue();
+    }
+
+}</code></pre></figure>
+<p>Kind: a <strong>smoke test</strong> for test infrastructure. When it fails, everything else database-related fails too, and this one's name tells you the real reason ("Docker isn't running") instead of fifty confusing errors.</p>
+
+<h2 id="jdbc-tests">Step 10: testing the JDBC DAO against real Postgres</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (for now, excerpt: 4 of 14 tests; Ch 10 adds canUpdateProfileImageId, Ch 11 the two version tests)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.AbstractTestcontainers;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
+
+    private CustomerJDBCDataAccessService underTest;
+    private final CustomerRowMapper customerRowMapper = new CustomerRowMapper();
+
+    @BeforeEach
+    void setUp() {
+        underTest = new CustomerJDBCDataAccessService(
+                getJdbcTemplate(),
+                customerRowMapper
+        );
+    }
+
+    @Test
+    void selectCustomerById() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(
+                FAKER.name().fullName(),
+                email,
+                "password", 20,
+                Gender.MALE);
+
+        underTest.insertCustomer(customer);
+
+        int id = underTest.selectAllCustomers()
+                .stream()
+                .filter(c -&gt; c.getEmail().equals(email))
+                .map(Customer::getId)
+                .findFirst()
+                .orElseThrow();
+
+        // When
+        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
+
+        // Then
+        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
+            assertThat(c.getId()).isEqualTo(id);
+            assertThat(c.getName()).isEqualTo(customer.getName());
+            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
+            assertThat(c.getAge()).isEqualTo(customer.getAge());
+        });
+    }
+
+    @Test
+    void willReturnEmptyWhenSelectCustomerById() {
+        // Given
+        int id = 0;
+
+        // When
+        var actual = underTest.selectCustomerById(id);
+
+        // Then
+        assertThat(actual).isEmpty();
+    }
+
+    @Test
+    void updateCustomerName() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(
+                FAKER.name().fullName(),
+                email,
+                "password", 20,
+                Gender.MALE);
+
+        underTest.insertCustomer(customer);
+
+        int id = underTest.selectAllCustomers()
+                .stream()
+                .filter(c -&gt; c.getEmail().equals(email))
+                .map(Customer::getId)
+                .findFirst()
+                .orElseThrow();
+
+        var newName = "foo";
+
+        // When age is name
+        Customer update = new Customer();
+        update.setId(id);
+        update.setName(newName);
+
+        underTest.updateCustomer(update);
+
+        // Then
+        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
+
+        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
+            assertThat(c.getId()).isEqualTo(id);
+            assertThat(c.getName()).isEqualTo(newName); // change
+            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
+            assertThat(c.getAge()).isEqualTo(customer.getAge());
+        });
+    }
+
+    @Test
+    void insertCustomerReturnsGeneratedId() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(FAKER.name().fullName(), email, "password", 20, Gender.MALE);
+
+        // When
+        Integer id = underTest.insertCustomer(customer);
+
+        // Then
+        assertThat(id).isNotNull();
+        assertThat(underTest.selectCustomerById(id))
+                .hasValueSatisfying(c -&gt; assertThat(c.getEmail()).isEqualTo(email));
+    }
+
+    // selectAllCustomers, existsPersonWithEmail(+ReturnsFalse...), existsCustomerWithId,
+    // existsPersonWithIdWillReturnFalseWhenIdNotPresent, deleteCustomerById,
+    // updateCustomerEmail, updateCustomerAge, willUpdateAllPropertiesCustomer,
+    // willNotUpdateWhenNothingToUpdate ... (same pattern)
+}</code></pre></figure>
+<p>Kind: <strong>integration test</strong>, the narrow kind: one class (the DAO) plus one real external system (Postgres). No Spring context: the test builds the DAO with <code>new</code>, giving it a real <code>JdbcTemplate</code> and a real <code>RowMapper</code>. What it proves that nothing cheaper can: the SQL is valid Postgres, the column names match, <code>RETURNING id</code> works, <code>COALESCE</code> keeps the fields we didn't send, and the row mapper reads what the insert wrote.</p>
+<h3>Isolation without cleanup</h3>
+<p>All test classes share one database, and these tests never delete anything. How don't they trip over each other? <strong>Unique data.</strong> Every email is <code>FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID()</code>, so each test finds <em>its own</em> rows by email, regardless of what else is in the table. Assertions are about "my row", never "the table has exactly 3 rows". The three classic strategies, for comparison:</p>
+<ul>
+  <li><strong>Unique data per test</strong> (this class): no cleanup, works with parallel tests and with reused containers. Costs a little care in every assertion.</li>
+  <li><strong>Transaction rollback per test</strong> (<code>@DataJpaTest</code> does this, next step): each test runs in a transaction that's rolled back. Clean, but the code under test can't commit, so it can't test commit behaviour.</li>
+  <li><strong>Truncate before each test</strong>: simple to reason about, but serialises tests and is slow on big schemas.</li>
+</ul>
+<p>Note <code>willReturnEmptyWhenSelectCustomerById</code> uses id <code>0</code>: <code>BIGSERIAL</code> starts at 1, so 0 can never exist. Choose "impossible" values on purpose, not "probably unused" ones like 999.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> in <code>CustomerJDBCDataAccessServiceTest</code> runs the file; the first run takes a few seconds longer while Testcontainers starts Postgres</li>
+  <li>While it's running, open a split terminal (<kbd>Space</kbd><kbd>-</kbd>, then <code>:term</code>) and run <code>docker ps</code>: you'll see <code>postgres:19.0-alpine</code> and <code>testcontainers/ryuk</code> appear and disappear</li>
+  <li>Debug a failing DAO test: <kbd>Space</kbd><kbd>d</kbd><kbd>b</kbd> sets a breakpoint on the <code>jdbcTemplate.update</code> line, then run the test in debug mode and step with <kbd>Space</kbd><kbd>d</kbd><kbd>o</kbd> (needs <code>dap.core</code>)</li>
+</ul></div>
+
+<h2 id="jpa-tests">Step 11: @DataJpaTest, and two small unit tests</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerRepositoryTest.java (for now, excerpt: 2 of 4 tests; Ch 9 imports TestConfig, Ch 10 adds canUpdateProfileImageId, Ch 11 jpaVersionAttributeDetectsConcurrentUpdates)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.AbstractTestcontainers;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@DataJpaTest
+@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+class CustomerRepositoryTest extends AbstractTestcontainers {
+
+    @Autowired
+    private CustomerRepository underTest;
+
+    @BeforeEach
+    void setUp() {
+        underTest.deleteAll();
+    }
+
+    @Test
+    void existsCustomerByEmail() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(
+                FAKER.name().fullName(),
+                email,
+                "password",
+                20,
+                Gender.MALE);
+
+        underTest.save(customer);
+
+        // When
+        var actual = underTest.existsCustomerByEmail(email);
+
+        // Then
+        assertThat(actual).isTrue();
+    }
+
+    @Test
+    void existsCustomerByIdFailsWhenIdNotPresent() {
+        // Given
+        int id = -1;
+
+        // When
+        var actual = underTest.existsCustomerById(id);
+
+        // Then
+        assertThat(actual).isFalse();
+    }
+
+    // existsCustomerByEmailFailsWhenEmailNotPresent, existsCustomerById ... (same pattern)
+}</code></pre></figure>
+<p>Kind: <strong>slice test with a real database</strong>, which makes it an integration test of the persistence layer. Dissected:</p>
+<ul>
+  <li><code>@DataJpaTest</code> (Boot 4 package: <code>org.springframework.boot.data.jpa.test.autoconfigure</code>, from <code>spring-boot-starter-data-jpa-test</code>) loads only JPA: entities, repositories, the <code>EntityManager</code>, a datasource, and Flyway. No web layer, no services. And it wraps <strong>each test in a transaction that's rolled back</strong> at the end.</li>
+  <li><code>@AutoConfigureTestDatabase(replace = NONE)</code>: by default, <code>@DataJpaTest</code> <em>replaces</em> your datasource with an embedded in-memory database. We have none on the classpath, and we don't want one: <code>NONE</code> says "use the datasource I configured", which <code>@ServiceConnection</code> points at the container. Forget this line and the test fails looking for an embedded database. (Boot 4 package: <code>org.springframework.boot.jdbc.test.autoconfigure</code>.)</li>
+  <li><code>extends AbstractTestcontainers</code>: gives us the <code>@ServiceConnection</code> container and <code>FAKER</code>.</li>
+  <li><code>underTest.deleteAll()</code> in <code>setUp</code>: inside the test's transaction, so it's rolled back too. It hides rows other test classes committed, for this test only.</li>
+</ul>
+<p>What it proves that a mock can't: the derived queries <code>existsCustomerByEmail</code> and <code>existsCustomerById</code> parse, generate valid SQL, and return the right answer; the entity mapping (sequence, enum as string, column names) works against the Flyway schema. Hibernate's <code>validate</code> runs at context start here, so a mapping that doesn't match the migrations fails this test.</p>
+
+<p>Two more small tests complete the picture, both <strong>unit tests</strong>, no Docker:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerRowMapperTest.java (for now: Chapter 11 adds the version column)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.junit.jupiter.api.Test;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class CustomerRowMapperTest {
+
+    @Test
+    void mapRow() throws SQLException {
+        // Given
+        CustomerRowMapper customerRowMapper = new CustomerRowMapper();
+
+        ResultSet resultSet = mock(ResultSet.class);
+        when(resultSet.getInt("id")).thenReturn(1);
+        when(resultSet.getInt("age")).thenReturn(19);
+        when(resultSet.getString("name")).thenReturn("Jamila");
+        when(resultSet.getString("email")).thenReturn("jamila@gmail.com");
+        when(resultSet.getString("gender")).thenReturn("FEMALE");
+        when(resultSet.getString("password")).thenReturn("password");
+        when(resultSet.getString("profile_image_id")).thenReturn("22222");
+
+
+        // When
+        Customer actual = customerRowMapper.mapRow(resultSet, 1);
+
+        // Then
+        Customer expected = new Customer(
+                1,
+                "Jamila",
+                "jamila@gmail.com",
+                "password",
+                19,
+                Gender.FEMALE,
+                "22222"
+        );
+        assertThat(actual).isEqualTo(expected);
+    }
+}</code></pre></figure>
+<p>Here a mocked <code>ResultSet</code> (with <code>mock(...)</code>, the programmatic form of <code>@Mock</code>) is acceptable: the mapper's only job is "read these columns into those fields", and the mock lists the column names explicitly. It's a cheap regression net for the mapping; the JDBC integration tests already prove the names match the real table.</p>
+<p><code>CustomerJPADataAccessServiceTest</code> (7 tests today, 8 after Chapter 10) does the same for the JPA adapter: it mocks <code>CustomerRepository</code> and verifies each DAO method delegates correctly, e.g. that <code>selectAllCustomers</code> asks for <code>Pageable.ofSize(1000)</code>, captured with an <code>ArgumentCaptor</code>. It uses <code>MockitoAnnotations.openMocks(this)</code> in <code>@BeforeEach</code> (and closes it in <code>@AfterEach</code>) instead of <code>@ExtendWith(MockitoExtension.class)</code>: the older, manual way to initialise <code>@Mock</code> fields. Same result, minus strict-stubs checking. You'll meet both styles in real codebases.</p>
+
+<div class="quiz" data-answer="b"><p class="q">What does <code>@AutoConfigureTestDatabase(replace = Replace.NONE)</code> do in <code>CustomerRepositoryTest</code>?</p><div class="opts"><button data-k="a" type="button">It stops <code>@DataJpaTest</code> from rolling back each test</button><button data-k="b" type="button">It keeps the configured datasource (our Testcontainers Postgres) instead of swapping in an embedded in-memory database</button><button data-k="c" type="button">It disables Flyway for the test</button><button data-k="d" type="button">It starts the Postgres container</button></div><p class="explain">By default <code>@DataJpaTest</code> replaces any datasource with an embedded one (H2, HSQLDB, Derby). <code>NONE</code> turns that off, so the <code>@ServiceConnection</code> container is used. Rollback is unaffected (that's <code>@Transactional</code>, which <code>@DataJpaTest</code> includes), Flyway still runs, and the container is started by <code>SharedContainers</code>.</p></div>
+
+<div class="quiz" data-answer="d"><p class="q">The repo's <code>SharedContainers</code> mounts the Postgres data directory on tmpfs. Which of these is NOT a reason?</p><div class="opts"><button data-k="a" type="button">Nothing is written to Docker Desktop's virtual disk, which had filled up and broken <code>initdb</code></button><button data-k="b" type="button">It's faster: no disk I/O for initialisation and commits</button><button data-k="c" type="button">Test data should disappear when the container does</button><button data-k="d" type="button">tmpfs makes Postgres enforce constraints more strictly</button></div><p class="explain">tmpfs changes where bytes live (RAM instead of disk), not how Postgres behaves. The first three are exactly why the repo uses it: the disk-full failure, speed, and throwaway data.</p></div>
+
+<h2 id="surefire-failsafe">Step 12: make room for slow tests (surefire vs failsafe)</h2>
+<p>Everything we have runs in the <code>test</code> phase under Surefire, and that's right: even the Testcontainers tests take half a second once the container is up. But from Chapter 9 on we'll write a few <em>full-application</em> tests that boot the whole app on a random port and drive it over HTTP, and the repo runs those in a separate phase with the <strong>Failsafe</strong> plugin. Let's put the split in place now, while it's the only thing changing. Replace the Surefire block in the pom and add Failsafe next to it:</p>
+<figure class="code"><figcaption>backend/pom.xml (build plugins: these two blocks now match the final pom)</figcaption>
+<pre><code class="language-xml">&lt;plugin&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+        &lt;excludes&gt;
+            &lt;exclude&gt;**/*IntegrationTest.java&lt;/exclude&gt;
+            &lt;exclude&gt;**/*IT.java&lt;/exclude&gt;
+        &lt;/excludes&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;
+&lt;plugin&gt;
+    &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+    &lt;artifactId&gt;maven-failsafe-plugin&lt;/artifactId&gt;
+    &lt;configuration&gt;
+        &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+        &lt;classesDirectory&gt;${project.build.outputDirectory}&lt;/classesDirectory&gt;
+        &lt;includes&gt;
+            &lt;include&gt;**/*IntegrationTest.java&lt;/include&gt;
+            &lt;include&gt;**/*IT.java&lt;/include&gt;
+        &lt;/includes&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;</code></pre></figure>
+<ul>
+  <li><strong>The naming convention is the switch.</strong> Classes ending in <code>Test</code> run under Surefire in <code>mvn test</code>; classes ending in <code>IT</code> (or <code>IntegrationTest</code>) run under Failsafe in the <code>integration-test</code> phase, which <code>mvn verify</code> includes and <code>mvn test</code> doesn't. So <code>mvn test</code> stays the quick loop, and CI's <code>mvn verify</code> runs everything.</li>
+  <li><strong>Why two plugins?</strong> Surefire stops the build the moment a test fails. Failsafe ("fail safely") runs <code>integration-test</code>, lets <code>post-integration-test</code> clean up (useful when something was started for the tests), and only fails the build in its <code>verify</code> goal. Boot's parent pom already binds those Failsafe goals; we only configure them.</li>
+  <li><strong>Same <code>argLine</code></strong>: integration tests also use Mockito (Chapter 11 spies on a bean) and also feed JaCoCo, which merges both phases into one report.</li>
+  <li><code>classesDirectory</code> points Failsafe at the plain compiled classes rather than the repackaged Boot jar that <code>package</code> produces, so tests see your classes the normal way.</li>
+</ul>
+<p>Run <code>mvn -B -ntp verify</code> and you'll see the new phase run with nothing to do yet, which is exactly right:</p>
+<figure class="code"><figcaption>Output (real, excerpt)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 49, Failures: 0, Errors: 0, Skipped: 0
+[INFO] --- failsafe:3.6.1:integration-test (default) @ amigoscode-api ---
+[INFO] --- failsafe:3.6.1:verify (default) @ amigoscode-api ---
+[INFO] No tests to run.
+[INFO] --- jacoco:0.8.16:report (report) @ amigoscode-api ---
+[INFO] BUILD SUCCESS</code></pre></figure>
+<p>In Chapter 9, <code>AuthenticationIT</code> and <code>CustomerIT</code> land in this phase, on top of a full-application base class (<code>AbstractIntegrationTest</code>) that reuses this chapter's <code>SharedContainers</code>.</p>
+
+<h2 id="checkpoint">Checkpoint: 49 tests, 23 of them on real Postgres</h2>
+<div class="checkpoint"><p class="t">Checkpoint: run everything</p><p>Docker must be running. No compose database needed: tests bring their own.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp verify</code></pre></figure>
+<figure class="code"><figcaption>Expected (real run, excerpt)</figcaption>
+<pre><code class="language-bash">Successfully applied 2 migrations to schema "public", now at version v2 (execution time 00:00.029s)
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.909 s -- in com.amigoscode.TestcontainersTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.PingPongControllerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.PingPongControllerWebTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerControllerTest
+[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerServiceTest
+[INFO] Tests run: 14, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.491 s -- in com.amigoscode.customer.CustomerJDBCDataAccessServiceTest
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerJPADataAccessServiceTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerRowMapperTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 5.059 s -- in com.amigoscode.customer.CustomerRepositoryTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.architecture.ArchitectureTest
+[INFO] Tests run: 49, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+[INFO] Total time:  25.005 s</code></pre></figure>
+<p>Notice the first test pays ~5 s (container start plus Flyway), after which 14 JDBC tests on a real database take half a second. 23 tests touch Postgres: <code>TestcontainersTest</code> 1, JDBC 14, repository 4, and the rest are unit and slice tests.</p>
+<p>In the finished repo, the three Docker-backed classes from this chapter, run together, report <code>TestcontainersTest</code> 1, <code>CustomerJDBCDataAccessServiceTest</code> 17, <code>CustomerRepositoryTest</code> 6 (24 tests, all green; I ran them). The extra ones are <code>canUpdateProfileImageId</code> in both classes (Ch 10), and <code>updateIncrementsVersion</code>, <code>updateWithStaleVersionThrowsOptimisticLockingFailure</code> and <code>jpaVersionAttributeDetectsConcurrentUpdates</code> (Ch 11). In that run Testcontainers also starts Kafka next to Postgres and Flyway applies 7 migrations instead of 2; the log lines look like this:</p>
+<figure class="code"><figcaption>Output (real, finished repo)</figcaption>
+<pre><code class="language-bash">INFO tc.postgres:19.0-alpine -- Creating container for image: postgres:19.0-alpine
+INFO tc.testcontainers/ryuk:0.14.0 -- Container testcontainers/ryuk:0.14.0 started in PT0.64687S
+INFO tc.postgres:19.0-alpine -- Container postgres:19.0-alpine started in PT2.897279S
+INFO tc.postgres:19.0-alpine -- Container is started (JDBC URL: jdbc:postgresql://localhost:64896/amigoscode-test?loggerLevel=OFF)
+INFO o.f.core.internal.command.DbMigrate -- Successfully applied 7 migrations to schema "public", now at version v7 (execution time 00:00.082s)</code></pre></figure>
+<p>See the random port (<code>64896</code>) and Ryuk starting first. And CI? The Chapter 4 workflow already runs <code>mvn -B verify</code> on <code>ubuntu-latest</code>, which has Docker, so these tests run there unchanged. That's why the final workflow has no Postgres service container.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: what "it works on my machine" means now</p><p>Before this chapter, "the tests pass" meant "the logic is right, assuming the storage works". Now it means "the SQL runs on Postgres 19, the migrations apply from zero, Hibernate agrees with the schema, and the DAO reads what it writes". That's a much bigger claim, and we got it for about five seconds of build time. When a teammate says integration tests are too slow, ask them to time a run like this one. Usually the slow part isn't the database; it's starting too many Spring contexts. Chapter 9 shows how the repo keeps that number at two.</p></div>
+
+<h2 id="mission">Mission: write a characterisation test</h2>
+<div class="mission"><p class="t">Pin down today's behaviour: the database accepts duplicate emails</p><p>A <strong>characterisation test</strong> documents what code <em>actually does</em> today, before anyone changes it, so the change is deliberate and visible. Write one against real Postgres, using the JDBC DAO, that proves two customers with the same email can both be inserted. If someone later adds the <code>UNIQUE</code> constraint (as SQL 2 and 4 suggest), this test turns red, and that's the moment to replace it with one that expects <code>DataIntegrityViolationException</code>.</p>
+<details><summary>Hint 1</summary><p>Extend <code>AbstractTestcontainers</code> and build the DAO like <code>CustomerJDBCDataAccessServiceTest</code> does. Use a UUID in the email so the test is isolated from other tests' data.</p></details>
+<details><summary>Hint 2</summary><p>Assert two things: the two returned ids differ, and <code>SELECT count(*) FROM customer WHERE email = ?</code> (via <code>getJdbcTemplate().queryForObject(...)</code>) is 2.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.AbstractTestcontainers;
+import org.junit.jupiter.api.Test;
+
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Characterization test: documents what the schema does TODAY.
+ * V1 has no UNIQUE constraint on email, so the database accepts duplicates;
+ * only CustomerService's existsCustomerWithEmail check stops them.
+ */
+class CustomerEmailUniquenessCharacterizationTest extends AbstractTestcontainers {
+
+    private final CustomerJDBCDataAccessService underTest =
+            new CustomerJDBCDataAccessService(getJdbcTemplate(), new CustomerRowMapper());
+
+    @Test
+    void theDatabaseAcceptsTheSameEmailTwice() {
+        // Given
+        String email = "twin-" + UUID.randomUUID() + "@amigoscode.com";
+
+        // When
+        Integer first = underTest.insertCustomer(new Customer("Twin A", email, "password", 30, Gender.FEMALE));
+        Integer second = underTest.insertCustomer(new Customer("Twin B", email, "password", 30, Gender.FEMALE));
+
+        // Then
+        assertThat(first).isNotEqualTo(second);
+        Integer rows = getJdbcTemplate().queryForObject(
+                "SELECT count(*) FROM customer WHERE email = ?", Integer.class, email);
+        assertThat(rows).isEqualTo(2);
+    }
+}</code></pre>
+<p>I ran it against this chapter's code: <code>Tests run: 1, Failures: 0</code>, 0.09 s with the container already up. Kind: integration test (DAO plus real Postgres). The name says what's true, not what's desirable, and the Javadoc says why. This is practice, not part of the final repo; but on a real team, a test like this next to a "we know about this" ticket is how you stop a known gap from being forgotten.</p></details></div>
+
+<h2 id="file-states">Where every file stands</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>File</th><th>State after this chapter</th></tr></thead>
+<tbody>
+<tr><td><code>docker-compose.yml</code></td><td>Interim: api (Ch 12), React app (Ch 14), Kafka and Kafka UI (Ch 17), notification service (Ch 18), pgvector image and the assistant (Ch 22), the Rust services (Ch 23)</td></tr>
+<tr><td><code>docker/postgres/init.sql</code></td><td>Interim: <code>notification</code> database in Ch 18, <code>assistant</code> in Ch 22 (final)</td></tr>
+<tr><td><code>backend/pom.xml</code></td><td>Interim (see Chapter 4's table); the surefire and failsafe blocks are final</td></tr>
+<tr><td><code>backend/src/main/resources/application.yml</code></td><td>Interim; the <code>datasource</code> and <code>jpa</code> blocks are final</td></tr>
+<tr><td><code>backend/src/main/resources/db/migration/V1__Initial_Setup.sql</code>, <code>V2__Add_Customer_Profile_Image.sql</code></td><td>Final (V3 to V7 arrive in Ch 11 and 17)</td></tr>
+<tr><td><code>.../customer/Customer.java</code></td><td>Interim: <code>UserDetails</code> in Ch 9, <code>@Version</code> in Ch 11 (final)</td></tr>
+<tr><td><code>.../customer/CustomerRowMapper.java</code></td><td>Interim: reads <code>version</code> in Ch 11 (final)</td></tr>
+<tr><td><code>.../customer/CustomerJDBCDataAccessService.java</code></td><td>Interim: one method each in Ch 9 and 10, version check in Ch 11 (final)</td></tr>
+<tr><td><code>.../customer/CustomerRepository.java</code>, <code>CustomerJPADataAccessService.java</code></td><td>Interim: one method each in Ch 9 and Ch 10 (final)</td></tr>
+<tr><td><code>.../customer/RandomCustomerSeeder.java</code></td><td>Interim: <code>PasswordEncoder</code> in Ch 9 (final)</td></tr>
+<tr><td><code>.../customer/CustomerService.java</code></td><td>Interim; the <code>@Qualifier("jdbc")</code> is final</td></tr>
+<tr><td><code>test/.../testsupport/SharedContainers.java</code></td><td>Interim: Kafka in Ch 17 (final)</td></tr>
+<tr><td><code>test/.../AbstractTestcontainers.java</code>, <code>TestcontainersTest.java</code></td><td>Final</td></tr>
+<tr><td><code>test/.../customer/CustomerJDBCDataAccessServiceTest.java</code></td><td>Interim: 14 tests, 17 after Ch 10 and 11 (final)</td></tr>
+<tr><td><code>test/.../customer/CustomerRepositoryTest.java</code></td><td>Interim: 4 tests, 6 after Ch 10 and 11 (final)</td></tr>
+<tr><td><code>test/.../customer/CustomerJPADataAccessServiceTest.java</code></td><td>Interim: 7 tests, 8 after Ch 10 (final)</td></tr>
+<tr><td><code>test/.../customer/CustomerRowMapperTest.java</code></td><td>Interim: version in Ch 11 (final)</td></tr>
+<tr><td><code>test/.../MainTest.java</code></td><td>Deleted</td></tr>
+</tbody></table></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Data modelling you can use: surrogate vs natural keys, constraints, the three anomalies and normal forms, and why email deserves a <code>UNIQUE</code> constraint, plus the honest fact that the repo's schema doesn't have one.</li>
+  <li>Postgres 19 in compose, with the Postgres 18+ volume path, a healthcheck, and two real errors (a name clash and a full disk).</li>
+  <li>Flyway owning the schema, Hibernate only validating, and a look at <code>flyway_schema_history</code>.</li>
+  <li>Six SQL exercises with real output: <code>generate_series</code>, duplicates, reporting, <code>EXPLAIN</code> with and without an index, <code>CHECK</code> constraints, sequence gaps.</li>
+  <li>Two more strategies: JDBC with a <code>RowMapper</code> (Template Method) and JPA with a Spring Data repository (Adapter), swapped with one <code>@Qualifier</code>.</li>
+  <li>Testcontainers: why not H2, singleton containers, tmpfs and the disk-full lesson, <code>@ServiceConnection</code>, plain JDBC integration tests, <code>@DataJpaTest</code> with <code>replace = NONE</code>, and the integration vs unit trade-off in a table.</li>
+  <li>Surefire for fast <code>*Test</code> classes, Failsafe for <code>*IT</code> classes, ready for Chapter 9.</li>
+</ul>
+<p>You've written a lot of SQL in passing. Next chapter, SQL is the whole point: a workout on your own schema with joins, CTEs, window functions, upserts, JSONB, indexes and plans, all with solutions. On to <a href="07-sql-exercises.html">Chapter 7: SQL exercises on your own schema</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

@@ -37,3 +37,11 @@ output "kafka_security_group_id" {
   description = "Security group attached to MSK."
   value       = aws_security_group.kafka.id
 }
+
+output "app_ingress_sources" {
+  description = "app port => security group allowed to reach it (the ALB SG for app_ports, the app SG itself for internal_app_ports)."
+  value = merge(
+    { for p, r in aws_vpc_security_group_ingress_rule.app_from_alb : p => r.referenced_security_group_id },
+    { for p, r in aws_vpc_security_group_ingress_rule.app_internal : p => r.referenced_security_group_id },
+  )
+}

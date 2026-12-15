@@ -1,0 +1,2343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 15: The Angular app from zero · Full Stack Greenfield</title>
+<meta name="claude:search" content="Build the Angular 22 client from ng new: standalone components, signals, zoneless change detection, dependency injection with inject(), a functional auth interceptor and guard with jwt-decode, typed reactive forms, PrimeNG 22 with the Aura theme, and customer CRUD. Every service and component gets its Vitest test right after it is written.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part C · Frontends</p>
+    <p class="kicker">Chapter 15</p>
+    <h1>The same API, a second client: Angular 22 from <code>ng new</code></h1>
+    <p class="lede">We build the Angular app from an empty folder: standalone components, signals, no zone.js, a functional interceptor and guard, typed forms, PrimeNG for the looks. Every piece gets its test right after we write it, so by the end you've got a working login and customer CRUD screen and 40 green tests.</p>
+    <div class="meta"><span>~90 min</span><span>Angular 22.3</span><span>PrimeNG 22.1</span><span>TypeScript 6.0</span><span>signals</span><span>zoneless</span><span>Vitest 5.1</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="bootstrapApplication reads appConfig. Its providers feed the root injector: router, HttpClient with the auth interceptor, PrimeNG. The router lazy-loads login, register and customers pages; the customers route is protected by the access guard.">
+      <defs>
+        <marker id="g15h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g15h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="170" y="10" width="180" height="50" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="150" y="95" width="220" height="60" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="10" y="200" width="150" height="50" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="185" y="200" width="150" height="50" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="360" y="200" width="150" height="50" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="360" y="275" width="150" height="44" rx="12" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <path d="M260 60V91" marker-end="url(#g15h-a)"/>
+        <path d="M200 155L100 196" marker-end="url(#g15h-a)"/>
+        <path d="M260 155V196" marker-end="url(#g15h-a)"/>
+        <path d="M320 155L420 196" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g15h-b)"/>
+        <path d="M435 271V254" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g15h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="260" y="41">bootstrapApplication</text>
+        <text x="260" y="121">appConfig providers</text>
+        <text x="85" y="230">/login</text>
+        <text x="260" y="230">/register</text>
+        <text x="435" y="230">/customers</text>
+        <text x="435" y="302">accessGuard</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="260" y="141">router · HttpClient + authInterceptor · PrimeNG</text>
+        <text x="85" y="187">lazy</text>
+        <text x="275" y="187">lazy</text>
+        <text x="455" y="182">lazy + guarded</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="designing">What we're designing: a second client for the same API</h2>
+
+<p>In Chapters 13 and 14 we built the React app. Now we build the same screens again, in Angular. That sounds like wasted effort, and on a real product it usually would be. Here it's the point: you get to see two mature answers to the same questions (where does state live, how does a request get its token, how do I stop anonymous users reaching a page), side by side, on an API you already know inside out.</p>
+
+<p>The Angular app talks to exactly the same backend as React: <code>POST /api/v1/auth/login</code> for a JWT, then <code>GET/POST/PUT/DELETE /api/v1/customers</code> with <code>Authorization: Bearer …</code>. Nothing on the server changes in this chapter.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Architecture so far: the React app and the new Angular app (highlighted) both call the customer API on port 8080, which uses Postgres and S3. Kafka and the notification service come later and are drawn dashed.">
+  <defs>
+    <marker id="g15-arch" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="190" height="70" rx="10"/>
+  <text class="ttl" x="115" y="60" text-anchor="middle">React app</text>
+  <text class="sm" x="115" y="80" text-anchor="middle">Vite · :5173 (Ch 13–14)</text>
+  <rect class="box hl" x="20" y="150" width="190" height="70" rx="10"/>
+  <text class="ttl" x="115" y="180" text-anchor="middle">Angular app</text>
+  <text class="sm" x="115" y="200" text-anchor="middle">ng serve · :4200 (this chapter)</text>
+  <rect class="box sky" x="300" y="90" width="200" height="80" rx="10"/>
+  <text class="ttl" x="400" y="122" text-anchor="middle">customer API</text>
+  <text class="sm" x="400" y="142" text-anchor="middle">Spring Boot · :8080 · JWT</text>
+  <rect class="box" x="580" y="40" width="160" height="56" rx="10"/>
+  <text class="lbl" x="660" y="73" text-anchor="middle">Postgres · S3</text>
+  <rect class="box" x="580" y="170" width="160" height="56" rx="10" stroke-dasharray="5 4"/>
+  <text class="sm" x="660" y="196" text-anchor="middle">Kafka + notification</text>
+  <text class="sm" x="660" y="212" text-anchor="middle">service (Ch 17–19)</text>
+  <path class="ln" d="M210 70L296 115" marker-end="url(#g15-arch)"/>
+  <path class="ln acc" d="M210 185L296 150" marker-end="url(#g15-arch)"/>
+  <path class="ln" d="M500 115L576 75" marker-end="url(#g15-arch)"/>
+  <path class="ln dash" d="M500 145L576 190" marker-end="url(#g15-arch)"/>
+  <text class="sm" x="250" y="250">same REST contract, same JWT</text>
+</svg>
+<figcaption>Where this chapter sits. The Angular app is a second client of the customer API. The dashed parts arrive in Part D; Chapter 19 adds an Activity page to both frontends.</figcaption>
+</figure>
+
+<h3>The decisions, mini-ADR style</h3>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Question</th><th>Options we looked at</th><th>We pick</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>App structure</td><td>NgModules · standalone components</td><td>Standalone</td><td>It's been the default since Angular 19. Each component lists its own imports, so there's no module file to keep in sync.</td></tr>
+<tr><td>Change detection</td><td>zone.js · zoneless</td><td>Zoneless</td><td>It's the default for new apps since Angular 21. Smaller bundle, predictable re-renders, and nothing patches the browser behind your back.</td></tr>
+<tr><td>Component state</td><td>plain fields · RxJS <code>BehaviorSubject</code> · NgRx · signals</td><td>Signals</td><td>Without zone.js, signals are what tell Angular to re-render. Four screens don't need a store library.</td></tr>
+<tr><td>HTTP auth</td><td>add headers in every service · class interceptor · functional interceptor</td><td>Functional <code>HttpInterceptorFn</code></td><td>One function, registered once, easy to unit test.</td></tr>
+<tr><td>Route protection</td><td>check in each component · class guard · functional guard</td><td>Functional <code>CanActivateFn</code> + <code>jwt-decode</code></td><td>It returns a <code>UrlTree</code> instead of navigating itself. That's testable and avoids double navigation.</td></tr>
+<tr><td>UI kit</td><td>Angular Material · PrimeNG · Tailwind by hand</td><td>PrimeNG 22 (Aura) + primeflex 3</td><td>Rich components (drawer, confirm dialog, toast, select) and a design-token theme. It does come with a licence wrinkle, covered below.</td></tr>
+<tr><td>Forms</td><td>template-driven <code>ngModel</code> · typed reactive forms</td><td>Typed reactive forms</td><td>The compiler knows <code>form.value.age</code> is <code>number | null</code>. Validators live in TypeScript where we can test them.</td></tr>
+<tr><td>Unit test runner</td><td>Karma + Jasmine · Jest · Vitest</td><td>Vitest via <code>@angular/build:unit-test</code></td><td>It's what <code>ng new</code> generates now, runs headless in jsdom, and finishes in seconds. Chapter 16 tells the Karma story.</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Angular is a framework that has opinions, and React is a library that leaves the choices to you. In React you picked a router, a form approach and an HTTP client. Angular ships all of those, plus dependency injection and a test harness. Fighting the framework's opinions on a team is a losing game, so the trick is to learn the current idiomatic way. For Angular 22 that's standalone, signals, <code>inject()</code>, functional interceptors and guards, and the new <code>@if</code>/<code>@for</code> control flow. That's what we write, and nothing older.</p></div>
+
+<h2 id="theory">The theory you need before typing</h2>
+
+<p>Five ideas carry this whole app. Let's take them one at a time, each tied to a file we're about to write.</p>
+
+<h3>1. Dependency injection: you ask, the injector gives</h3>
+
+<p>In the backend, Spring creates your <code>CustomerService</code> and hands it to the controller. Angular does the same thing in the browser. A class marked <code>@Injectable({ providedIn: 'root' })</code> gets registered with the <strong>root injector</strong>. The first time someone asks for it, the injector creates one instance and caches it, and every later request gets that same object. It's a singleton per app, same as a Spring bean.</p>
+
+<p>You ask with <code>inject()</code>:</p>
+
+<figure class="code"><figcaption>the modern way (what we write)</figcaption>
+<pre><code class="language-typescript">export class CustomerService {
+  private readonly http = inject(HttpClient);
+}</code></pre></figure>
+
+<p>The old way was constructor parameters (<code>constructor(private http: HttpClient)</code>). That still works, but <code>inject()</code> is shorter, plays nicely with inheritance, and works in plain functions too, which is exactly what our interceptor and guard are. The one rule: <code>inject()</code> only works inside an <strong>injection context</strong>. That means a field initialiser, a constructor, a provider factory, or a function Angular calls for you (guards, interceptors). Call it from a <code>setTimeout</code> callback and it throws <code>NG0203</code>.</p>
+
+<p>Injectors form a tree. There's the root (environment) injector, built from <code>appConfig.providers</code>, and below it an element injector for every component that declares <code>providers</code> of its own. When a component asks for a token, Angular walks up the tree until it finds a provider. Tests use this constantly: <code>TestBed</code> builds a fresh root injector per test, and we swap real services for fakes with <code>{ provide: CustomerService, useValue: fake }</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Dependency injection tree. The root injector, built from appConfig, holds Router, HttpClient with interceptors, PrimeNG config, MessageService, ConfirmationService, and the providedIn root services AuthenticationService and CustomerService. Below it the component tree: AppComponent, router outlet, CustomerComponent which injects CustomerService, MessageService and ConfirmationService. A lookup walks up from the component to the root.">
+  <defs>
+    <marker id="g15-di" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g15-di2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="20" width="720" height="92" rx="10"/>
+  <text class="ttl" x="40" y="46">Root (environment) injector, from appConfig.providers</text>
+  <text class="lbl" x="40" y="72">provideRouter(routes) · provideHttpClient(withFetch(), withInterceptors([authInterceptor]))</text>
+  <text class="lbl" x="40" y="94">providePrimeNG(...) · MessageService · ConfirmationService · AuthenticationService · CustomerService (providedIn: 'root')</text>
+  <rect class="box" x="60" y="150" width="170" height="50" rx="10"/>
+  <text class="lbl" x="145" y="180" text-anchor="middle">AppComponent</text>
+  <rect class="box" x="290" y="150" width="170" height="50" rx="10"/>
+  <text class="lbl" x="375" y="180" text-anchor="middle">&lt;router-outlet /&gt;</text>
+  <rect class="box hl" x="520" y="150" width="200" height="50" rx="10"/>
+  <text class="lbl" x="620" y="180" text-anchor="middle">CustomerComponent</text>
+  <rect class="box" x="520" y="235" width="200" height="50" rx="10"/>
+  <text class="lbl" x="620" y="265" text-anchor="middle">CustomerCardComponent</text>
+  <path class="ln" d="M230 175H286" marker-end="url(#g15-di)"/>
+  <path class="ln" d="M460 175H516" marker-end="url(#g15-di)"/>
+  <path class="ln" d="M620 200V231" marker-end="url(#g15-di)"/>
+  <path class="ln acc" d="M680 150V116" marker-end="url(#g15-di2)"/>
+  <text class="sm" x="560" y="135">inject(CustomerService)</text>
+  <text class="sm" x="60" y="240">component tree (element injectors)</text>
+  <text class="sm" x="60" y="256">nobody here declares providers, so every</text>
+  <text class="sm" x="60" y="272">lookup walks up to the root</text>
+</svg>
+<figcaption>Our DI tree. Everything is provided at the root, so every <code>inject()</code> call ends up there and gets the singleton. TestBed builds a fresh copy of this root for each test, which is how fakes get swapped in.</figcaption>
+</figure>
+
+<h3>2. Standalone components: each file says what it needs</h3>
+
+<p>A component is a TypeScript class plus a template. In old Angular you declared it in an <code>NgModule</code>, and the module's imports decided what the template could use. That was a constant source of "is not a known element" errors. Now each component lists its own <code>imports</code>:</p>
+
+<figure class="code"><figcaption>shape of every component in this chapter</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-customer-card',
+  imports: [CardModule, BadgeModule, ButtonModule],   // what the template may use
+  templateUrl: './customer-card.component.html',
+  styleUrl: './customer-card.component.scss'
+})
+export class CustomerCardComponent { ... }</code></pre></figure>
+
+<p>You don't write <code>standalone: true</code> any more. It's been the default since Angular 19. The app boots with <code>bootstrapApplication(AppComponent, appConfig)</code>, with no <code>AppModule</code> anywhere.</p>
+
+<h3>3. Signals vs RxJS: values vs events</h3>
+
+<p>A <strong>signal</strong> is a box holding a value that knows who reads it. <code>signal(0)</code> creates one. You read it by calling it (<code>count()</code>) and write with <code>.set()</code> or <code>.update()</code>. <code>computed(() =&gt; …)</code> derives a read-only signal and recalculates lazily, only when something it read has changed. <code>effect(() =&gt; …)</code> runs a side effect whenever its dependencies change. When a template reads a signal, Angular records the dependency, and setting the signal marks exactly that view for re-rendering.</p>
+
+<p><strong>RxJS</strong> Observables are streams of events over time. They can be cancelled and combined with operators (<code>switchMap</code>, <code>debounceTime</code>, <code>retry</code>). Angular's <code>HttpClient</code> returns Observables.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Use</th><th>When</th><th>In our app</th></tr></thead>
+<tbody>
+<tr><td><strong>signal</strong></td><td>State that has a current value: "what is on screen right now"</td><td><code>customers</code>, <code>loading</code>, <code>display</code>, <code>errorMsg</code>, <code>submitting</code></td></tr>
+<tr><td><strong>computed</strong></td><td>Anything derivable from other state</td><td><code>customerImage</code> (from gender and index), <code>isCreate</code></td></tr>
+<tr><td><strong>effect</strong></td><td>Syncing state to something outside the signal world. Use it sparingly.</td><td>resetting the reactive form when the <code>customer</code> input changes</td></tr>
+<tr><td><strong>Observable</strong></td><td>Async work, events, cancellation, composition</td><td>every <code>HttpClient</code> call; <code>switchMap</code> to chain register → login</td></tr>
+</tbody></table></div>
+
+<p>The rule I give juniors: <em>RxJS for the trip, signals for the destination.</em> The HTTP call is an Observable. In <code>subscribe</code> you <code>.set()</code> the result into a signal, and the template reads the signal.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Signal graph in the customer page. HTTP Observable emits; subscribe sets customers signal and loading signal. The template reads customers and loading. In the card, the customer and customerIndex input signals feed the computed customerImage, which the card template reads.">
+  <defs>
+    <marker id="g15-sg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g15-sg2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="170" height="60" rx="10"/>
+  <text class="lbl" x="105" y="56" text-anchor="middle">findAll() Observable</text>
+  <text class="sm" x="105" y="74" text-anchor="middle">RxJS: the trip</text>
+  <rect class="box hl" x="250" y="20" width="150" height="40" rx="10"/>
+  <text class="lbl" x="325" y="45" text-anchor="middle">customers signal</text>
+  <rect class="box hl" x="250" y="72" width="150" height="40" rx="10"/>
+  <text class="lbl" x="325" y="97" text-anchor="middle">loading signal</text>
+  <rect class="box sky" x="470" y="40" width="200" height="56" rx="10"/>
+  <text class="lbl" x="570" y="64" text-anchor="middle">customer.component.html</text>
+  <text class="sm" x="570" y="82" text-anchor="middle">@for (c of customers())</text>
+  <rect class="box hl" x="250" y="160" width="150" height="40" rx="10"/>
+  <text class="lbl" x="325" y="185" text-anchor="middle">input: customer</text>
+  <rect class="box" x="470" y="150" width="200" height="60" rx="10"/>
+  <text class="lbl" x="570" y="176" text-anchor="middle">computed customerImage</text>
+  <text class="sm" x="570" y="194" text-anchor="middle">recalculates only on change</text>
+  <path class="ln" d="M190 50H246" marker-end="url(#g15-sg)"/>
+  <path class="ln" d="M190 75L246 90" marker-end="url(#g15-sg)"/>
+  <text class="sm" x="196" y="118">.set() in subscribe</text>
+  <path class="ln acc" d="M400 40L466 60" marker-end="url(#g15-sg2)"/>
+  <path class="ln acc" d="M400 92L466 78" marker-end="url(#g15-sg2)"/>
+  <path class="ln" d="M570 96V146" marker-end="url(#g15-sg)"/>
+  <text class="sm" x="578" y="126">[customer]="c"</text>
+  <path class="ln acc" d="M400 180H466" marker-end="url(#g15-sg2)"/>
+  <text class="sm" x="20" y="235">orange = dependency edges Angular tracks; setting a source marks only its readers dirty</text>
+</svg>
+<figcaption>The customer page's signal graph. The Observable does the trip; signals hold the destination. Templates and <code>computed</code> values subscribe automatically just by reading.</figcaption>
+</figure>
+
+<h3>4. Zoneless change detection: why signals stopped being optional</h3>
+
+<p>For ten years Angular used <strong>zone.js</strong>. It monkey-patched every async browser API (<code>setTimeout</code>, promises, XHR, DOM events) so Angular could find out "something async finished, maybe data changed" and re-check the whole component tree. It felt like magic: assign <code>this.customers = data</code> inside a subscribe and the screen updated. It also cost a lot. Every bundle carried an extra polyfill, every async tick triggered a full-tree check, stack traces were full of zone frames, and third-party libraries triggered change detection you never asked for.</p>
+
+<p>Zoneless Angular drops all of that. Change detection is <em>scheduled</em> only when Angular knows something changed:</p>
+<ul>
+  <li>a signal read by a template is set;</li>
+  <li>a template event handler runs (<code>(click)</code>, <code>(onClick)</code>, <code>(ngSubmit)</code>);</li>
+  <li>an input changes via <code>setInput</code> or a parent binding;</li>
+  <li><code>markForCheck()</code> is called (the <code>async</code> pipe does this for you).</li>
+</ul>
+
+<p>The consequence is the main teaching point of this chapter. <strong>A plain field assigned inside <code>subscribe()</code> will not reliably update the view.</strong> The HTTP response arrives, nothing tells Angular, and the screen stays stale until some unrelated click happens. So every bit of state the template shows is a signal. New apps have been zoneless by default since Angular 21: no <code>zone.js</code> in <code>package.json</code>, no polyfills entry, nothing to configure.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>zone.js was inspired by <em>zones</em> in the Dart language, which the Angular team was using at Google at the time. Angular itself got its name from the angle brackets of HTML, <code>&lt;</code> and <code>&gt;</code>.</p></div>
+
+<h3>5. Functional interceptors and guards, typed forms</h3>
+
+<p>An <strong>interceptor</strong> is middleware for <code>HttpClient</code>. Each one gets the request and a <code>next</code> function, and may clone the request (requests are immutable), call <code>next</code>, and transform the response stream. It's the Chain of Responsibility pattern, the same shape as the backend's JWT filter from Chapter 9. A <strong>guard</strong> is a function the router calls before activating a route. It returns <code>true</code> to allow, or a <code>UrlTree</code> to redirect. Both are now plain functions (<code>HttpInterceptorFn</code>, <code>CanActivateFn</code>) that can call <code>inject()</code>.</p>
+
+<p><strong>Typed reactive forms</strong> keep form state in a <code>FormGroup</code> object in your class, not in the template. Since Angular 14 they're fully typed. With <code>NonNullableFormBuilder</code>, a control created with <code>''</code> is <code>FormControl&lt;string&gt;</code> and resets to <code>''</code>, not <code>null</code>. Validators are functions, and the template just binds <code>[formGroup]</code> and <code>formControlName</code>.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">In our zoneless app, <code>CustomerComponent</code> does <code>this.customerService.findAll().subscribe(data =&gt; this.list = data)</code> where <code>list</code> is a plain array field the template loops over. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The cards render as soon as the response arrives, just like with zone.js.</button>
+    <button data-k="b" type="button">The data is in the field, but nothing schedules change detection, so the view may stay empty until something else triggers a render.</button>
+    <button data-k="c" type="button">Angular throws ExpressionChangedAfterItHasBeenChecked.</button>
+  </div>
+  <p class="explain">Without zone.js, nobody tells Angular that an HTTP callback ran. Setting a signal (<code>this.customers.set(data)</code>) marks the reading view dirty and schedules a render. That's why all view state in this app is signals.</p>
+</div>
+
+<h2 id="plan">The plan</h2>
+
+<ul>
+  <li>Scaffold <code>frontend/angular</code> with <code>ng new</code> using the flags that produce what the repo has. Trim it, add <code>.nvmrc</code> and <code>engines</code>.</li>
+  <li>Add PrimeNG 22 with an Aura-based blue preset, primeicons and primeflex. Understand the licence badge.</li>
+  <li>Environments with the API base URL.</li>
+  <li>Models, then <code>AuthenticationService</code> and <code>CustomerService</code>, each with an <code>HttpTestingController</code> test.</li>
+  <li><code>auth-storage.ts</code>, the functional <code>authInterceptor</code> (plus its known gap) and the <code>accessGuard</code> with <code>jwt-decode</code>, all tested.</li>
+  <li><code>app.config.ts</code> and <code>app.routes.ts</code> with lazy routes. <code>/activity</code> waits for Chapter 19.</li>
+  <li>Login and register pages with typed reactive forms; login tests.</li>
+  <li>The dashboard shell (menu, header), the customer card, the create/update drawer and the customer page, each with tests.</li>
+</ul>
+
+<p><strong>Done looks like this:</strong> <code>npm start</code> shows the login page on :4200. With the backend running you can log in, see cards, and create, update and delete customers. <code>npm test</code> reports 40 passing tests in 10 files, and <code>npm run build</code> is clean.</p>
+
+<h2 id="scaffold">Step 1: scaffold with <code>ng new</code></h2>
+
+<ol class="steps">
+<li><h4>Get the right Node first</h4>
+<p>Angular 22 is picky. <code>@angular/core</code>, <code>@angular/cli</code> and <code>@angular/build</code> all declare <code>node: ^22.22.3 || ^24.15.0 || &gt;=26</code>. With an older Node 22 the CLI refuses to start:</p>
+<figure class="code"><figcaption>Terminal (what an old Node gives you)</figcaption>
+<pre><code class="language-bash">The Angular CLI requires a minimum Node.js version of v22.22.3 or v24.15.0 or v26.0.0</code></pre></figure>
+<p>We installed Node 24 with nvm in Chapter 2. The project pins it with a one-line <code>.nvmrc</code> so <code>nvm use</code> (and CI) pick it up:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">nvm install 24 &amp;amp;&amp;amp; nvm use 24
+node -v        # v24.x (this course was verified on v24.24.0)</code></pre></figure>
+<div class="callout warn"><p class="t">Gotcha: Angular 21 vs 22</p><p>Angular 21 still ran on Node 22.12+. The jump to 22.22.3 bit us on a machine with Node 22.17: <code>ng</code> exited before doing anything. PrimeNG 22 needs Angular 22, so pinning Angular 21 would also mean pinning PrimeNG 21. We stayed on 22 and put Node 24 everywhere.</p></div>
+</li>
+
+<li><h4>Run <code>ng new</code> with flags that match the repo</h4>
+<p>From the monorepo root (git already exists from Chapter 2, so we skip git):</p>
+<figure class="code"><figcaption>Terminal (from the repo root)</figcaption>
+<pre><code class="language-bash">cd frontend
+npx -y @angular/cli@22 new angular \
+  --style=scss \
+  --routing \
+  --ssr=false \
+  --zoneless \
+  --file-name-style-guide=2016 \
+  --ai-config=none \
+  --skip-git \
+  --interactive=false
+cd angular</code></pre></figure>
+<p>What each flag buys you:</p>
+<ul>
+  <li><code>--style=scss</code>: component styles are <code>.scss</code>. In <code>angular.json</code> that becomes <code>"@schematics/angular:component": { "style": "scss" }</code> and <code>inlineStyleLanguage: "scss"</code>.</li>
+  <li><code>--routing</code>: generates <code>app.routes.ts</code> and <code>provideRouter(routes)</code>.</li>
+  <li><code>--ssr=false</code>: no server-side rendering. Our app is a login-gated SPA served as static files (S3 in Chapter 14's style), so SSR would add a Node server for no SEO gain.</li>
+  <li><code>--zoneless</code>: no zone.js. It's the default anyway; being explicit documents the decision.</li>
+  <li><code>--file-name-style-guide=2016</code>: names files <code>login.component.ts</code>, not <code>login.ts</code>. The 2025 style guide (the new default) drops the type suffix. The repo uses the classic names, so we ask for them.</li>
+  <li><code>--ai-config=none</code>: Angular 22 can generate config files for AI coding tools. We don't want them in the repo.</li>
+  <li><code>--standalone</code> isn't listed because it's the default (<code>true</code>). Vitest is also the default <code>--test-runner</code>.</li>
+</ul>
+<p>I ran exactly this (with <code>--skip-install</code>, in a scratch folder) using CLI 22.3.1. It created <code>angular.json</code>, <code>package.json</code>, three tsconfigs, <code>src/main.ts</code>, <code>src/index.html</code>, <code>src/styles.scss</code>, <code>src/app/app.component.{ts,html,scss,spec.ts}</code>, <code>app.config.ts</code>, <code>app.routes.ts</code> and <code>public/favicon.ico</code>, plus a <code>.prettierrc</code>, a <code>README.md</code> and a <code>.vscode/</code> folder. The generated <code>package.json</code> already has <code>vitest</code> and <code>jsdom</code> in devDependencies and no <code>zone.js</code>.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>ng new --help</code> lists every flag. Add <code>--dry-run</code> to any <code>ng new</code> or <code>ng generate</code> to see what would be created without writing anything. I use it all the time before running a schematic on a real repo.</p></div>
+</li>
+
+<li><h4>Trim what we don't use</h4>
+<p>The scaffold has a few things the repo doesn't:</p>
+<ul>
+  <li>Delete <code>.prettierrc</code> and <code>.vscode/</code>. We format with the editor via <code>.editorconfig</code>, and we use nvim anyway. Also remove <code>prettier</code> from devDependencies.</li>
+  <li>Delete <code>app.component.html</code>, <code>app.component.scss</code> and <code>app.component.spec.ts</code>. The root component becomes a one-line inline template, shown below.</li>
+  <li>Even with the 2016 file names, the generated class is <code>App</code>, and the scaffold adds schematic defaults with <code>addTypeToClassName: false</code>. The repo uses <code>AppComponent</code>, <code>LoginComponent</code> and so on, so replace the whole <code>schematics</code> block in <code>angular.json</code> with just the scss style and rename the class.</li>
+</ul>
+<figure class="code"><figcaption>frontend/angular/src/app/app.component.ts (this now matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component } from '@angular/core';
+import { RouterOutlet } from '@angular/router';
+
+@Component({
+  selector: 'app-root',
+  imports: [RouterOutlet],
+  template: `&lt;router-outlet /&gt;`
+})
+export class AppComponent {}</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/main.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { bootstrapApplication } from '@angular/platform-browser';
+import { appConfig } from './app/app.config';
+import { AppComponent } from './app/app.component';
+
+bootstrapApplication(AppComponent, appConfig)
+  .catch(err =&gt; console.error(err));</code></pre></figure>
+<p>Then add the Node pin and the scripts we'll use all chapter:</p>
+<figure class="code"><figcaption>frontend/angular/.nvmrc</figcaption>
+<pre><code class="language-bash">24</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/package.json (top part, final)</figcaption>
+<pre><code class="language-json">{
+  "name": "angular",
+  "version": "0.0.0",
+  "engines": {
+    "node": "^22.22.3 || ^24.15.0 || &gt;=26.0.0"
+  },
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "ng build",
+    "watch": "ng build --watch --configuration development",
+    "test": "ng test --watch=false",
+    "test:watch": "ng test",
+    "e2e": "playwright test",
+    "e2e:install": "playwright install chromium"
+  },</code></pre></figure>
+<p>Note <code>"test": "ng test --watch=false"</code>. The generated script is plain <code>ng test</code>, which watches when run in a terminal. We want <code>npm test</code> to run once and exit, the same locally and in CI, and keep <code>test:watch</code> for the inner loop. The two <code>e2e</code> scripts are for Chapter 16.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><code>:LazyExtras</code>, then enable <code>lang.angular</code> and <code>lang.typescript</code>. That gets you the Angular language server, so templates get completion and go-to-definition.</li>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree. Delete <code>.prettierrc</code> with <kbd>d</kbd> on the node.</li>
+  <li>In <code>angular.json</code>, put the cursor inside the <code>"schematics"</code> object and use <kbd>d</kbd><kbd>i</kbd><kbd>{</kbd> to empty it before typing the scss entry.</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on <code>App</code> in <code>app.component.ts</code> renames the class across files through the LSP.</li>
+</ul></div>
+</li>
+
+<li><h4>Read the config you now own</h4>
+<p>The important parts of <code>angular.json</code> after this chapter and the next (trimmed: the <code>extract-i18n</code> target and budget numbers are left out):</p>
+<figure class="code"><figcaption>frontend/angular/angular.json (trimmed, final)</figcaption>
+<pre><code class="language-json">"build": {
+  "builder": "@angular/build:application",
+  "options": {
+    "outputPath": "dist/angular",
+    "index": "src/index.html",
+    "browser": "src/main.ts",
+    "tsConfig": "tsconfig.app.json",
+    "inlineStyleLanguage": "scss",
+    "assets": [{ "glob": "**/*", "input": "public" }],
+    "styles": [
+      "node_modules/primeicons/primeicons.css",
+      "node_modules/primeflex/primeflex.css",
+      "src/styles.scss"
+    ]
+  },
+  "configurations": {
+    "production": {
+      "outputHashing": "all",
+      "fileReplacements": [
+        { "replace": "src/environments/environment.ts", "with": "src/environments/environment.prod.ts" }
+      ]
+    },
+    "development": {
+      "optimization": false, "extractLicenses": false, "sourceMap": true,
+      "fileReplacements": [
+        { "replace": "src/environments/environment.ts", "with": "src/environments/environment.development.ts" }
+      ]
+    }
+  },
+  "defaultConfiguration": "production"
+},
+"serve": { "builder": "@angular/build:dev-server", "defaultConfiguration": "development" },
+"test": {
+  "builder": "@angular/build:unit-test",
+  "options": { "tsConfig": "tsconfig.spec.json", "setupFiles": ["src/test-setup.ts"] }
+}</code></pre></figure>
+<p><code>@angular/build:application</code> is the esbuild-based builder. The dev server runs on Vite under the hood, which is why the e2e logs in Chapter 16 say <code>[vite]</code>. <code>@angular/build:unit-test</code> is the Vitest test builder. <code>browser</code> (not the old <code>main</code>) is the entry point. In <code>tsconfig.json</code> keep the generated strict settings: <code>strict</code>, <code>strictTemplates</code>, <code>moduleResolution: "bundler"</code>, <code>module: "preserve"</code>. TypeScript 6 deprecates <code>baseUrl</code> and node10 resolution, so the generated file already leaves them out.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Leave <code>strictTemplates</code> on, always. It makes the compiler type-check your HTML: <code>customer().nmae</code> fails the build instead of rendering a blank. Half the "Angular is hard" stories I've heard came from teams that turned strictness off to make errors go away.</p></div>
+</li>
+</ol>
+
+<div class="checkpoint"><p class="t">Checkpoint: it boots</p><p>Install and run the dev server. You'll get an empty page, since the root component only has a router outlet and there are no routes yet, but no errors in the terminal or the browser console.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npm install
+npm start          # ng serve -&gt; http://localhost:4200</code></pre></figure></div>
+
+<h2 id="primeng">Step 2: PrimeNG 22 with the Aura theme</h2>
+
+<ol class="steps">
+<li><h4>Install the UI packages</h4>
+<figure class="code"><figcaption>Terminal (frontend/angular)</figcaption>
+<pre><code class="language-bash">npm install primeng@22 @primeuix/themes primeicons primeflex@3 @angular/cdk@22</code></pre></figure>
+<p>What each one is for: <code>primeng</code> is the components. <code>@primeuix/themes</code> holds the design-token themes (Aura, Lara, Nora…), injected at runtime as CSS variables. <code>primeicons</code> is the <code>pi pi-*</code> icon font. <code>primeflex</code> 3 gives utility classes like <code>flex</code>, <code>gap-3</code> and <code>mt-2</code>. <code>@angular/cdk</code> is a PrimeNG 22 peer dependency. You don't need <code>@angular/animations</code>: PrimeNG 22 animates with CSS.</p>
+<p>The icon and utility CSS are plain stylesheets, so they go in the <code>styles</code> array of <code>angular.json</code> (shown above). The theme does <em>not</em> go there. It's code.</p>
+</li>
+
+<li><h4>Derive a blue preset from Aura</h4>
+<p>Aura's default primary colour is emerald. We want the blue look the original course had, so we derive a preset that remaps the primary palette to Aura's blue tokens. This is design tokens in action: one mapping, and every button, focus ring and badge follows.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/theme.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { definePreset } from '@primeuix/themes';
+import Aura from '@primeuix/themes/aura';
+
+/**
+ * Aura ships with an emerald primary colour. The course UI used the blue "lara-light-blue"
+ * theme, so we derive a preset that swaps the primary palette to blue via design tokens.
+ */
+export const AppPreset = definePreset(Aura, {
+  semantic: {
+    primary: {
+      50: '{blue.50}',
+      100: '{blue.100}',
+      200: '{blue.200}',
+      300: '{blue.300}',
+      400: '{blue.400}',
+      500: '{blue.500}',
+      600: '{blue.600}',
+      700: '{blue.700}',
+      800: '{blue.800}',
+      900: '{blue.900}',
+      950: '{blue.950}'
+    }
+  }
+});</code></pre></figure>
+<p>We register it with <code>providePrimeNG({ theme: { preset: AppPreset, options: { darkModeSelector: false } } })</code> in <code>app.config.ts</code> (Step 7). <code>darkModeSelector: false</code> keeps the app light-only, like the original design.</p>
+</li>
+
+<li><h4>Bridge primeflex 3 colours to the new theme</h4>
+<p>Here's a gotcha that cost us an afternoon. primeflex 3's colour classes (<code>text-gray-600</code>, <code>border-gray-200</code>) read <code>--gray-*</code> CSS variables. The old PrimeNG CSS themes defined those. The new <code>@primeuix</code> themes expose <code>--p-surface-*</code> instead, so every border silently turned black. The fix is a few lines of mapping:</p>
+<figure class="code"><figcaption>frontend/angular/src/styles.scss (matches the repo)</figcaption>
+<pre><code class="language-css">/* Global styles. PrimeNG 22 injects its theme (Aura preset) at runtime via providePrimeNG(). */
+html,
+body {
+  margin: 0;
+  font-family: var(--p-font-family, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif);
+  color: var(--p-text-color);
+  background: var(--p-content-background);
+}
+
+/* primeflex 3 "field" helper spacing for labels */
+.field &gt; label {
+  display: inline-block;
+  margin-bottom: 0.5rem;
+}
+
+:root {
+  --gray-50: var(--p-surface-50);
+  --gray-100: var(--p-surface-100);
+  /* ... 200 to 800 the same way ... */
+  --gray-900: var(--p-surface-900);
+  --primary-color: var(--p-primary-color);
+  --surface-border: var(--p-content-border-color);
+  --border-radius: var(--p-border-radius-md);
+}</code></pre></figure>
+<p>(Trimmed: the repo spells out every step from <code>--gray-200</code> to <code>--gray-800</code>.) PrimeTek now recommends Tailwind plus <code>tailwindcss-primeui</code> instead of primeflex. That's a bigger change and not worth it for four screens.</p>
+</li>
+
+<li><h4>Know about the licence badge before you panic</h4>
+<div class="callout warn"><p class="t">Gotcha: "Invalid PrimeUI License"</p><p>PrimeNG 22 depends on <code>@primeuix/license-manager</code> and ships under the <em>PrimeUI License</em>. It's free (the Community License) for individuals, students, non-profits and small organisations (under $1M revenue / fewer than 5 developers), and paid for everyone else. Without a key, <code>providePrimeNG</code> logs <code>[PrimeUI] PrimeUI license is not configured.</code> and draws a small red <strong>"Invalid PrimeUI License"</strong> badge in the bottom-right corner. It has <code>pointer-events: none</code>, so it blocks nothing, and our tests and e2e runs pass with it showing. You'll see that warning in every Playwright log in Chapter 16. If you have a key, put it in <code>environment.primeNgLicenseKey</code>. <code>app.config.ts</code> passes it through only when it's non-empty. PrimeNG 21 had no licence manager but only supports Angular 21.</p></div>
+<div class="callout senior"><p class="t">Senior's note</p><p>Licences are an engineering concern, not just a legal one. Before adding a UI kit on a real team, read its LICENSE file and check its dependency tree. A component library that changes licence terms between majors can block an upgrade, or force a purchase order, at the worst possible moment.</p></div>
+</li>
+</ol>
+
+<h2 id="environments">Step 3: environments and the API base URL</h2>
+
+<p>The app needs to know where the API lives: <code>http://localhost:8080</code> in dev, a real domain in prod. Angular does this at <em>build</em> time. You import one file, <code>environment.ts</code>, and <code>fileReplacements</code> in <code>angular.json</code> swaps it for <code>environment.development.ts</code> or <code>environment.prod.ts</code> depending on the configuration.</p>
+
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx ng generate environments</code></pre></figure>
+
+<p>That creates <code>src/environments/environment.ts</code> and <code>environment.development.ts</code> and adds the development <code>fileReplacements</code> to <code>angular.json</code>. Create <code>environment.prod.ts</code> by hand and add the production replacement (shown in Step 1). Then fill them in:</p>
+
+<figure class="code"><figcaption>frontend/angular/src/environments/environment.ts (for now; Chapter 19 adds notificationApiUrl)</figcaption>
+<pre><code class="language-typescript">export const environment = {
+  api: {
+    baseUrl: 'http://localhost:8080',
+    authUrl: 'api/v1/auth/login',
+    customerUrl: 'api/v1/customers'
+  },
+  // PrimeNG 22+ is licensed (free Community License for individuals/students/small orgs).
+  // Paste your key here to hide the "Invalid PrimeUI License" banner. See https://primeui.dev/licenses
+  primeNgLicenseKey: ''
+};</code></pre></figure>
+
+<p><code>environment.development.ts</code> is identical. <code>environment.prod.ts</code> points <code>baseUrl</code> at <code>https://customer-api.amigoscode.dev</code> and has an empty licence key. In Chapter 19 each file gets one more line, <code>notificationApiUrl</code> (<code>http://localhost:8081</code> locally).</p>
+
+<div class="callout theory"><p class="t">Theory: build-time config vs runtime config</p><p>Angular environments are baked into the bundle. To point the same build at a different API you rebuild. React's <code>import.meta.env.VITE_API_BASE_URL</code> from Chapter 13 works the same way. The alternative is runtime config: fetch a <code>/config.json</code> before bootstrap. That lets one artifact be promoted through dev, staging and prod, which matters on bigger teams. For us, build-time is simpler and honest about what it is. And because it's baked in, never put secrets here. Everything in a frontend bundle is public.</p></div>
+
+<h2 id="services">Step 4: models and HTTP services, tested as we go</h2>
+
+<ol class="steps">
+<li><h4>Model the API contract in TypeScript</h4>
+<p>These interfaces mirror the backend's DTOs from Chapters 5 and 9. They're compile-time only: TypeScript erases them, so a server that sends something else won't be caught at runtime. Chapter 19 deals with exactly that risk.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/models/*.ts (all five, match the repo)</figcaption>
+<pre><code class="language-typescript">// customer-dto.ts
+export interface CustomerDTO {
+  id?: number;
+  name?: string;
+  email?: string;
+  gender?: 'MALE' | 'FEMALE';
+  age?: number;
+  roles?: string[],
+  username?: string;
+}
+
+// customer-registration-request.ts
+export  interface CustomerRegistrationRequest {
+  id?: number;
+  name?: string;
+  email?: string;
+  password?: string;
+  age?: number;
+  gender?: 'MALE' | 'FEMALE';
+}
+
+// customer-update-request.ts
+export  interface CustomerUpdateRequest {
+  name?: string;
+  email?: string;
+  age?: number;
+}
+
+// authentication-request.ts
+export interface AuthenticationRequest {
+  username?: string;
+  password?: string;
+}
+
+// authentication-response.ts
+import { CustomerDTO } from './customer-dto';
+
+export interface AuthenticationResponse {
+  token?: string;
+  customerDTO: CustomerDTO;
+}</code></pre></figure>
+<p>Here's a difference from React worth noticing. The React client (Chapter 13) reads the JWT from the <code>Authorization</code> <em>response header</em> of the login call. Our Angular client reads <code>token</code> from the response <em>body</em>. The backend's <code>AuthenticationController</code> from Chapter 9 sends both, so both clients work.</p>
+</li>
+
+<li><h4>Generate and write <code>AuthenticationService</code></h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx ng generate service services/authentication/authentication --type=service</code></pre></figure>
+<div class="callout warn"><p class="t">Gotcha: Angular 22's service schematic</p><p>Without <code>--type=service</code> you get <code>authentication.ts</code>, the 2025 naming. With it you get <code>authentication.service.ts</code>. Either way, the CLI 22 template uses the newer <code>@Service()</code> decorator from <code>@angular/core</code>, which is auto-provided at the root by default. Our repo uses the long-standing <code>@Injectable({ providedIn: 'root' })</code>. Both give you an app-wide singleton. Swap the decorator so your code matches the repo, and so it matches the 99% of Angular code and docs you'll read this year.</p></div>
+<figure class="code"><figcaption>frontend/angular/src/app/services/authentication/authentication.service.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable } from 'rxjs';
+import { AuthenticationRequest } from '../../models/authentication-request';
+import { AuthenticationResponse } from '../../models/authentication-response';
+import { environment } from '../../../environments/environment';
+
+@Injectable({ providedIn: 'root' })
+export class AuthenticationService {
+  private readonly http = inject(HttpClient);
+  private readonly authUrl = `${environment.api.baseUrl}/${environment.api.authUrl}`;
+
+  login(authRequest: AuthenticationRequest): Observable&lt;AuthenticationResponse&gt; {
+    return this.http.post&lt;AuthenticationResponse&gt;(this.authUrl, authRequest);
+  }
+}</code></pre></figure>
+<p>It's thin on purpose. The service knows URLs and HTTP verbs. What to do with the token is the caller's job, so the service stays trivial to test. <code>HttpClient</code> calls are <em>cold</em>: nothing goes over the wire until someone subscribes.</p>
+</li>
+
+<li><h4>Test it right away: a unit test with a fake backend</h4>
+<p>What kind of test is this? It's a <strong>unit test</strong> of the service. Real <code>HttpClient</code>, real service, but the network is replaced by Angular's testing backend. It proves we call the right URL with the right verb and body, and that we hand the response (or the error) back unchanged. It can't prove the real backend agrees with that URL. That's what the e2e tests in Chapter 20 are for. It costs a few milliseconds.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/authentication/authentication.service.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { AuthenticationService } from './authentication.service';
+import { AuthenticationResponse } from '../../models/authentication-response';
+
+describe('AuthenticationService', () =&gt; {
+  let service: AuthenticationService;
+  let httpMock: HttpTestingController;
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()]
+    });
+    service = TestBed.inject(AuthenticationService);
+    httpMock = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() =&gt; httpMock.verify());
+
+  it('POSTs the credentials to /api/v1/auth/login and emits the response', () =&gt; {
+    const response: AuthenticationResponse = {
+      token: 'jwt-token',
+      customerDTO: { id: 1, name: 'Jane', username: 'jane@amigoscode.com', roles: ['ROLE_USER'] }
+    };
+    let result: AuthenticationResponse | undefined;
+
+    service.login({ username: 'jane@amigoscode.com', password: 'secret' }).subscribe(r =&gt; (result = r));
+
+    const req = httpMock.expectOne('http://localhost:8080/api/v1/auth/login');
+    expect(req.request.method).toBe('POST');
+    expect(req.request.body).toEqual({ username: 'jane@amigoscode.com', password: 'secret' });
+    req.flush(response);
+
+    expect(result).toEqual(response);
+  });
+
+  it('propagates a 401 as an error', () =&gt; {
+    let status: number | undefined;
+    service.login({ username: 'jane@amigoscode.com', password: 'wrong' }).subscribe({
+      error: err =&gt; (status = err.status)
+    });
+
+    httpMock
+      .expectOne('http://localhost:8080/api/v1/auth/login')
+      .flush({ message: 'Bad credentials' }, { status: 401, statusText: 'Unauthorized' });
+
+    expect(status).toBe(401);
+  });
+});</code></pre></figure>
+<p>Let's go through it part by part. Chapter 16 goes deeper.</p>
+<ul>
+  <li><strong>Arrange:</strong> <code>TestBed.configureTestingModule</code> builds a throwaway root injector. <code>provideHttpClient()</code> gives the real client. <code>provideHttpClientTesting()</code> swaps its backend for one that records requests instead of sending them. <code>TestBed.inject</code> pulls out the service under test and the controller we use to play "the server".</li>
+  <li><strong>Act:</strong> <code>service.login(...).subscribe(...)</code>. The subscribe matters: no subscribe, no request.</li>
+  <li><strong>Assert, part 1:</strong> <code>expectOne(url)</code> fails unless exactly one request to that URL is pending, and returns it so we can inspect method and body.</li>
+  <li><strong>Respond:</strong> <code>req.flush(body)</code> answers it. Everything is synchronous, so by the next line our <code>subscribe</code> callback has already run.</li>
+  <li><strong>Assert, part 2:</strong> <code>result</code> equals what the "server" sent.</li>
+  <li><code>afterEach(() =&gt; httpMock.verify())</code> fails the test if any request was left unanswered. It catches accidental extra calls.</li>
+</ul>
+<p>There's no <code>import { describe, it, expect } from 'vitest'</code>. They're globals, thanks to <code>"types": ["vitest/globals"]</code> in <code>tsconfig.spec.json</code>.</p>
+</li>
+
+<li><h4><code>CustomerService</code> and its four tests</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/services/customer/customer.service.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable } from 'rxjs';
+import { CustomerDTO } from '../../models/customer-dto';
+import { environment } from '../../../environments/environment';
+import { CustomerRegistrationRequest } from '../../models/customer-registration-request';
+import { CustomerUpdateRequest } from '../../models/customer-update-request';
+
+@Injectable({ providedIn: 'root' })
+export class CustomerService {
+  private readonly http = inject(HttpClient);
+  private readonly customerUrl = `${environment.api.baseUrl}/${environment.api.customerUrl}`;
+
+  findAll(): Observable&lt;CustomerDTO[]&gt; {
+    return this.http.get&lt;CustomerDTO[]&gt;(this.customerUrl);
+  }
+
+  registerCustomer(customer: CustomerRegistrationRequest): Observable&lt;void&gt; {
+    return this.http.post&lt;void&gt;(this.customerUrl, customer);
+  }
+
+  deleteCustomer(id: number | undefined): Observable&lt;void&gt; {
+    return this.http.delete&lt;void&gt;(`${this.customerUrl}/${id}`);
+  }
+
+  updateCustomer(id: number | undefined, customer: CustomerUpdateRequest): Observable&lt;void&gt; {
+    return this.http.put&lt;void&gt;(`${this.customerUrl}/${id}`, customer);
+  }
+}</code></pre></figure>
+<p>Map it against the REST contract from Chapter 1: <code>GET /customers</code>, <code>POST /customers</code> (the registration endpoint is public), <code>PUT /customers/{id}</code>, <code>DELETE /customers/{id}</code>. The <code>&lt;void&gt;</code> on the writes says "we don't care about the body". The test has the same shape as before, so here is one of its four cases (the other three, <code>findAll</code>, <code>registerCustomer</code> and <code>deleteCustomer</code>, follow the same pattern):</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/customer/customer.service.spec.ts (one of four tests)</figcaption>
+<pre><code class="language-typescript">const BASE = 'http://localhost:8080/api/v1/customers';
+
+it('updateCustomer() PUTs to /customers/{id}', () =&gt; {
+  service.updateCustomer(7, { name: 'Janet', email: 'janet@amigoscode.com', age: 31 }).subscribe();
+
+  const req = httpMock.expectOne(`${BASE}/7`);
+  expect(req.request.method).toBe('PUT');
+  expect(req.request.body).toEqual({ name: 'Janet', email: 'janet@amigoscode.com', age: 31 });
+  req.flush(null);
+});</code></pre></figure>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Run just one spec while you work: <code>npx ng test --include src/app/services/customer</code>. A directory includes every spec under it; a file path includes its spec. Add <code>--filter 'PUT'</code> to run only tests whose names match a regex. Both are real options of the unit-test builder (<code>npx ng test --help</code>).</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>customer.service</code>, and <kbd>Tab</kbd> between the service and its <code>.spec.ts</code>.</li>
+  <li><kbd>Space</kbd><kbd>|</kbd> splits vertically, so you can keep code left and spec right. Move between them with <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd>.</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens a floating terminal for <code>npm run test:watch</code>. <kbd>Esc</kbd><kbd>Esc</kbd> gets you back to normal mode.</li>
+  <li><kbd>K</kbd> on <code>expectOne</code> shows its signature and docs in a hover.</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="checkpoint"><p class="t">Checkpoint: the service specs</p><p>Run the two service specs only.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx ng test --watch=false --include src/app/services/authentication --include src/app/services/customer
+# Test Files  2 passed (2)
+#      Tests  6 passed (6)</code></pre></figure></div>
+
+<h2 id="auth-plumbing">Step 5: token storage, the interceptor and the guard</h2>
+
+<p>Three small files make up the whole auth story on the client. One stores the login response. One attaches the token to outgoing requests. One keeps anonymous users off protected pages. Each is a plain function, and each gets its test straight away.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 240" role="img" aria-label="Interceptor chain. A component calls CustomerService, which calls HttpClient. The request passes through authInterceptor, which reads the token from localStorage and clones the request with an Authorization header, then through the backend: FetchBackend in the app, or HttpClientTestingBackend in tests, where HttpTestingController answers it.">
+  <defs>
+    <marker id="g15-ic" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g15-ic2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="10" y="40" width="130" height="56" rx="10"/>
+  <text class="lbl" x="75" y="66" text-anchor="middle">component</text>
+  <text class="sm" x="75" y="84" text-anchor="middle">subscribe()</text>
+  <rect class="box" x="170" y="40" width="130" height="56" rx="10"/>
+  <text class="lbl" x="235" y="66" text-anchor="middle">CustomerService</text>
+  <text class="sm" x="235" y="84" text-anchor="middle">http.get(url)</text>
+  <rect class="box hl" x="330" y="40" width="160" height="56" rx="10"/>
+  <text class="lbl" x="410" y="66" text-anchor="middle">authInterceptor</text>
+  <text class="sm" x="410" y="84" text-anchor="middle">req.clone({ setHeaders })</text>
+  <rect class="box sky" x="530" y="10" width="210" height="50" rx="10"/>
+  <text class="lbl" x="635" y="40" text-anchor="middle">FetchBackend → :8080</text>
+  <rect class="box sky" x="530" y="80" width="210" height="50" rx="10" stroke-dasharray="5 4"/>
+  <text class="lbl" x="635" y="104" text-anchor="middle">testing backend</text>
+  <text class="sm" x="635" y="121" text-anchor="middle">HttpTestingController</text>
+  <rect class="box" x="330" y="160" width="160" height="50" rx="10"/>
+  <text class="lbl" x="410" y="190" text-anchor="middle">localStorage 'user'</text>
+  <path class="ln" d="M140 68H166" marker-end="url(#g15-ic)"/>
+  <path class="ln" d="M300 68H326" marker-end="url(#g15-ic)"/>
+  <path class="ln acc" d="M490 60L526 40" marker-end="url(#g15-ic2)"/>
+  <path class="ln dash" d="M490 78L526 100" marker-end="url(#g15-ic)"/>
+  <path class="ln" d="M410 160V100" marker-end="url(#g15-ic)"/>
+  <text class="sm" x="418" y="140">getStoredToken()</text>
+  <text class="sm" x="560" y="155">app (solid) vs tests (dashed)</text>
+</svg>
+<figcaption>The interceptor chain. In the app the last link is the real fetch backend. In tests, <code>provideHttpClientTesting()</code> swaps in a backend that parks requests until <code>HttpTestingController</code> answers them. The interceptor runs either way, which is why we can unit test it.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><h4>One helper for localStorage</h4>
+<p>The login response (<code>{ token, customerDTO }</code>) is stored as JSON under the key <code>user</code>. Login and register write it; the interceptor, guard and header read it. Putting that in one file means the key name and the parsing live in one place, and a corrupt value can't crash the app.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/auth-storage.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { AuthenticationResponse } from '../models/authentication-response';
+
+/** localStorage key the whole AuthenticationResponse ({ token, customerDTO }) is stored under. */
+export const USER_STORAGE_KEY = 'user';
+
+export function storeAuthenticatedUser(response: AuthenticationResponse): void {
+  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(response));
+}
+
+export function getStoredUser(): AuthenticationResponse | null {
+  const stored = localStorage.getItem(USER_STORAGE_KEY);
+  if (!stored) {
+    return null;
+  }
+  try {
+    return JSON.parse(stored) as AuthenticationResponse;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredToken(): string | undefined {
+  return getStoredUser()?.token;
+}</code></pre></figure>
+<p>Compare this with React. In Chapter 13 we wrapped auth state in an <code>AuthContext</code> provider with <code>useState</code>, so components re-render when you log in or out. Here the app keeps auth as plain functions over <code>localStorage</code>, because nothing on screen needs to react live to a login: login navigates to a new page, and sign-out navigates away. The idiomatic Angular equivalent of React's context is a signal-based service in the root injector. You'll build exactly that in this chapter's mission.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Yes, a JWT in <code>localStorage</code> can be read by any script on the page, so an XSS bug means a stolen token. The alternative, an <code>HttpOnly</code> cookie, can't be read by JavaScript but brings CSRF protection and cross-origin cookie settings into play. We chose the stateless Bearer token in Chapter 1's ADR and the backend is built for it. Keep the token short-lived, keep your Content Security Policy tight, and never <code>innerHTML</code> user input. Angular escapes interpolation by default, which helps a lot.</p></div>
+</li>
+
+<li><h4>The functional interceptor</h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx ng generate interceptor services/interceptor/auth</code></pre></figure>
+<p>The schematic writes <code>auth-interceptor.ts</code> with an <code>HttpInterceptorFn</code> that just calls <code>next(req)</code>. Rename it to <code>auth.interceptor.ts</code> (the repo's name) and fill it in:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/interceptor/auth.interceptor.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { HttpInterceptorFn } from '@angular/common/http';
+import { getStoredToken } from '../auth-storage';
+
+/**
+ * Functional interceptor: attaches `Authorization: Bearer &lt;token&gt;` to every outgoing
+ * request (customer API on :8080 and notification API on :8081) when a token is stored.
+ */
+export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  if (!token) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre></figure>
+<p>Two details carry the weight here. Requests are immutable, so we <code>clone</code>. And <code>setHeaders</code> <em>adds</em> to the existing headers. An old version of this app built <code>new HttpHeaders({ Authorization: … })</code>, which replaced every header the caller had set. There's a test for exactly that below. The comment mentions :8081: in Chapter 19 the notification service gets the same token through this same function, with no change.</p>
+<div class="callout theory"><p class="t">Theory: Chain of Responsibility</p><p><code>withInterceptors([a, b, c])</code> builds a chain: <code>a</code> gets the request and a <code>next</code> that runs <code>b</code>, and so on until the backend. Each link can modify the request, short-circuit with its own response (a cache), or pipe the response stream (retry, logging, a global 401 handler). It's the same pattern as the servlet filter chain and our <code>JWTAuthenticationFilter</code> from Chapter 9, just in the browser.</p></div>
+</li>
+
+<li><h4>Test the interceptor: four cases</h4>
+<p>Kind: a <strong>unit test</strong> of one function, with real <code>HttpClient</code> as the harness. We don't call <code>authInterceptor(req, next)</code> by hand. We register it the way the app does and make real calls, which proves the registration works too.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/interceptor/auth.interceptor.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { HttpClient, provideHttpClient, withInterceptors } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { authInterceptor } from './auth.interceptor';
+import { storeUser } from '../../../testing/test-helpers';
+
+describe('authInterceptor', () =&gt; {
+  let http: HttpClient;
+  let httpMock: HttpTestingController;
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({
+      providers: [
+        // Order matters: the real client with our interceptor, then the testing backend.
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting()
+      ]
+    });
+    http = TestBed.inject(HttpClient);
+    httpMock = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() =&gt; httpMock.verify());
+
+  it('adds "Authorization: Bearer &lt;token&gt;" when a user is stored', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('http://localhost:8080/api/v1/customers').subscribe();
+
+    const req = httpMock.expectOne('http://localhost:8080/api/v1/customers');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush([]);
+  });
+
+  it('also authenticates calls to the notification service', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('http://localhost:8081/api/v1/notifications').subscribe();
+
+    const req = httpMock.expectOne('http://localhost:8081/api/v1/notifications');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush([]);
+  });
+
+  it('keeps existing headers (unlike the old `new HttpHeaders(...)` version)', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('/api/x', { headers: { 'X-Trace': 'abc' } }).subscribe();
+
+    const req = httpMock.expectOne('/api/x');
+    expect(req.request.headers.get('X-Trace')).toBe('abc');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush({});
+  });
+
+  it('leaves the request untouched when nobody is logged in', () =&gt; {
+    http.get('/api/x').subscribe();
+
+    const req = httpMock.expectOne('/api/x');
+    expect(req.request.headers.has('Authorization')).toBe(false);
+    req.flush({});
+  });
+});</code></pre></figure>
+<p>The second test hits :8081 before the notification service exists. That's fine: it's just a URL string. It also documents that the token goes to <em>any</em> host the app calls, which leads straight into the next exercise.</p>
+<p>The helper <code>storeUser</code> writes a login response to <code>localStorage</code> the same way <code>LoginComponent</code> does. It lives in <code>src/testing/</code>, which <code>tsconfig.app.json</code> excludes from the production build:</p>
+<figure class="code"><figcaption>frontend/angular/src/testing/test-helpers.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { AuthenticationResponse } from '../app/models/authentication-response';
+import { USER_STORAGE_KEY } from '../app/services/auth-storage';
+
+/** Builds an (unsigned) JWT whose payload contains the given claims. Good enough for jwt-decode. */
+export function fakeJwt(claims: Record&lt;string, unknown&gt;): string {
+  const encode = (obj: unknown) =&gt;
+    btoa(JSON.stringify(obj)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(claims)}.signature`;
+}
+
+/** A JWT that expires `secondsFromNow` seconds from now (negative = already expired). */
+export function jwtExpiringIn(secondsFromNow: number): string {
+  return fakeJwt({ sub: 'jane@amigoscode.com', exp: Math.floor(Date.now() / 1000) + secondsFromNow });
+}
+
+/** Stores an AuthenticationResponse the same way LoginComponent does. */
+export function storeUser(token: string, overrides: Partial&lt;AuthenticationResponse&gt; = {}): void {
+  const response: AuthenticationResponse = {
+    token,
+    customerDTO: { id: 1, name: 'Jane', username: 'jane@amigoscode.com', roles: ['ROLE_USER'] },
+    ...overrides
+  };
+  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(response));
+}</code></pre></figure>
+<p>And because every test that stores a user would otherwise leak into the next one, a global setup file wipes storage after each test. It's wired in through <code>setupFiles</code> in <code>angular.json</code>:</p>
+<figure class="code"><figcaption>frontend/angular/src/test-setup.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">// Global test setup, runs before every spec file (see angular.json -&gt; test.options.setupFiles).
+// Angular's unit-test builder already initialises the TestBed environment (zoneless, jsdom).
+import { afterEach } from 'vitest';
+
+afterEach(() =&gt; {
+  localStorage.clear();
+});</code></pre></figure>
+<p>Add <code>src/test-setup.ts</code> and <code>src/testing/**/*.ts</code> to the <code>include</code> of <code>tsconfig.spec.json</code>, and exclude them in <code>tsconfig.app.json</code>. The repo's spec tsconfig also sets <code>"resolveJsonModule": true</code>, which Chapter 19 needs for the shared contract fixture.</p>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Close the interceptor's login gap (test first)</p>
+<p>The interceptor attaches a token to <em>every</em> request, including <code>POST /api/v1/auth/login</code>. Picture this: Jane's token expired yesterday, it's still in <code>localStorage</code>, she's back on the login page and submits. Her login request carries <code>Authorization: Bearer &lt;expired&gt;</code>. Our backend ignores the header on that public endpoint, but plenty of backends reject a request with a bad token before they even look at the route, and either way you're sending a credential where none is needed. Write a failing test that proves the gap, then fix the interceptor. The real repo still has this gap. This exercise is yours to fix.</p>
+<details><summary>Hint</summary><p>Store a user, POST to <code>http://localhost:8080/api/v1/auth/login</code>, and assert <code>req.request.headers.has('Authorization')</code> is <code>false</code>. Run it and watch it go red. In the interceptor, compare <code>req.url</code> with <code>environment.api.authUrl</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// auth.interceptor.spec.ts - add at the bottom
+describe('authInterceptor and the login endpoint', () =&gt; {
+  it('does not attach a stale token to /api/v1/auth/login', () =&gt; {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(withInterceptors([authInterceptor])), provideHttpClientTesting()]
+    });
+    const http = TestBed.inject(HttpClient);
+    const httpMock = TestBed.inject(HttpTestingController);
+    storeUser('stale-jwt');
+
+    http.post('http://localhost:8080/api/v1/auth/login', { username: 'jane@amigoscode.com', password: 'pw' }).subscribe();
+
+    const req = httpMock.expectOne('http://localhost:8080/api/v1/auth/login');
+    expect(req.request.headers.has('Authorization')).toBe(false);
+    req.flush({});
+    httpMock.verify();
+  });
+});
+
+// auth.interceptor.ts
+import { HttpInterceptorFn } from '@angular/common/http';
+import { getStoredToken } from '../auth-storage';
+import { environment } from '../../../environments/environment';
+
+export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  // Never send a (possibly stale) token to the login endpoint.
+  const isAuthCall = req.url.endsWith(environment.api.authUrl);
+  if (!token || isAuthCall) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre>
+<p>I ran this against the current interceptor first, and it fails exactly where it should:</p>
+<pre><code class="language-bash"> FAIL  angular  src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor and the login endpoint &gt; does not attach a stale token to /api/v1/auth/login
+AssertionError: expected true to be false // Object.is equality
+ ❯ src/app/services/interceptor/auth.interceptor.spec.ts:77:54
+     77|     expect(req.request.headers.has('Authorization')).toBe(false);
+ Test Files  1 failed (1)
+      Tests  1 failed | 4 passed (5)</code></pre>
+<p>With the fix, all five pass. Why <code>endsWith</code> on the config value rather than a hard-coded string? The URL comes from the same <code>environment</code> the service uses, so the two can't drift apart. A stricter version would also keep the token away from hosts you don't own, with an allowlist of <code>environment.api.baseUrl</code> and the notification URL. That's the version I'd ship on a real team, because it stops a third-party URL ever seeing your JWT.</p></details></div>
+
+<ol class="steps" start="4">
+<li><h4>The guard, with <code>jwt-decode</code></h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npm install jwt-decode@4
+npx ng generate guard services/guard/access --implements CanActivate</code></pre></figure>
+<p>The schematic writes <code>access-guard.ts</code> with a <code>CanActivateFn</code> that returns <code>true</code>. Rename it to <code>access.guard.ts</code> and write the real thing:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/guard/access.guard.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { inject } from '@angular/core';
+import { CanActivateFn, Router } from '@angular/router';
+import { jwtDecode } from 'jwt-decode';
+import { getStoredToken } from '../auth-storage';
+
+/** True when the JWT cannot be decoded or its `exp` claim (seconds since epoch) is in the past. */
+export function isTokenExpired(token: string, now: number = Date.now()): boolean {
+  try {
+    const { exp } = jwtDecode(token);
+    // Same semantics as @auth0/angular-jwt: a token without `exp` never expires.
+    return exp !== undefined &amp;&amp; exp * 1000 &lt;= now;
+  } catch {
+    return true;
+  }
+}
+
+/** Functional guard: lets the user in with a valid, non-expired token; otherwise redirects to /login. */
+export const accessGuard: CanActivateFn = () =&gt; {
+  const router = inject(Router);
+  const token = getStoredToken();
+  if (token &amp;&amp; !isTokenExpired(token)) {
+    return true;
+  }
+  return router.createUrlTree(['login']);
+};</code></pre></figure>
+<p>A few decisions worth naming:</p>
+<ul>
+  <li><strong><code>jwtDecode</code> doesn't verify the signature.</strong> It can't: the secret lives on the server (Chapter 9). The guard is a UX nicety ("don't show a page that will 401 anyway"), not security. The server checks every request.</li>
+  <li><strong><code>exp</code> is in seconds</strong>, <code>Date.now()</code> in milliseconds, hence <code>* 1000</code>. Getting that wrong is a classic: every token looks expired in 1970.</li>
+  <li><strong><code>now</code> is a parameter with a default.</strong> That's dependency injection the cheap way. Tests pass a fixed clock and never flake around midnight.</li>
+  <li><strong>Return a <code>UrlTree</code>, don't call <code>router.navigate</code>.</strong> The router treats the returned tree as a redirect, cancels the current navigation cleanly, and the guard stays a pure "decide" function.</li>
+  <li><strong>Why not <code>@auth0/angular-jwt</code>?</strong> The old app used it, but its peer dependencies stopped at old Angular versions and we only needed "is it expired". <code>jwt-decode</code> v4 is tiny and framework-free. Note the <em>named</em> export <code>jwtDecode</code>: v4 dropped the default export, as React's Chapter 13 also found.</li>
+</ul>
+<div class="callout fact"><p class="t">Fun fact</p><p>RFC 7519, the JWT spec, says the suggested pronunciation of JWT is "jot", same as the English word. Nobody in any standup I've attended has ever said "jot".</p></div>
+</li>
+
+<li><h4>Test the guard: six cases</h4>
+<p>Kind: <strong>unit</strong>. Two units, really. <code>isTokenExpired</code> is a pure function, so we test it with a fixed clock, no TestBed needed. <code>accessGuard</code> calls <code>inject(Router)</code>, so it has to run inside an injection context, and <code>TestBed.runInInjectionContext</code> provides one.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/guard/access.guard.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { ActivatedRouteSnapshot, Router, RouterStateSnapshot, UrlTree, provideRouter } from '@angular/router';
+import { accessGuard, isTokenExpired } from './access.guard';
+import { fakeJwt, jwtExpiringIn, storeUser } from '../../../testing/test-helpers';
+
+describe('accessGuard', () =&gt; {
+  // Functional guards must run inside an injection context.
+  const runGuard = () =&gt;
+    TestBed.runInInjectionContext(() =&gt;
+      accessGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot)
+    );
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+  });
+
+  it('allows navigation with a non-expired token', () =&gt; {
+    storeUser(jwtExpiringIn(60 * 60));
+    expect(runGuard()).toBe(true);
+  });
+
+  it('redirects to /login when the token is expired', () =&gt; {
+    storeUser(jwtExpiringIn(-60));
+
+    const result = runGuard();
+
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(TestBed.inject(Router).serializeUrl(result as UrlTree)).toBe('/login');
+  });
+
+  it('redirects to /login when nobody is logged in', () =&gt; {
+    const result = runGuard() as UrlTree;
+    expect(TestBed.inject(Router).serializeUrl(result)).toBe('/login');
+  });
+
+  it('redirects to /login when the token is garbage', () =&gt; {
+    storeUser('not-a-jwt');
+    expect(runGuard()).toBeInstanceOf(UrlTree);
+  });
+});
+
+describe('isTokenExpired', () =&gt; {
+  const now = Date.UTC(2026, 0, 1);
+
+  it('is false before exp and true at/after exp', () =&gt; {
+    const token = fakeJwt({ exp: now / 1000 + 10 });
+    expect(isTokenExpired(token, now)).toBe(false);
+    expect(isTokenExpired(token, now + 10_000)).toBe(true);
+  });
+
+  it('treats a token without exp as non-expiring (same as @auth0/angular-jwt)', () =&gt; {
+    expect(isTokenExpired(fakeJwt({ sub: 'x' }), now)).toBe(false);
+  });
+});</code></pre></figure>
+<p>The route and state snapshots are passed as <code>{} as ActivatedRouteSnapshot</code>. They're dummies in the test-double sense from Chapter 3: required by the signature, never used by our guard. The boundary test (<code>now + 10_000</code> is exactly <code>exp</code>) pins the <code>&lt;=</code>: a token is expired <em>at</em> its expiry second, not one after. The garbage-token case is the one that saves you in production, when a browser extension or an old app version leaves junk under the key <code>user</code>.</p>
+<p>This tests the guard as a function. It doesn't prove the guard is actually attached to <code>/customers</code> in the route table. Chapter 16 adds a routing test with <code>RouterTestingHarness</code> for exactly that, and Playwright checks it in a real browser.</p>
+</li>
+</ol>
+
+<h2 id="config-routes">Step 6: wire it up in <code>app.config.ts</code> and the routes</h2>
+
+<figure class="code"><figcaption>frontend/angular/src/app/app.config.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { ApplicationConfig, provideBrowserGlobalErrorListeners } from '@angular/core';
+import { provideRouter } from '@angular/router';
+import { provideHttpClient, withFetch, withInterceptors } from '@angular/common/http';
+import { providePrimeNG } from 'primeng/config';
+import { ConfirmationService, MessageService } from 'primeng/api';
+
+import { routes } from './app.routes';
+import { AppPreset } from './theme';
+import { authInterceptor } from './services/interceptor/auth.interceptor';
+import { environment } from '../environments/environment';
+
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideBrowserGlobalErrorListeners(),
+    provideRouter(routes),
+    provideHttpClient(withFetch(), withInterceptors([authInterceptor])),
+    providePrimeNG({
+      ripple: true,
+      theme: {
+        preset: AppPreset, // Aura + blue primary (see theme.ts)
+        options: { darkModeSelector: false }
+      },
+      ...(environment.primeNgLicenseKey ? { license: environment.primeNgLicenseKey } : {})
+    }),
+    MessageService,
+    ConfirmationService
+  ]
+};</code></pre></figure>
+
+<p>Read it as the root injector's shopping list. <code>provideBrowserGlobalErrorListeners()</code> came with the scaffold: it routes uncaught errors and unhandled promise rejections to Angular's <code>ErrorHandler</code>. <code>withFetch()</code> makes <code>HttpClient</code> use the Fetch API instead of XHR. <code>MessageService</code> and <code>ConfirmationService</code> are PrimeNG's toast and confirm-dialog services. They aren't <code>providedIn: 'root'</code>, so we list them here, and the tests have to list them too. There's no <code>provideZonelessChangeDetection()</code>: zoneless is simply the default now.</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/app.routes.ts (for now; Chapter 19 adds /activity)</figcaption>
+<pre><code class="language-typescript">import { Routes } from '@angular/router';
+import { accessGuard } from './services/guard/access.guard';
+
+export const routes: Routes = [
+  { path: '', redirectTo: 'login', pathMatch: 'full' },
+  {
+    path: 'login',
+    loadComponent: () =&gt; import('./components/login/login.component').then(m =&gt; m.LoginComponent)
+  },
+  {
+    path: 'register',
+    loadComponent: () =&gt; import('./components/register/register.component').then(m =&gt; m.RegisterComponent)
+  },
+  {
+    path: 'customers',
+    canActivate: [accessGuard],
+    loadComponent: () =&gt; import('./components/customer/customer.component').then(m =&gt; m.CustomerComponent)
+  },
+  // Chapter 19 inserts the guarded /activity route here, same shape as /customers.
+  { path: '**', redirectTo: 'login' }
+];</code></pre></figure>
+
+<p><code>loadComponent</code> with a dynamic <code>import()</code> makes every page its own lazy chunk. Users downloading the login page don't pay for the customer page's drawer and dialogs. You'll see the chunks named in the build output at the end of the chapter. Order matters: the router takes the first match, so <code>**</code> (anything) must come last. <code>pathMatch: 'full'</code> on the empty path stops it matching as a prefix of every URL.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Why does <code>accessGuard</code> return <code>router.createUrlTree(['login'])</code> instead of calling <code>router.navigate(['login'])</code> and returning <code>false</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">navigate() doesn't work inside guards in zoneless apps.</button>
+    <button data-k="b" type="button">UrlTree makes the redirect happen on the server.</button>
+    <button data-k="c" type="button">The router turns a returned UrlTree into a redirect of the current navigation. That avoids starting a second navigation, and the guard stays a pure decision you can assert on.</button>
+  </div>
+  <p class="explain">Returning a <code>UrlTree</code> is the recommended pattern. The router cancels the current navigation and redirects in one go. In tests we just <code>serializeUrl(result)</code> and compare with <code>'/login'</code>, with no spying on navigate.</p>
+</div>
+
+<h2 id="login-register">Step 7: login and register with typed reactive forms</h2>
+
+<ol class="steps">
+<li><h4>Generate the components</h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">npx ng generate component components/login --type=component
+npx ng generate component components/register --type=component --skip-tests</code></pre></figure>
+<p><code>--type=component</code> gives the classic <code>login.component.ts</code> file names and a <code>LoginComponent</code> class (I checked with CLI 22.3.1). Each comes with an <code>.html</code>, a <code>.scss</code> and a <code>should create</code> spec. We'll replace that stub spec with real tests. A test that only proves the constructor didn't throw isn't worth keeping.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>ng g c</code> is the short form of <code>ng generate component</code>. <code>-s</code> inlines styles, <code>-t</code> inlines the template, <code>--skip-tests</code> skips the spec, and <code>--dry-run</code> previews. <code>ng g s</code> is service, <code>ng g g</code> guard, <code>ng g interceptor</code> interceptor. I generate even tiny files, because the schematic gets the selector prefix and the imports right.</p></div>
+</li>
+
+<li><h4>The login component</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component, inject, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
+import { NonNullableFormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { Router } from '@angular/router';
+import { AvatarModule } from 'primeng/avatar';
+import { ButtonModule } from 'primeng/button';
+import { InputTextModule } from 'primeng/inputtext';
+import { MessageModule } from 'primeng/message';
+import { AuthenticationService } from '../../services/authentication/authentication.service';
+import { storeAuthenticatedUser } from '../../services/auth-storage';
+
+@Component({
+  selector: 'app-login',
+  imports: [ReactiveFormsModule, AvatarModule, ButtonModule, InputTextModule, MessageModule],
+  templateUrl: './login.component.html',
+  styleUrl: './login.component.scss'
+})
+export class LoginComponent {
+  private readonly authenticationService = inject(AuthenticationService);
+  private readonly router = inject(Router);
+
+  readonly errorMsg = signal('');
+  readonly submitting = signal(false);
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    username: ['', [Validators.required, Validators.email]],
+    password: ['', Validators.required]
+  });
+
+  login(): void {
+    if (this.form.invalid) {
+      this.form.markAllAsTouched();
+      return;
+    }
+    this.errorMsg.set('');
+    this.submitting.set(true);
+    this.authenticationService.login(this.form.getRawValue()).subscribe({
+      next: authenticationResponse =&gt; {
+        storeAuthenticatedUser(authenticationResponse);
+        this.submitting.set(false);
+        this.router.navigate(['customers']);
+      },
+      error: (err: HttpErrorResponse) =&gt; {
+        this.submitting.set(false);
+        const unauthorized = err.status === 401 || err.error?.statusCode === 401;
+        this.errorMsg.set(unauthorized
+          ? 'Login and / or password is incorrect'
+          : 'Something went wrong, please try again later');
+      }
+    });
+  }
+
+  register(): void {
+    this.router.navigate(['register']);
+  }
+}</code></pre></figure>
+<p>Look at the types. <code>this.form.getRawValue()</code> is <code>{ username: string; password: string }</code>. That's <code>NonNullableFormBuilder</code> at work, and it fits <code>AuthenticationRequest</code> without a cast. <code>errorMsg</code> and <code>submitting</code> are signals because the template shows them after an async HTTP callback: the zoneless rule from the theory section. The error branch checks both <code>err.status</code> and <code>err.error?.statusCode</code>, because the old version checked only the body and missed 401s that came without one.</p>
+<p>Now the template, trimmed to the form. The surrounding layout with the avatar, heading and "Enrol Now" panel is in the repo.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.html (trimmed)</figcaption>
+<pre><code class="language-html">@if (errorMsg()) {
+  &lt;p-message severity="error" class="mb-2 block" data-testid="login-error"&gt;{{ errorMsg() }}&lt;/p-message&gt;
+}
+&lt;form [formGroup]="form" (ngSubmit)="login()" novalidate&gt;
+  &lt;div class="field"&gt;
+    &lt;label for="email"&gt;Email&lt;/label&gt;
+    &lt;input formControlName="username" id="email" pInputText placeholder="Jane@amigoscode.com"
+           type="email" autocomplete="username" class="w-full"&gt;
+    @if (form.controls.username.touched &amp;&amp; form.controls.username.invalid) {
+      &lt;small class="p-error block mt-1" data-testid="email-error"&gt;A valid email is required&lt;/small&gt;
+    }
+  &lt;/div&gt;
+  &lt;div class="field"&gt;
+    &lt;label for="password"&gt;Password&lt;/label&gt;
+    &lt;input formControlName="password" id="password" pInputText placeholder="Password"
+           type="password" autocomplete="current-password" class="w-full"&gt;
+    @if (form.controls.password.touched &amp;&amp; form.controls.password.invalid) {
+      &lt;small class="p-error block mt-1" data-testid="password-error"&gt;Password is required&lt;/small&gt;
+    }
+  &lt;/div&gt;
+  &lt;p-button type="submit" label="Login" [fluid]="true" [disabled]="form.invalid" [loading]="submitting()" /&gt;
+&lt;/form&gt;
+&lt;p-button label="Don't have an account? Signup now." [link]="true" class="mt-2 block"
+          (onClick)="register()" /&gt;</code></pre></figure>
+<p>Template notes:</p>
+<ul>
+  <li><code>@if</code> is the built-in control flow (Angular 17+). It replaces <code>*ngIf</code> and needs no <code>CommonModule</code> import.</li>
+  <li><code>&lt;label for="email"&gt;</code> paired with <code>id="email"</code> isn't just accessibility hygiene. It's what lets Playwright say <code>getByLabel('Email')</code> in Chapter 16.</li>
+  <li><code>data-testid</code> appears only where there's no good role or label to query by: the error message, the inline validation.</li>
+  <li><code>&lt;p-button&gt;</code> with <code>[fluid]</code>, <code>[link]</code> and <code>severity</code> inputs. In PrimeNG 22 the old <code>pButton</code> directive no longer takes <code>label</code>/<code>icon</code> inputs, and the old <code>p-button-*</code> CSS classes became inputs. PrimeNG's own click output is <code>(onClick)</code>.</li>
+</ul>
+</li>
+
+<li><h4>Test the login component: six cases</h4>
+<p>Kind: <strong>component test</strong>. It's a unit test of the component class plus its template, rendered in jsdom. We fake <code>AuthenticationService</code> (a stub with a <code>vi.fn()</code>), so no HTTP is involved. It proves the form rules, what the user sees, and what the component does with success and failure. It doesn't prove the service sends the right request: the service spec already does that, and that split is deliberate.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Router, provideRouter } from '@angular/router';
+import { of, throwError } from 'rxjs';
+import { LoginComponent } from './login.component';
+import { AuthenticationService } from '../../services/authentication/authentication.service';
+import { AuthenticationResponse } from '../../models/authentication-response';
+
+describe('LoginComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;LoginComponent&gt;;
+  let component: LoginComponent;
+  let el: HTMLElement;
+  const authService = { login: vi.fn() };
+
+  const response: AuthenticationResponse = {
+    token: 'jwt',
+    customerDTO: { id: 1, username: 'jane@amigoscode.com', roles: ['ROLE_USER'] }
+  };
+
+  /** Types into an input the way a user would (sets value + fires `input`). */
+  function type(selector: string, value: string): void {
+    const input = el.querySelector&lt;HTMLInputElement&gt;(selector)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new Event('blur'));
+  }
+
+  const loginButton = () =&gt;
+    [...el.querySelectorAll('button')].find(b =&gt; b.textContent?.includes('Login'))!;
+
+  beforeEach(async () =&gt; {
+    authService.login.mockReset();
+    await TestBed.configureTestingModule({
+      imports: [LoginComponent],
+      providers: [provideRouter([]), { provide: AuthenticationService, useValue: authService }]
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(LoginComponent);
+    component = fixture.componentInstance;
+    el = fixture.nativeElement;
+    await fixture.whenStable();
+  });
+
+  it('starts invalid with a disabled Login button', () =&gt; {
+    expect(component.form.invalid).toBe(true);
+    expect(loginButton().disabled).toBe(true);
+  });
+
+  it('shows a validation message for an invalid email', async () =&gt; {
+    type('#email', 'not-an-email');
+    await fixture.whenStable();
+
+    expect(component.form.controls.username.hasError('email')).toBe(true);
+    expect(el.querySelector('[data-testid="email-error"]')?.textContent).toContain('valid email');
+  });
+
+  it('enables Login once both fields are valid', async () =&gt; {
+    type('#email', 'jane@amigoscode.com');
+    type('#password', 'password');
+    await fixture.whenStable();
+
+    expect(loginButton().disabled).toBe(false);
+  });
+
+  it('stores the response under "user" and navigates to /customers on success', async () =&gt; {
+    authService.login.mockReturnValue(of(response));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+
+    type('#email', 'jane@amigoscode.com');
+    type('#password', 'password');
+    await fixture.whenStable();
+    loginButton().click();
+    await fixture.whenStable();
+
+    expect(authService.login).toHaveBeenCalledWith({ username: 'jane@amigoscode.com', password: 'password' });
+    expect(JSON.parse(localStorage.getItem('user')!)).toEqual(response);
+    expect(navigate).toHaveBeenCalledWith(['customers']);
+  });
+
+  it('shows an error message on 401', async () =&gt; {
+    authService.login.mockReturnValue(
+      throwError(() =&gt; new HttpErrorResponse({ status: 401, statusText: 'Unauthorized' }))
+    );
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate');
+
+    component.form.setValue({ username: 'jane@amigoscode.com', password: 'wrong' });
+    component.login();
+    await fixture.whenStable();
+
+    expect(component.errorMsg()).toBe('Login and / or password is incorrect');
+    expect(el.querySelector('[data-testid="login-error"]')?.textContent).toContain('incorrect');
+    expect(navigate).not.toHaveBeenCalled();
+    expect(localStorage.getItem('user')).toBeNull();
+  });
+
+  it('does not call the backend when the form is invalid', () =&gt; {
+    component.login();
+    expect(authService.login).not.toHaveBeenCalled();
+  });
+});</code></pre></figure>
+<p>Line by line, the parts that matter:</p>
+<ul>
+  <li><code>const authService = { login: vi.fn() }</code> with <code>{ provide: AuthenticationService, useValue: authService }</code>. This is DI paying off: the component asks for <code>AuthenticationService</code> and the test injector hands it our object instead. Per test, <code>mockReturnValue(of(response))</code> makes it a <em>stub</em> (canned answer). <code>toHaveBeenCalledWith(...)</code> then uses it as a <em>mock</em> (verifying the interaction).</li>
+  <li><code>provideRouter([])</code> gives a real router with no routes. We <code>vi.spyOn(router, 'navigate').mockResolvedValue(true)</code>: a <em>spy</em> on a real object, with the real behaviour replaced so nothing actually navigates.</li>
+  <li><code>type()</code> sets <code>value</code> and dispatches <code>input</code> (which reactive forms listen to) and <code>blur</code> (which marks the control touched, so the error shows). That's what a user's keystrokes boil down to in the DOM.</li>
+  <li><code>await fixture.whenStable()</code> instead of the old <code>fixture.detectChanges()</code>. In a zoneless TestBed it waits until Angular has finished its scheduled render, including the one triggered by our input events. No <code>fakeAsync</code>, no <code>tick()</code>, no zone.js.</li>
+  <li>The 401 test uses <code>throwError(() =&gt; new HttpErrorResponse({ status: 401 }))</code> to play a failing backend, then checks four things: the signal, the DOM, no navigation, nothing stored. Testing the "nothing happened" side effects is what catches the bug where a failed login still navigates.</li>
+  <li>Two styles of acting: the success test clicks the real button (closest to the user), and the 401 test calls <code>component.login()</code> directly (faster, more focused). Both are legitimate. Use DOM interactions when the wiring is what you want to prove.</li>
+</ul>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> with the cursor inside one <code>it(...)</code> runs the nearest test through neotest, if you've set up a Vitest adapter. If neotest can't drive <code>ng test</code> on your setup, <code>:term npx ng test --include src/app/components/login</code> always works.</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>storeAuthenticatedUser</code> jumps to <code>auth-storage.ts</code>, and <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back.</li>
+  <li>In the template, <kbd>g</kbd><kbd>d</kbd> on <code>errorMsg()</code> jumps to the signal in the class. That's the Angular language server from <code>lang.angular</code>.</li>
+  <li><kbd>]</kbd><kbd>d</kbd> walks through diagnostics. <code>strictTemplates</code> errors show up right in the <code>.html</code>.</li>
+</ul></div>
+</li>
+
+<li><h4>The register component</h4>
+<p>Register creates a customer and then logs straight in with the same credentials. That's two HTTP calls in sequence, which is a job for RxJS: <code>switchMap</code> waits for the first call to succeed and switches to the second.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/register/register.component.ts (matches the repo; imports trimmed)</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-register',
+  imports: [ReactiveFormsModule, AvatarModule, ButtonModule, InputTextModule, MessageModule, SelectModule],
+  templateUrl: './register.component.html',
+  styleUrl: './register.component.scss'
+})
+export class RegisterComponent {
+  private readonly router = inject(Router);
+  private readonly customerService = inject(CustomerService);
+  private readonly authenticationService = inject(AuthenticationService);
+
+  readonly errorMsg = signal('');
+  readonly genders = [
+    { label: 'MALE', value: 'MALE' as const },
+    { label: 'FEMALE', value: 'FEMALE' as const }
+  ];
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    name: ['', Validators.required],
+    email: ['', [Validators.required, Validators.email]],
+    age: [null as number | null, [Validators.required, Validators.min(1)]],
+    password: ['', Validators.required],
+    gender: [null as 'MALE' | 'FEMALE' | null, Validators.required]
+  });
+
+  login(): void {
+    this.router.navigate(['login']);
+  }
+
+  createAccount(): void {
+    if (this.form.invalid) {
+      this.form.markAllAsTouched();
+      return;
+    }
+    this.errorMsg.set('');
+    const { name, email, age, password, gender } = this.form.getRawValue();
+    this.customerService
+      .registerCustomer({ name, email, password, age: age ?? undefined, gender: gender ?? undefined })
+      .pipe(switchMap(() =&gt; this.authenticationService.login({ username: email, password })))
+      .subscribe({
+        next: authenticationResponse =&gt; {
+          storeAuthenticatedUser(authenticationResponse);
+          this.router.navigate(['customers']);
+        },
+        error: (err: HttpErrorResponse) =&gt; {
+          const unauthorized = err.status === 401 || err.error?.statusCode === 401;
+          this.errorMsg.set(unauthorized
+            ? 'Login and / or password is incorrect'
+            : err.error?.message ?? 'Registration failed, please try again');
+        }
+      });
+  }
+}</code></pre></figure>
+<p><code>null as number | null</code> is how you tell typed forms "this control starts empty but holds a number". The <code>?? undefined</code> turns form nulls into "field absent" for the JSON body. The template has the same structure as login, with five fields and a <code>&lt;p-select formControlName="gender" inputId="gender" [options]="genders" optionLabel="label" optionValue="value"&gt;</code>. PrimeNG renamed Dropdown to Select back in v18. The error branch surfaces the backend's message, so a duplicate email shows "email already taken" from the 409 handler you wrote in Chapter 5.</p>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Write the register component's tests</p>
+<p>The repo has no spec for <code>RegisterComponent</code>. Chapter 16's coverage report will show it as a blind spot. Write two component tests with stubbed services: (1) a valid form registers, then logs in with the same email and password, stores the user and navigates to <code>/customers</code>; (2) a 409 from registration shows the backend's message and never calls login.</p>
+<details><summary>Hint</summary><p>Stub both services with <code>vi.fn()</code>. Return <code>of(undefined)</code> from <code>registerCustomer</code> and <code>of({ token: 'jwt', customerDTO: { id: 1 } })</code> from <code>login</code>. For the failure, use <code>throwError(() =&gt; new HttpErrorResponse({ status: 409, error: { message: 'email already taken' } }))</code>. Set the form with <code>form.setValue(...)</code> and call <code>createAccount()</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// src/app/components/register/register.component.spec.ts
+import { TestBed } from '@angular/core/testing';
+import { HttpErrorResponse } from '@angular/common/http';
+import { Router, provideRouter } from '@angular/router';
+import { of, throwError } from 'rxjs';
+import { RegisterComponent } from './register.component';
+import { CustomerService } from '../../services/customer/customer.service';
+import { AuthenticationService } from '../../services/authentication/authentication.service';
+
+describe('RegisterComponent', () =&gt; {
+  const customerService = { registerCustomer: vi.fn() };
+  const authService = { login: vi.fn() };
+
+  async function setup() {
+    customerService.registerCustomer.mockReset();
+    authService.login.mockReset();
+    TestBed.configureTestingModule({
+      imports: [RegisterComponent],
+      providers: [
+        provideRouter([]),
+        { provide: CustomerService, useValue: customerService },
+        { provide: AuthenticationService, useValue: authService }
+      ]
+    });
+    const fixture = TestBed.createComponent(RegisterComponent);
+    await fixture.whenStable();
+    return fixture;
+  }
+
+  const valid = { name: 'Jane', email: 'jane@amigoscode.com', age: 30, password: 'pw', gender: 'FEMALE' as const };
+
+  it('registers, logs in with the same credentials, stores the user and navigates', async () =&gt; {
+    const fixture = await setup();
+    customerService.registerCustomer.mockReturnValue(of(undefined));
+    authService.login.mockReturnValue(of({ token: 'jwt', customerDTO: { id: 1 } }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+
+    fixture.componentInstance.form.setValue(valid);
+    fixture.componentInstance.createAccount();
+
+    expect(customerService.registerCustomer).toHaveBeenCalledWith(valid);
+    expect(authService.login).toHaveBeenCalledWith({ username: 'jane@amigoscode.com', password: 'pw' });
+    expect(JSON.parse(localStorage.getItem('user')!).token).toBe('jwt');
+    expect(navigate).toHaveBeenCalledWith(['customers']);
+  });
+
+  it('shows the backend message when registration fails', async () =&gt; {
+    const fixture = await setup();
+    customerService.registerCustomer.mockReturnValue(
+      throwError(() =&gt; new HttpErrorResponse({ status: 409, error: { message: 'email already taken' } }))
+    );
+
+    fixture.componentInstance.form.setValue(valid);
+    fixture.componentInstance.createAccount();
+    await fixture.whenStable();
+
+    expect(authService.login).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.querySelector('[data-testid="register-error"]').textContent)
+      .toContain('email already taken');
+  });
+});</code></pre>
+<p>Both pass against the repo's component (I ran them). The second test is the valuable one. It proves <code>switchMap</code> never fires login after a failed register, and that the user sees the server's own words rather than a generic message.</p></details></div>
+
+<h2 id="shell">Step 8: the dashboard shell (menu, header, layout)</h2>
+
+<p>Every signed-in page shares a left menu and a top header. Rather than copy them into each page, <code>PageLayoutComponent</code> wraps them around an <code>&lt;ng-content /&gt;</code> slot. That's content projection, Angular's version of React's <code>children</code>.</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/page-layout/page-layout.component.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component } from '@angular/core';
+import { MenuBarComponent } from '../menu-bar/menu-bar.component';
+import { HeaderBarComponent } from '../header-bar/header-bar.component';
+
+/** Shared dashboard shell (side menu + header) used by every authenticated page. */
+@Component({
+  selector: 'app-page-layout',
+  imports: [MenuBarComponent, HeaderBarComponent],
+  template: `
+    &lt;div class="flex align-items-stretch" style="min-height: 100vh;"&gt;
+      &lt;nav class="flex flex-column align-items-stretch border-right-1 col-2 border-gray-200"&gt;
+        &lt;app-menu-bar /&gt;
+      &lt;/nav&gt;
+      &lt;div class="flex flex-column flex-grow-1"&gt;
+        &lt;app-header-bar /&gt;
+        &lt;main class="main-container p-3 flex-grow-1"&gt;
+          &lt;ng-content /&gt;
+        &lt;/main&gt;
+      &lt;/div&gt;
+    &lt;/div&gt;
+  `,
+  styles: `
+    .main-container {
+      background-color: #edf2f7;
+    }
+  `
+})
+export class PageLayoutComponent {}</code></pre></figure>
+
+<p>The menu is data plus a tiny item component. Items with a <code>routerLink</code> become real <code>&lt;a&gt;</code> links (with <code>routerLinkActive</code> highlighting); the rest are placeholders, as in the original design.</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-bar/menu-bar.component.ts (for now; Chapter 19 adds the Activity entry)</figcaption>
+<pre><code class="language-typescript">import { Component } from '@angular/core';
+import { MenuItem } from 'primeng/api';
+import { AvatarModule } from 'primeng/avatar';
+import { MenuItemComponent } from '../menu-item/menu-item.component';
+
+@Component({
+  selector: 'app-menu-bar',
+  imports: [AvatarModule, MenuItemComponent],
+  templateUrl: './menu-bar.component.html'
+})
+export class MenuBarComponent {
+  readonly menu: MenuItem[] = [
+    { label: 'Home', icon: 'pi pi-home' },
+    { label: 'Customers', icon: 'pi pi-users', routerLink: '/customers' },
+    // Chapter 19: { label: 'Activity', icon: 'pi pi-bell', routerLink: '/activity' },
+    { label: 'Settings', icon: 'pi pi-cog' }
+  ];
+}</code></pre></figure>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-item/menu-item.component.ts + .html (match the repo)</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-menu-item',
+  imports: [RouterLink, RouterLinkActive],
+  templateUrl: './menu-item.component.html',
+  styleUrl: './menu-item.component.scss'
+})
+export class MenuItemComponent {
+  readonly menuItem = input.required&lt;MenuItem&gt;();
+}
+
+// menu-item.component.html
+// @if (menuItem().routerLink) {
+//   &lt;a class="menu-link" [routerLink]="menuItem().routerLink" routerLinkActive="active"
+//      [routerLinkActiveOptions]="{ exact: true }"&gt;
+//     &lt;i [class]="menuItem().icon"&gt;&lt;/i&gt;{{ menuItem().label }}
+//   &lt;/a&gt;
+// } @else {
+//   &lt;span class="menu-link"&gt;&lt;i [class]="menuItem().icon"&gt;&lt;/i&gt;{{ menuItem().label }}&lt;/span&gt;
+// }</code></pre></figure>
+
+<p>The menu bar's template loops with <code>@for (item of menu; track item.label)</code>. <code>track</code> is mandatory in the new control flow. It tells Angular how to tell items apart, so it can move DOM nodes instead of rebuilding them. Its test, a <strong>component test</strong> that renders real router links, checks the generated <code>href</code>s:</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-bar/menu-bar.component.spec.ts (for now; Chapter 19 adds the Activity assertion)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { MenuBarComponent } from './menu-bar.component';
+
+describe('MenuBarComponent', () =&gt; {
+  it('renders router links for Customers and Activity', async () =&gt; {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+    const fixture = TestBed.createComponent(MenuBarComponent);
+    await fixture.whenStable();
+
+    const links: HTMLAnchorElement[] = [...fixture.nativeElement.querySelectorAll('a')];
+    const hrefs = links.map(a =&gt; [a.textContent?.trim(), a.getAttribute('href')]);
+    expect(hrefs).toContainEqual(['Customers', '/customers']);
+    // Chapter 19: expect(hrefs).toContainEqual(['Activity', '/activity']);
+  });
+});</code></pre></figure>
+
+<p>The header shows who's logged in and offers "Sign out". It reads the stored user once, at construction. That's fine because the header is created fresh on every page navigation.</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/header-bar/header-bar.component.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component, inject } from '@angular/core';
+import { Router } from '@angular/router';
+import { MenuItem } from 'primeng/api';
+import { AvatarModule } from 'primeng/avatar';
+import { ButtonModule } from 'primeng/button';
+import { MenuModule } from 'primeng/menu';
+import { getStoredUser } from '../../services/auth-storage';
+
+@Component({
+  selector: 'app-header-bar',
+  imports: [AvatarModule, ButtonModule, MenuModule],
+  templateUrl: './header-bar.component.html'
+})
+export class HeaderBarComponent {
+  private readonly router = inject(Router);
+  private readonly user = getStoredUser();
+
+  readonly username = this.user?.customerDTO?.username ?? '--';
+  readonly userRole = this.user?.customerDTO?.roles?.[0] ?? '--';
+
+  readonly items: MenuItem[] = [
+    { label: 'Profile', icon: 'pi pi-user' },
+    { label: 'Settings', icon: 'pi pi-cog' },
+    { separator: true },
+    {
+      label: 'Sign out',
+      icon: 'pi pi-sign-out',
+      command: () =&gt; {
+        localStorage.clear();
+        this.router.navigate(['login']);
+      }
+    }
+  ];
+}</code></pre></figure>
+
+<p>The template shows <code>{{ username }}</code> in a <code>&lt;p data-testid="header-username"&gt;</code> and opens a popup <code>&lt;p-menu #menu [popup]="true" [model]="items" appendTo="body" /&gt;</code> from a chevron button. Two <strong>component tests</strong> cover the logged-in and anonymous cases:</p>
+
+<figure class="code"><figcaption>frontend/angular/src/app/components/header-bar/header-bar.component.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { HeaderBarComponent } from './header-bar.component';
+import { storeUser } from '../../../testing/test-helpers';
+
+describe('HeaderBarComponent', () =&gt; {
+  beforeEach(() =&gt; TestBed.configureTestingModule({ providers: [provideRouter([])] }));
+
+  it('shows the stored username and first role', async () =&gt; {
+    storeUser('jwt');
+    const fixture = TestBed.createComponent(HeaderBarComponent);
+    await fixture.whenStable();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="header-username"]').textContent)
+      .toContain('jane@amigoscode.com');
+    expect(fixture.nativeElement.textContent).toContain('ROLE_USER');
+  });
+
+  it('falls back to "--" when nobody is logged in', async () =&gt; {
+    const fixture = TestBed.createComponent(HeaderBarComponent);
+    await fixture.whenStable();
+
+    expect(fixture.componentInstance.username).toBe('--');
+    expect(fixture.componentInstance.userRole).toBe('--');
+  });
+});</code></pre></figure>
+
+<p>Order matters in the first test. <code>storeUser</code> runs <em>before</em> <code>createComponent</code>, because the component reads storage in a field initialiser. Swap those lines and you'll get <code>--</code> and a confusing red test.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p><code>localStorage.clear()</code> on sign-out wipes <em>everything</em> on the origin, not just our <code>user</code> key. On <code>localhost:4200</code> that's harmless. On a shared domain with other apps it's rude. <code>localStorage.removeItem(USER_STORAGE_KEY)</code> is the polite version, and it's what the mission's <code>AuthStore</code> uses. Sign-out also has no test yet. Chapter 16 adds one.</p></div>
+
+<h2 id="customers">Step 9: the customer page, one component at a time</h2>
+
+<p>The customer page is three components. A presentational <strong>card</strong> takes a customer in and emits events out. A <strong>form</strong> creates or updates a customer and emits the result. The <strong>page</strong> owns the state, talks to the service, and wires the other two together. That split is the classic container/presentational pattern, the same as the React chapter's <code>CustomerCard</code> and its create/update drawers.</p>
+
+<ol class="steps">
+<li><h4>The card: signal inputs, outputs and a computed</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer-card/customer-card.component.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component, computed, input, output } from '@angular/core';
+import { CardModule } from 'primeng/card';
+import { BadgeModule } from 'primeng/badge';
+import { ButtonModule } from 'primeng/button';
+import { CustomerDTO } from '../../models/customer-dto';
+
+@Component({
+  selector: 'app-customer-card',
+  imports: [CardModule, BadgeModule, ButtonModule],
+  templateUrl: './customer-card.component.html',
+  styleUrl: './customer-card.component.scss'
+})
+export class CustomerCardComponent {
+  readonly customer = input.required&lt;CustomerDTO&gt;();
+  readonly customerIndex = input(0);
+
+  readonly delete = output&lt;CustomerDTO&gt;();
+  readonly update = output&lt;CustomerDTO&gt;();
+
+  readonly customerImage = computed(() =&gt; {
+    const gender = this.customer().gender === 'MALE' ? 'men' : 'women';
+    return `https://randomuser.me/api/portraits/${gender}/${this.customerIndex()}.jpg`;
+  });
+}</code></pre></figure>
+<p><code>input.required&lt;CustomerDTO&gt;()</code> replaces <code>@Input()</code>. The input <em>is</em> a signal, so <code>customerImage</code> can be a <code>computed</code> that re-derives automatically when the parent passes a different customer. <code>output&lt;CustomerDTO&gt;()</code> replaces <code>@Output() … = new EventEmitter()</code>. The template (trimmed) uses PrimeNG Card's template slots:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer-card/customer-card.component.html (trimmed)</figcaption>
+<pre><code class="language-html">&lt;p-card class="customer-card text-center" data-testid="customer-card"&gt;
+  &lt;ng-template #header&gt;
+    &lt;!-- cover image + &lt;img class="customer-avatar" [src]="customerImage()" [alt]="customer().name"&gt; --&gt;
+  &lt;/ng-template&gt;
+  &lt;p-badge [value]="'' + (customerIndex() + 1)" /&gt;
+  &lt;h2&gt;{{ customer().name }}&lt;/h2&gt;
+  &lt;p class="text-gray-600"&gt;{{ customer().email }}&lt;/p&gt;
+  &lt;p class="text-gray-600"&gt;{{ customer().age }} | {{ customer().gender }}&lt;/p&gt;
+  &lt;ng-template #footer&gt;
+    &lt;div class="flex justify-content-center gap-3"&gt;
+      &lt;p-button label="Update" severity="secondary" [outlined]="true" [rounded]="true"
+                (onClick)="update.emit(customer())" /&gt;
+      &lt;p-button label="Delete" severity="danger" [outlined]="true" [rounded]="true"
+                (onClick)="delete.emit(customer())" /&gt;
+    &lt;/div&gt;
+  &lt;/ng-template&gt;
+&lt;/p-card&gt;</code></pre></figure>
+<p><code>&lt;ng-template #header&gt;</code> is PrimeNG 22's template-reference syntax. It replaced the old <code>pTemplate="header"</code>.</p>
+<p>Test kind: <strong>component test</strong>, with no doubles at all, because the card has no dependencies. It's the cheapest kind of component test there is.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer-card/customer-card.component.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { CustomerCardComponent } from './customer-card.component';
+import { CustomerDTO } from '../../models/customer-dto';
+
+describe('CustomerCardComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;CustomerCardComponent&gt;;
+  const jane: CustomerDTO = { id: 1, name: 'Jane', email: 'jane@amigoscode.com', age: 30, gender: 'FEMALE' };
+
+  beforeEach(async () =&gt; {
+    fixture = TestBed.createComponent(CustomerCardComponent);
+    // Signal inputs are set with setInput(), not by assigning the property.
+    fixture.componentRef.setInput('customer', jane);
+    fixture.componentRef.setInput('customerIndex', 3);
+    await fixture.whenStable();
+  });
+
+  it('renders the customer details and a 1-based badge', () =&gt; {
+    const text = fixture.nativeElement.textContent;
+    expect(text).toContain('Jane');
+    expect(text).toContain('jane@amigoscode.com');
+    expect(text).toContain('30 | FEMALE');
+    expect(fixture.nativeElement.querySelector('p-badge').textContent).toContain('4');
+  });
+
+  it('derives the avatar URL from gender and index (computed signal)', () =&gt; {
+    expect(fixture.componentInstance.customerImage()).toBe('https://randomuser.me/api/portraits/women/3.jpg');
+    fixture.componentRef.setInput('customer', { ...jane, gender: 'MALE' });
+    expect(fixture.componentInstance.customerImage()).toBe('https://randomuser.me/api/portraits/men/3.jpg');
+  });
+
+  it('emits update / delete with the customer', () =&gt; {
+    const updated = vi.fn();
+    const deleted = vi.fn();
+    fixture.componentInstance.update.subscribe(updated);
+    fixture.componentInstance.delete.subscribe(deleted);
+
+    const buttons: HTMLButtonElement[] = [...fixture.nativeElement.querySelectorAll('button')];
+    buttons.find(b =&gt; b.textContent?.includes('Update'))!.click();
+    buttons.find(b =&gt; b.textContent?.includes('Delete'))!.click();
+
+    expect(updated).toHaveBeenCalledWith(jane);
+    expect(deleted).toHaveBeenCalledWith(jane);
+  });
+});</code></pre></figure>
+<p>Note <code>fixture.componentRef.setInput('customer', jane)</code>. Signal inputs are read-only from the outside, so you can't assign <code>component.customer = …</code>, and <code>setInput</code> is how a "parent" sets them in a test. The second test proves the <code>computed</code> recalculates: change the input, read the signal again, get a new URL, with no change detection call in between, because <code>computed</code> is pulled on read. The third subscribes to outputs (an <code>OutputEmitterRef</code> has <code>.subscribe</code>) and clicks the real buttons inside PrimeNG's <code>p-button</code>.</p>
+</li>
+
+<li><h4>The create/update form: typed form, <code>effect</code> and <code>untracked</code></h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/manage-customer/manage-customer.component.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { Component, computed, effect, inject, input, output, untracked } from '@angular/core';
+import { NonNullableFormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
+import { InputTextModule } from 'primeng/inputtext';
+import { SelectModule } from 'primeng/select';
+import { ButtonModule } from 'primeng/button';
+import { CustomerRegistrationRequest } from '../../models/customer-registration-request';
+
+type Gender = 'MALE' | 'FEMALE';
+
+@Component({
+  selector: 'app-manage-customer',
+  imports: [ReactiveFormsModule, InputTextModule, SelectModule, ButtonModule],
+  templateUrl: './manage-customer.component.html'
+})
+export class ManageCustomerComponent {
+  readonly customer = input&lt;CustomerRegistrationRequest&gt;({});
+  readonly operation = input&lt;'create' | 'update'&gt;('create');
+
+  readonly save = output&lt;CustomerRegistrationRequest&gt;();
+  readonly cancelled = output&lt;void&gt;();
+
+  readonly isCreate = computed(() =&gt; this.operation() === 'create');
+  readonly genders: { label: string; value: Gender }[] = [
+    { label: 'MALE', value: 'MALE' },
+    { label: 'FEMALE', value: 'FEMALE' }
+  ];
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    name: ['', Validators.required],
+    email: ['', [Validators.required, Validators.email]],
+    age: [null as number | null, [Validators.required, Validators.min(1)]],
+    password: [''],
+    gender: [null as Gender | null]
+  });
+
+  constructor() {
+    // Whenever the parent hands us a different customer / operation, reset the form.
+    effect(() =&gt; {
+      const customer = this.customer();
+      const isCreate = this.isCreate();
+      // untracked(): only the two inputs above are dependencies of this effect.
+      untracked(() =&gt; {
+        const { password, gender } = this.form.controls;
+        password.setValidators(isCreate ? Validators.required : null);
+        gender.setValidators(isCreate ? Validators.required : null);
+        this.form.reset({
+          name: customer.name ?? '',
+          email: customer.email ?? '',
+          age: customer.age ?? null,
+          password: '',
+          gender: customer.gender ?? null
+        });
+      });
+    });
+  }
+
+  onSubmit(): void {
+    if (this.form.invalid) {
+      this.form.markAllAsTouched();
+      return;
+    }
+    const { name, email, age, password, gender } = this.form.getRawValue();
+    const request: CustomerRegistrationRequest = {
+      id: this.customer().id,
+      name,
+      email,
+      age: age ?? undefined
+    };
+    if (this.isCreate()) {
+      request.password = password;
+      request.gender = gender ?? undefined;
+    }
+    this.save.emit(request);
+  }
+}</code></pre></figure>
+<p>This is the one place we use <code>effect</code>, and it's a good example of when to. Reactive forms aren't signals, so something has to sync "the inputs changed" into "reset the form". The effect reads <code>customer()</code> and <code>isCreate()</code>, which become its dependencies, then does the form work inside <code>untracked()</code>. Without <code>untracked</code>, any signal read while resetting the form would also become a dependency, and you could get an effect that re-triggers itself. The validator toggle is a business rule: password and gender are required to create, but the update endpoint (<code>CustomerUpdateRequest</code>) doesn't accept them, so they're hidden and optional when updating.</p>
+<p>The outputs are named <code>save</code> and <code>cancelled</code>, not <code>submit</code> and <code>cancel</code>, so they don't shadow native DOM events of the same name. That's a subtle source of double-firing handlers.</p>
+<p>The template has the usual fields, plus <code>@if (isCreate()) { … password and gender … }</code> and a <code>&lt;p-select … appendTo="body" /&gt;</code>. That <code>appendTo</code> matters because the form lives inside a drawer, and without it the dropdown overlay gets clipped by the drawer's overflow.</p>
+<p>Test kind: <strong>component test</strong> of form logic, seven cases. Here's the instructive core. The full file has "rejects invalid email and non-positive age", "shows password and gender fields in create mode" and "does not emit when invalid" too.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/manage-customer/manage-customer.component.spec.ts (trimmed to 4 of 7 tests)</figcaption>
+<pre><code class="language-typescript">describe('ManageCustomerComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;ManageCustomerComponent&gt;;
+  let component: ManageCustomerComponent;
+  const submitButton = (): HTMLButtonElement =&gt;
+    [...fixture.nativeElement.querySelectorAll('button')].find(
+      (b: HTMLButtonElement) =&gt; b.textContent?.includes('Submit')
+    );
+
+  beforeEach(async () =&gt; {
+    fixture = TestBed.createComponent(ManageCustomerComponent);
+    component = fixture.componentInstance;
+    await fixture.whenStable();
+  });
+
+  describe('create mode', () =&gt; {
+    it('requires name, email, age, password and gender', async () =&gt; {
+      expect(component.form.invalid).toBe(true);
+      expect(submitButton().disabled).toBe(true);
+
+      component.form.patchValue({ name: 'Jane', email: 'jane@amigoscode.com', age: 30 });
+      expect(component.form.invalid).toBe(true); // password + gender still missing
+
+      component.form.patchValue({ password: 'secret', gender: 'FEMALE' });
+      await fixture.whenStable();
+      expect(component.form.valid).toBe(true);
+      expect(submitButton().disabled).toBe(false);
+    });
+
+    it('emits the full registration request on submit', () =&gt; {
+      const save = vi.fn();
+      component.save.subscribe(save);
+      component.form.setValue({
+        name: 'Jane', email: 'jane@amigoscode.com', age: 30, password: 'secret', gender: 'FEMALE'
+      });
+
+      component.onSubmit();
+
+      expect(save).toHaveBeenCalledWith({
+        id: undefined, name: 'Jane', email: 'jane@amigoscode.com', age: 30, password: 'secret', gender: 'FEMALE'
+      });
+    });
+  });
+
+  describe('update mode', () =&gt; {
+    beforeEach(async () =&gt; {
+      fixture.componentRef.setInput('operation', 'update');
+      fixture.componentRef.setInput('customer', { id: 5, name: 'John', email: 'john@amigoscode.com', age: 40 });
+      await fixture.whenStable();
+    });
+
+    it('pre-fills the form from the customer input and is valid without password/gender', () =&gt; {
+      expect(component.form.controls.name.value).toBe('John');
+      expect(component.form.valid).toBe(true);
+      expect(fixture.nativeElement.querySelector('#customer-password')).toBeNull();
+    });
+
+    it('emits only updatable fields plus the id', () =&gt; {
+      const save = vi.fn();
+      component.save.subscribe(save);
+      component.form.patchValue({ name: 'Johnny' });
+
+      component.onSubmit();
+
+      expect(save).toHaveBeenCalledWith({ id: 5, name: 'Johnny', email: 'john@amigoscode.com', age: 40 });
+    });
+  });
+});</code></pre></figure>
+<p>The update-mode <code>beforeEach</code> is the real test of the <code>effect</code>. We set two inputs, <code>await fixture.whenStable()</code> lets Angular run the effect, and then the form holds John's data and password is no longer required. If someone deletes the <code>untracked</code> or the validator toggle, this test goes red. The last test pins the API contract: an update sends <code>{ id, name, email, age }</code> and nothing else. That's why there's no <code>toEqual(expect.objectContaining(...))</code> here: we want the exact shape.</p>
+</li>
+
+<li><h4>The page: signals for every piece of state</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.ts (matches the repo; imports trimmed)</figcaption>
+<pre><code class="language-typescript">@Component({
+  selector: 'app-customer',
+  imports: [
+    ButtonModule, DrawerModule, ConfirmDialogModule, ToastModule, ProgressSpinnerModule,
+    CustomerCardComponent, ManageCustomerComponent, PageLayoutComponent
+  ],
+  templateUrl: './customer.component.html'
+})
+export class CustomerComponent implements OnInit {
+  private readonly customerService = inject(CustomerService);
+  private readonly messageService = inject(MessageService);
+  private readonly confirmationService = inject(ConfirmationService);
+
+  readonly display = signal(false);
+  readonly operation = signal&lt;'create' | 'update'&gt;('create');
+  readonly customers = signal&lt;CustomerDTO[]&gt;([]);
+  readonly customer = signal&lt;CustomerRegistrationRequest&gt;({});
+  readonly loading = signal(false);
+
+  ngOnInit(): void {
+    this.findAllCustomers();
+  }
+
+  private findAllCustomers(): void {
+    this.loading.set(true);
+    this.customerService.findAll().subscribe({
+      next: data =&gt; {
+        this.customers.set(data);
+        this.loading.set(false);
+      },
+      error: () =&gt; this.loading.set(false)
+    });
+  }
+
+  save(customer: CustomerRegistrationRequest): void {
+    const isCreate = this.operation() === 'create';
+    const request$ = isCreate
+      ? this.customerService.registerCustomer(customer)
+      : this.customerService.updateCustomer(customer.id, customer);
+
+    request$.subscribe({
+      next: () =&gt; {
+        this.findAllCustomers();
+        this.cancel();
+        this.messageService.add({
+          severity: 'success',
+          summary: isCreate ? 'Customer saved' : 'Customer updated',
+          detail: `Customer ${customer.name} was successfully ${isCreate ? 'saved' : 'updated'}`
+        });
+      }
+    });
+  }
+
+  deleteCustomer(customer: CustomerDTO): void {
+    this.confirmationService.confirm({
+      header: 'Delete customer',
+      message: `Are you sure you want to delete ${customer.name}? You can't undo this action afterwards`,
+      accept: () =&gt; {
+        this.customerService.deleteCustomer(customer.id).subscribe({
+          next: () =&gt; {
+            this.findAllCustomers();
+            this.messageService.add({
+              severity: 'success',
+              summary: 'Customer deleted',
+              detail: `Customer ${customer.name} was successfully deleted`
+            });
+          }
+        });
+      }
+    });
+  }
+
+  updateCustomer(customerDTO: CustomerDTO): void {
+    this.customer.set({ ...customerDTO });
+    this.operation.set('update');
+    this.display.set(true);
+  }
+
+  createCustomer(): void {
+    this.customer.set({});
+    this.operation.set('create');
+    this.display.set(true);
+  }
+
+  cancel(): void {
+    this.display.set(false);
+    this.customer.set({});
+    this.operation.set('create');
+  }
+}</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.html (matches the repo)</figcaption>
+<pre><code class="language-html">&lt;p-drawer
+  [(visible)]="display"
+  position="right"
+  [style]="{ width: '32rem' }"
+  [header]="operation() === 'update' ? 'Update customer' : 'New customer'"
+&gt;
+  &lt;app-manage-customer
+    [customer]="customer()"
+    [operation]="operation()"
+    (save)="save($event)"
+    (cancelled)="cancel()"
+  /&gt;
+&lt;/p-drawer&gt;
+
+&lt;app-page-layout&gt;
+  &lt;p-button icon="pi pi-plus" label="Create customer" severity="success" (onClick)="createCustomer()" /&gt;
+
+  @if (loading() &amp;&amp; customers().length === 0) {
+    &lt;div class="flex justify-content-center mt-6"&gt;
+      &lt;p-progress-spinner ariaLabel="Loading customers" /&gt;
+    &lt;/div&gt;
+  } @else {
+    &lt;div class="flex justify-content-center align-items-start flex-wrap gap-5 mt-4"&gt;
+      @for (customer of customers(); track customer.id; let index = $index) {
+        &lt;app-customer-card
+          [customer]="customer"
+          [customerIndex]="index"
+          (delete)="deleteCustomer($event)"
+          (update)="updateCustomer($event)"
+        /&gt;
+      } @empty {
+        &lt;p class="text-gray-600" data-testid="no-customers"&gt;No customers yet.&lt;/p&gt;
+      }
+    &lt;/div&gt;
+  }
+&lt;/app-page-layout&gt;
+
+&lt;p-confirm-dialog
+  icon="pi pi-exclamation-triangle"
+  acceptLabel="Delete"
+  acceptButtonStyleClass="p-button-danger"
+  acceptIcon="pi pi-trash"
+  rejectLabel="Cancel"
+/&gt;
+&lt;p-toast position="bottom-center" /&gt;</code></pre></figure>
+<p>What to notice:</p>
+<ul>
+  <li><code>[(visible)]="display"</code> is two-way binding straight onto a signal. The drawer's close button sets <code>display</code> to <code>false</code> for us.</li>
+  <li><code>@for … track customer.id</code> with <code>@empty</code> for the "No customers yet." state. <code>$index</code> is a built-in loop variable.</li>
+  <li>The spinner only shows while loading <em>and</em> the list is empty. After a save we reload in the background, and the cards stay on screen instead of flashing to a spinner.</li>
+  <li>After every write we call <code>findAllCustomers()</code> again rather than patching the local array. One extra GET, but the screen always shows what the server actually has: the ids it assigned, the 409s it rejected. On a four-screen app that's the right trade.</li>
+  <li>Compared with React: Chapter 13's page kept <code>customers</code> in <code>useState</code> and fetched in a <code>useEffect</code>. Here it's a signal and <code>ngOnInit</code>. Same idea, but signals can be read anywhere, not just during render.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: errors on save are swallowed</p><p><code>save()</code> subscribes with only <code>next</code>. If the server answers 409 (duplicate email) or 400, the user sees nothing. The drawer just stays open. RxJS rethrows an error nobody handled asynchronously, so at best it ends up as an uncaught error in the console (where <code>provideBrowserGlobalErrorListeners</code> can log it), never as a message on screen. That's a real gap in the repo. Fixing it, with a test, is part of this chapter's mission.</p></div>
+<p>Test kind: <strong>component test with a mocked service</strong>, five cases. The page is a container, so the interesting things to prove are the orchestration: what it renders for what data, and which service calls each user action causes.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.spec.ts (matches the repo)</figcaption>
+<pre><code class="language-typescript">import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { ConfirmationService, MessageService } from 'primeng/api';
+import { of, Subject } from 'rxjs';
+import { CustomerComponent } from './customer.component';
+import { CustomerService } from '../../services/customer/customer.service';
+import { CustomerDTO } from '../../models/customer-dto';
+
+const customers: CustomerDTO[] = [
+  { id: 1, name: 'Jane', email: 'jane@amigoscode.com', age: 30, gender: 'FEMALE' },
+  { id: 2, name: 'John', email: 'john@amigoscode.com', age: 40, gender: 'MALE' }
+];
+
+describe('CustomerComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;CustomerComponent&gt;;
+  let el: HTMLElement;
+  let customerService: {
+    findAll: ReturnType&lt;typeof vi.fn&gt;;
+    registerCustomer: ReturnType&lt;typeof vi.fn&gt;;
+    updateCustomer: ReturnType&lt;typeof vi.fn&gt;;
+    deleteCustomer: ReturnType&lt;typeof vi.fn&gt;;
+  };
+
+  async function setup(findAll$ = of(customers)) {
+    customerService = {
+      findAll: vi.fn().mockReturnValue(findAll$),
+      registerCustomer: vi.fn().mockReturnValue(of(undefined)),
+      updateCustomer: vi.fn().mockReturnValue(of(undefined)),
+      deleteCustomer: vi.fn().mockReturnValue(of(undefined))
+    };
+    await TestBed.configureTestingModule({
+      imports: [CustomerComponent],
+      providers: [
+        provideRouter([]),
+        MessageService,
+        ConfirmationService,
+        { provide: CustomerService, useValue: customerService }
+      ]
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(CustomerComponent);
+    el = fixture.nativeElement;
+    await fixture.whenStable();
+  }
+
+  it('renders one card per customer returned by the service', async () =&gt; {
+    await setup();
+
+    const cards = el.querySelectorAll('[data-testid="customer-card"]');
+    expect(cards.length).toBe(2);
+    expect(cards[0].textContent).toContain('Jane');
+    expect(cards[1].textContent).toContain('john@amigoscode.com');
+    expect(fixture.componentInstance.customers()).toEqual(customers);
+  });
+
+  it('shows a spinner while loading and the empty state afterwards', async () =&gt; {
+    const response$ = new Subject&lt;CustomerDTO[]&gt;();
+    await setup(response$);
+
+    expect(fixture.componentInstance.loading()).toBe(true);
+    expect(el.querySelector('p-progress-spinner')).not.toBeNull();
+
+    response$.next([]);
+    await fixture.whenStable();
+
+    expect(fixture.componentInstance.loading()).toBe(false);
+    expect(el.querySelector('[data-testid="no-customers"]')).not.toBeNull();
+  });
+
+  it('createCustomer() opens the drawer in create mode', async () =&gt; {
+    await setup();
+    const component = fixture.componentInstance;
+
+    component.createCustomer();
+
+    expect(component.display()).toBe(true);
+    expect(component.operation()).toBe('create');
+  });
+
+  it('save() in update mode calls updateCustomer, reloads and closes the drawer', async () =&gt; {
+    await setup();
+    const component = fixture.componentInstance;
+    component.updateCustomer(customers[0]);
+
+    component.save({ ...customers[0], name: 'Janet' });
+
+    expect(customerService.updateCustomer).toHaveBeenCalledWith(1, expect.objectContaining({ name: 'Janet' }));
+    expect(customerService.findAll).toHaveBeenCalledTimes(2);
+    expect(component.display()).toBe(false);
+  });
+
+  it('deleteCustomer() deletes after the user confirms', async () =&gt; {
+    await setup();
+    const confirm = vi
+      .spyOn(TestBed.inject(ConfirmationService), 'confirm')
+      .mockImplementation(c =&gt; { c.accept?.(); return TestBed.inject(ConfirmationService); });
+
+    fixture.componentInstance.deleteCustomer(customers[1]);
+
+    expect(confirm).toHaveBeenCalled();
+    expect(customerService.deleteCustomer).toHaveBeenCalledWith(2);
+  });
+});</code></pre></figure>
+<p>The parts that matter:</p>
+<ul>
+  <li><strong><code>setup(findAll$)</code></strong> is a factory instead of a fixed <code>beforeEach</code>, so each test chooses what <code>findAll</code> returns <em>before</em> the component's <code>ngOnInit</code> fires.</li>
+  <li><strong>The <code>Subject</code> trick</strong> in the spinner test. <code>of(customers)</code> emits synchronously, so you'd never see the loading state. A <code>Subject</code> emits only when we call <code>next</code>, which lets us freeze time between "request sent" and "response arrived" and assert on the spinner. That's the cleanest way to test loading states, and it needs no fake timers.</li>
+  <li><strong><code>findAll</code> called twice</strong> proves "reload after save": once on init, once after the update.</li>
+  <li><strong>The confirm spy</strong> calls the <code>accept</code> callback itself. That simulates "the user clicked Delete in the dialog" without rendering PrimeNG's overlay. We test our code, not PrimeNG's.</li>
+  <li><strong><code>MessageService</code> and <code>ConfirmationService</code></strong> must be provided because the real ones aren't root-provided (Step 6). Forget them and you get <code>NullInjectorError: No provider for MessageService</code>, the most common Angular test error there is.</li>
+</ul>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in <code>customer.component.ts</code> lists document symbols (<code>save</code>, <code>deleteCustomer</code>, the signals) to jump around.</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>findAllCustomers</code> shows its three callers: init, after save, after delete.</li>
+  <li>In the spec, <kbd>*</kbd> on <code>customerService</code> then <kbd>n</kbd> / <kbd>N</kbd> walks every use of the fake.</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on an unresolved <code>Subject</code> offers "Add import from rxjs".</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="quiz" data-answer="a">
+  <p class="q">In the spinner test, why does <code>setup()</code> get a <code>new Subject()</code> instead of <code>of([])</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">of([]) emits synchronously during ngOnInit, so loading would already be false by the time we assert. The Subject lets the test decide when the "response" arrives.</button>
+    <button data-k="b" type="button">Subjects are required for HttpClient mocks in zoneless apps.</button>
+    <button data-k="c" type="button">of([]) would trigger a real HTTP call.</button>
+  </div>
+  <p class="explain">The component sets <code>loading</code> to <code>true</code>, subscribes, and with <code>of([])</code> immediately gets the value and sets it back to <code>false</code>. A <code>Subject</code> holds the response until <code>response$.next([])</code>, giving us a window to see the spinner.</p>
+</div>
+
+<h2 id="prove">Prove it: tests, build and a real login</h2>
+
+<p>At this point you've written ten spec files. Run the whole suite. One honest note on the numbers: the repo already contains the Chapter 19 files, so to reproduce exactly this chapter's state I ran the final repo's suite <em>excluding</em> the two specs Chapter 19 adds. Your from-scratch project gives the same 10 files and 40 tests.</p>
+
+<div class="checkpoint"><p class="t">Checkpoint: 40 green tests</p>
+<figure class="code"><figcaption>Terminal (real output; final repo minus the Chapter 19 specs)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --exclude 'app/components/activity/**' --exclude 'app/services/notification/**'
+✔ Building...
+
+ RUN  v5.1.2 /Users/…/full-stack-professional/frontend/angular
+
+ Test Files  10 passed (10)
+      Tests  40 passed (40)
+   Duration  5.06s (environment 66%, setup 17%, import 9%, tests 5%, transform 3%, worker 1%)</code></pre></figure>
+<p>Then build for production. Every page is its own lazy chunk (this is the final repo build, so it also lists the Chapter 19 <code>activity-component</code> chunk):</p>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npm run build
+✔ Building...
+Initial chunk files | Names              |  Raw size | Estimated transfer size
+main-UUCUJJMS.js    | main               | 531.84 kB |               125.40 kB
+styles-JSVT7JKX.css | styles             | 352.06 kB |                19.69 kB
+                    | Initial total      | 883.90 kB |               145.09 kB
+
+Lazy chunk files    | Names              |  Raw size | Estimated transfer size
+chunk-eimDwz_D.js   | customer-component | 121.20 kB |                22.68 kB
+chunk-CY-fP4u_.js   | register-component |   4.73 kB |                 1.90 kB
+chunk-BDTUP-Tf.js   | login-component    |   4.22 kB |                 1.74 kB
+...
+Application bundle generation complete. [3.472 seconds]</code></pre></figure>
+<p>Finally, the real thing. Start the backend from Chapter 12 (compose maps the API to host port 8088, so either run the API locally on 8080 with <code>./mvnw spring-boot:run</code>, or point <code>environment.development.ts</code> at <code>http://localhost:8088</code> for the session). Then run <code>npm start</code>, open <code>http://localhost:4200</code>, register an account, and you land on the customer cards. Create one, update its age, delete it. Watch the Network tab: every call after login carries <code>Authorization: Bearer eyJ…</code>. Open DevTools → Application → Local Storage and delete the <code>user</code> key, then reload <code>/customers</code>: the guard bounces you to <code>/login</code>.</p></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>AngularJS (the 1.x line) was started in 2009 by Miško Hevery and Adam Abrons and released in 2010. "Angular" without the JS, the version 2 rewrite in TypeScript, shipped in 2016, and since then a new major version has come out roughly every six months. That's how we got to 22.</p></div>
+
+<h2 id="test-map">The Angular test map so far</h2>
+
+<p>Here's every spec from this chapter: what it tests, what kind of test it is, and what it can and can't prove. Chapter 16 adds a routing test, Playwright e2e and coverage. Chapter 19 adds the Activity specs, and Chapter 20 the full-stack journeys.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>What</th><th>Spec file</th><th>Tests</th><th>Type</th><th>Proves</th><th>Doesn't prove</th></tr></thead>
+<tbody>
+<tr><td>Login HTTP call</td><td><code>authentication.service.spec.ts</code></td><td>2</td><td>unit (fake HTTP backend)</td><td>URL, verb, body; response and 401 passed through</td><td>that the real API agrees</td></tr>
+<tr><td>Customer HTTP calls</td><td><code>customer.service.spec.ts</code></td><td>4</td><td>unit (fake HTTP backend)</td><td>GET/POST/PUT/DELETE paths and bodies</td><td>server behaviour</td></tr>
+<tr><td>Token on requests</td><td><code>auth.interceptor.spec.ts</code></td><td>4</td><td>unit (real HttpClient pipeline)</td><td>header added, existing headers kept, nothing when anonymous</td><td>that the backend accepts it</td></tr>
+<tr><td>Route protection logic</td><td><code>access.guard.spec.ts</code></td><td>6</td><td>unit (pure function + injection context)</td><td>valid/expired/missing/garbage tokens; expiry boundary</td><td>that <code>/customers</code> actually uses the guard (Ch 16)</td></tr>
+<tr><td>Login page</td><td><code>login.component.spec.ts</code></td><td>6</td><td>component (stub service, spy router)</td><td>validation, button state, store + navigate, 401 message</td><td>the real HTTP call (covered by the service spec)</td></tr>
+<tr><td>Menu links</td><td><code>menu-bar.component.spec.ts</code></td><td>1</td><td>component (real router links)</td><td><code>href</code>s rendered</td><td>navigation in a browser (Ch 16 e2e)</td></tr>
+<tr><td>Header</td><td><code>header-bar.component.spec.ts</code></td><td>2</td><td>component</td><td>stored username/role, anonymous fallback</td><td>sign-out (exercise in Ch 16)</td></tr>
+<tr><td>Customer card</td><td><code>customer-card.component.spec.ts</code></td><td>3</td><td>component (no doubles)</td><td>rendering, <code>computed</code> avatar, outputs</td><td>PrimeNG styling</td></tr>
+<tr><td>Create/update form</td><td><code>manage-customer.component.spec.ts</code></td><td>7</td><td>component (form logic)</td><td>validators per mode, <code>effect</code> pre-fill, emitted payload shape</td><td>what the page does with it</td></tr>
+<tr><td>Customer page</td><td><code>customer.component.spec.ts</code></td><td>5</td><td>component (mocked service)</td><td>cards, spinner/empty, drawer, update + reload, confirm then delete</td><td>real dialogs, real HTTP</td></tr>
+<tr><td colspan="2"><strong>Total</strong></td><td><strong>40</strong></td><td colspan="3">10 files, about 5 s</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Notice what's missing: <code>RegisterComponent</code> and <code>PageLayoutComponent</code> have no specs. The layout is pure markup, so a test would just repeat the template. Register is a real gap, which is why it was this chapter's exercise. Don't chase 100% coverage. Chase "every decision the code makes has a test that would notice if it changed".</p></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">The login component spec replaces <code>AuthenticationService</code> with a stub. What would you lose if you used the real service plus <code>HttpTestingController</code> instead?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Nothing. It would be strictly better.</button>
+    <button data-k="b" type="button">Isolation. The test would also depend on the service's URL and request shape, so a URL change would break both specs, and every test would need expectOne/flush plumbing. You gain a little integration confidence in exchange.</button>
+    <button data-k="c" type="button">The ability to test the 401 path.</button>
+  </div>
+  <p class="explain">Both are valid choices. Stubbing the service keeps the component test about the component. Going through the real service plus a fake backend is the "integration-style" variant. Chapter 19's Activity spec uses it, and Chapter 16's mission does the same for register. Pick one per spec deliberately.</p>
+</div>
+
+<h2 id="mission">Mission: a signal-based AuthStore (and stop swallowing save errors)</h2>
+
+<div class="mission"><p class="t">Build the Angular answer to React's AuthContext</p>
+<p>In Chapter 13, React kept auth in an <code>AuthContext</code> with <code>useState</code>. Build the Angular equivalent: an <code>AuthStore</code> service, provided at the root, that holds the logged-in user in one <code>signal</code> and exposes <code>username</code> and <code>isLoggedIn</code> as <code>computed</code> signals, plus <code>signIn(response)</code> and <code>signOut()</code>. <code>isLoggedIn</code> must reuse <code>isTokenExpired</code>. <code>signOut</code> should remove only the <code>user</code> key. Write its spec first: three tests (reads storage on creation; signIn/signOut update the signals and storage; an expired token counts as logged out). <strong>Bonus:</strong> give <code>CustomerComponent.save()</code> an <code>error</code> callback that shows an error toast with the server's message, and a component test that makes <code>registerCustomer</code> return <code>throwError(...)</code> and asserts <code>MessageService.add</code> was called with <code>severity: 'error'</code>.</p>
+<details><summary>Hint</summary><p>Keep a private writable signal and expose <code>this._user.asReadonly()</code>. Initialise it with <code>getStoredUser()</code>. In the spec, remember the global <code>afterEach</code> clears storage, and call <code>storeUser(...)</code> <em>before</em> <code>TestBed.inject(AuthStore)</code> because the store reads storage when it's created. For the bonus, spy with <code>vi.spyOn(TestBed.inject(MessageService), 'add')</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">// src/app/services/auth-store/auth.store.ts
+import { Injectable, computed, signal } from '@angular/core';
+import { AuthenticationResponse } from '../../models/authentication-response';
+import { USER_STORAGE_KEY, getStoredUser, storeAuthenticatedUser } from '../auth-storage';
+import { isTokenExpired } from '../guard/access.guard';
+
+/** One signal holds the logged-in user; everything else is derived. */
+@Injectable({ providedIn: 'root' })
+export class AuthStore {
+  private readonly _user = signal&lt;AuthenticationResponse | null&gt;(getStoredUser());
+
+  readonly user = this._user.asReadonly();
+  readonly username = computed(() =&gt; this._user()?.customerDTO?.username ?? '--');
+  readonly isLoggedIn = computed(() =&gt; {
+    const token = this._user()?.token;
+    return !!token &amp;&amp; !isTokenExpired(token);
+  });
+
+  signIn(response: AuthenticationResponse): void {
+    storeAuthenticatedUser(response);
+    this._user.set(response);
+  }
+
+  signOut(): void {
+    localStorage.removeItem(USER_STORAGE_KEY);
+    this._user.set(null);
+  }
+}
+
+// src/app/services/auth-store/auth.store.spec.ts
+import { TestBed } from '@angular/core/testing';
+import { AuthStore } from './auth.store';
+import { jwtExpiringIn, storeUser } from '../../../testing/test-helpers';
+
+describe('AuthStore', () =&gt; {
+  it('reads the stored user on creation', () =&gt; {
+    storeUser(jwtExpiringIn(3600));
+    const store = TestBed.inject(AuthStore);
+    expect(store.isLoggedIn()).toBe(true);
+    expect(store.username()).toBe('jane@amigoscode.com');
+  });
+
+  it('signIn / signOut update the derived signals and localStorage', () =&gt; {
+    const store = TestBed.inject(AuthStore);
+    expect(store.isLoggedIn()).toBe(false);
+
+    store.signIn({ token: jwtExpiringIn(60), customerDTO: { username: 'john@amigoscode.com' } });
+    expect(store.username()).toBe('john@amigoscode.com');
+    expect(store.isLoggedIn()).toBe(true);
+    expect(localStorage.getItem('user')).not.toBeNull();
+
+    store.signOut();
+    expect(store.isLoggedIn()).toBe(false);
+    expect(store.username()).toBe('--');
+    expect(localStorage.getItem('user')).toBeNull();
+  });
+
+  it('treats an expired token as logged out', () =&gt; {
+    storeUser(jwtExpiringIn(-10));
+    expect(TestBed.inject(AuthStore).isLoggedIn()).toBe(false);
+  });
+});</code></pre>
+<p>I ran these three against the repo, and they pass. From here, <code>LoginComponent</code> would call <code>authStore.signIn(res)</code>, <code>HeaderBarComponent</code> would show <code>authStore.username()</code> (now live, even without a navigation), and the guard could return <code>inject(AuthStore).isLoggedIn() || router.createUrlTree(['login'])</code>. Note one subtlety in <code>isLoggedIn</code>: a <code>computed</code> only recalculates when a signal it read changes, and the clock isn't a signal. A token that expires while the page sits open stays "logged in" until the next <code>signIn</code>/<code>signOut</code>. The guard re-checks on every navigation, so keep the guard calling <code>isTokenExpired</code> directly. That's the kind of trade-off worth a comment in the code. The bonus is a five-line <code>error: (err: HttpErrorResponse) =&gt; this.messageService.add({ severity: 'error', summary: 'Could not save', detail: err.error?.message ?? 'Please try again' })</code>, plus a test that mirrors the update-mode test with <code>throwError</code>.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+
+<div class="tiles">
+  <div class="tile"><b>10</b><span>spec files</span></div>
+  <div class="tile"><b>40</b><span>unit + component tests</span></div>
+  <div class="tile"><b>0</b><span>NgModules, zone.js</span></div>
+  <div class="tile"><b>3</b><span>lazy page chunks</span></div>
+</div>
+
+<ul>
+  <li>You scaffolded Angular 22 with <code>ng new --style=scss --routing --ssr=false --zoneless --file-name-style-guide=2016</code>, trimmed it to the repo's shape, and pinned Node 24.</li>
+  <li>You learned the five ideas everything rests on: DI with <code>inject()</code>, standalone components, signals for state and RxJS for async, zoneless change detection, and functional interceptors and guards with typed forms.</li>
+  <li>You added PrimeNG 22 with an Aura-derived blue preset, bridged primeflex colours, and met the licence badge.</li>
+  <li>Every service, function and component got its spec right after it was written: unit tests with a fake HTTP backend, pure-function tests with a fixed clock, and component tests with stubs, spies and <code>setInput</code>.</li>
+  <li>You found two real gaps (the token sent to <code>/auth/login</code>, and swallowed save errors) and closed them test-first.</li>
+</ul>
+
+<p>Next, <a href="16-angular-testing.html">Chapter 16: Testing Angular</a> goes deeper on all of it. We'll look at what the Vitest builder actually does, take <code>HttpTestingController</code> apart, write routing tests, measure coverage, run Playwright in a real browser with mocked routes, and wire the CI workflow.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

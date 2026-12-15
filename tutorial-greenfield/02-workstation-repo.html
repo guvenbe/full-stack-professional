@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 2: Workstation and an empty repo · Full Stack Greenfield</title>
+<meta name="claude:search" content="Install and pin the toolchain on macOS: Java 25 Temurin and Maven with SDKMAN, Node 24 with nvm and .nvmrc, Rust with rustup and rust-toolchain.toml, Docker Desktop memory and disk settings, Terraform 1.15, the LocalStack CLI with LOCALSTACK_AUTH_TOKEN kept out of git, Neovim with LazyVim extras. Then git init the monorepo, the annotated final folder tree, .gitignore, .editorconfig, conventional commits, branching and shell shortcuts.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part A · Design and foundations</p>
+    <p class="kicker">Chapter 2</p>
+    <h1>A workstation you can trust, and an empty repo with a plan</h1>
+    <p class="lede">We'll install every tool the course needs, pin each version to the folder that needs it, check it all with real commands, and then run <code>git init</code> on the monorepo we'll fill over the next 23 chapters.</p>
+    <div class="meta"><span>~75 min</span><span>macOS</span><span>SDKMAN</span><span>nvm</span><span>rustup</span><span>Docker</span><span>LazyVim</span><span>git</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A laptop with global tools; inside the repo, pin files in each folder choose the exact version: .nvmrc picks Node 24 for the frontends, rust-toolchain.toml picks Rust 1.100.1 for rust/, and Java 25 runs the Spring services.">
+      <defs>
+        <marker id="g02h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g02h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="30" width="170" height="270" rx="14" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="70" width="138" height="32" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="112" width="138" height="32" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="154" width="138" height="32" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="196" width="138" height="32" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="30" y="238" width="138" height="32" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="270" y="20" width="236" height="290" rx="14" fill="rgb(255 255 255 / .35)" stroke-dasharray="6 4"/>
+        <rect x="286" y="60" width="204" height="56" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.2"/>
+        <rect x="286" y="128" width="204" height="56" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.2"/>
+        <rect x="286" y="196" width="204" height="56" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.2"/>
+        <path d="M168 128C220 128 230 90 282 88" stroke="#ff7a1a" stroke-width="2.2" marker-end="url(#g02h-b)"/>
+        <path d="M168 170C220 170 230 156 282 156" stroke="#ff7a1a" stroke-width="2.2" marker-end="url(#g02h-b)"/>
+        <path d="M168 86C230 86 230 220 282 222" marker-end="url(#g02h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="99" y="56">Your Mac</text>
+        <text x="388" y="46">the repo</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12.5" text-anchor="middle">
+        <text x="99" y="91">SDKMAN · Java 25</text>
+        <text x="99" y="133">nvm · Node</text>
+        <text x="99" y="175">rustup · Rust</text>
+        <text x="99" y="217">Docker Desktop</text>
+        <text x="99" y="259">Terraform · nvim</text>
+        <text x="388" y="84">frontend/*/.nvmrc</text>
+        <text x="388" y="104" font-size="11.5">→ Node 24</text>
+        <text x="388" y="152">rust/rust-toolchain.toml</text>
+        <text x="388" y="172" font-size="11.5">→ Rust 1.100.1</text>
+        <text x="388" y="220">backend/ · CI java 25</text>
+        <text x="388" y="240" font-size="11.5">→ Temurin 25.0.5</text>
+        <text x="388" y="286" font-size="11.5">the folder decides, not your memory</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: a machine that builds the same thing every time</h2>
+<p>A workstation is a design problem too, it's just one nobody draws. Our system uses four languages (Java, TypeScript, Rust, HCL), two runtimes for JavaScript tooling, two container setups (Docker Compose for apps, LocalStack for fake AWS) and an editor. Each tool has versions, and each version matters. Spring Boot 4.2 wants Java 17 at least, but our code uses Java 25 features. Angular 22 refuses to run on an old Node. The Rust code uses edition 2024 and won't compile on an older compiler.</p>
+<p>The classic failure is "works on my machine". You build fine, a colleague doesn't, and after an hour you discover they have Node 22 as their default and you have 24. The fix isn't to tell everyone to install the same thing. People work on several projects, and those projects want different versions. The fix is to let <strong>each folder declare what it needs</strong>, and use version managers that read those declarations.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: global defaults versus per-project pins</p>
+  <p>A version manager (SDKMAN for Java, nvm for Node, rustup for Rust) installs several versions side by side and puts one on your <code>PATH</code>. It has a <em>global default</em>, which is whatever you set last, and it can read a <em>pin file</em> in the current folder: <code>.sdkmanrc</code>, <code>.nvmrc</code>, <code>rust-toolchain.toml</code>. The pin wins inside that folder. Commit the pin files, and your CI can read the very same file, so your laptop and your pipeline agree by construction rather than by luck.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 820 340" role="img" aria-label="Where each version comes from. Each tool has a global default on your machine, but inside the repo a pin file overrides it: .nvmrc in each frontend folder (also read by CI), rust-toolchain.toml in rust/ (also read by CI), required_version in Terraform, and java-version 25 in the CI workflows for Java, with SDKMAN's default or an optional .sdkmanrc locally.">
+  <defs>
+    <marker id="g02p-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g02p-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="28">Global default (your shell)</text>
+  <text class="ttl" x="300" y="28">Pin file in the repo (wins here)</text>
+  <text class="ttl" x="620" y="28">Also read by CI</text>
+  <rect class="box" x="20" y="44" width="230" height="50" rx="8"/>
+  <text class="lbl" x="34" y="66">nvm default: lts/*</text>
+  <text class="sm" x="34" y="84">on this machine that resolves to v22</text>
+  <rect class="box hl" x="300" y="44" width="260" height="50" rx="8"/>
+  <text class="lbl" x="314" y="66">frontend/react/.nvmrc, frontend/angular/.nvmrc</text>
+  <text class="sm" x="314" y="84">contents: 24</text>
+  <rect class="box sky" x="620" y="44" width="180" height="50" rx="8"/>
+  <text class="sm" x="634" y="66">node-version-file:</text>
+  <text class="sm" x="634" y="84">frontend/react/.nvmrc</text>
+  <rect class="box" x="20" y="114" width="230" height="50" rx="8"/>
+  <text class="lbl" x="34" y="136">rustup default: stable</text>
+  <text class="sm" x="34" y="154">here: rustc 1.93.1</text>
+  <rect class="box hl" x="300" y="114" width="260" height="50" rx="8"/>
+  <text class="lbl" x="314" y="136">rust/rust-toolchain.toml</text>
+  <text class="sm" x="314" y="154">channel = "1.100.1"</text>
+  <rect class="box sky" x="620" y="114" width="180" height="50" rx="8"/>
+  <text class="sm" x="634" y="136">rustup reads the same</text>
+  <text class="sm" x="634" y="154">file on the runner</text>
+  <rect class="box" x="20" y="184" width="230" height="50" rx="8"/>
+  <text class="lbl" x="34" y="206">SDKMAN default java</text>
+  <text class="sm" x="34" y="224">25.0.5-tem</text>
+  <rect class="box" x="300" y="184" width="260" height="50" rx="8" stroke-dasharray="6 4"/>
+  <text class="lbl" x="314" y="206">.sdkmanrc (optional, suggested)</text>
+  <text class="sm" x="314" y="224">java=25.0.5-tem</text>
+  <rect class="box sky" x="620" y="184" width="180" height="50" rx="8"/>
+  <text class="sm" x="634" y="206">setup-java with</text>
+  <text class="sm" x="634" y="224">java-version: '25'</text>
+  <rect class="box" x="20" y="254" width="230" height="50" rx="8"/>
+  <text class="lbl" x="34" y="276">Homebrew terraform</text>
+  <text class="sm" x="34" y="294">here: v1.15.8</text>
+  <rect class="box hl" x="300" y="254" width="260" height="50" rx="8"/>
+  <text class="lbl" x="314" y="276">versions.tf in every module</text>
+  <text class="sm" x="314" y="294">required_version = "&gt;= 1.11"</text>
+  <rect class="box sky" x="620" y="254" width="180" height="50" rx="8"/>
+  <text class="sm" x="634" y="276">terraform refuses to</text>
+  <text class="sm" x="634" y="294">run if older</text>
+  <path class="ln acc" d="M250 69H298" marker-end="url(#g02p-b)"/>
+  <path class="ln acc" d="M250 139H298" marker-end="url(#g02p-b)"/>
+  <path class="ln dash" d="M250 209H298" marker-end="url(#g02p-a)"/>
+  <path class="ln acc" d="M250 279H298" marker-end="url(#g02p-b)"/>
+  <path class="ln" d="M560 69H618" marker-end="url(#g02p-a)"/>
+  <path class="ln" d="M560 139H618" marker-end="url(#g02p-a)"/>
+  <path class="ln" d="M560 279H618" marker-end="url(#g02p-a)"/>
+  <text class="sm" x="20" y="328">Orange: the pin overrides your default whenever you work inside that folder. Dashed: nothing pins Java locally in the finished repo; CI pins it.</text>
+</svg>
+<figcaption>Every tool in this course follows the same pattern: a default for your machine, a pin for the project. The middle column is committed to git; the left column is yours alone.</figcaption>
+</figure>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>On my first real team, the onboarding doc was a wiki page titled "Setup (mostly up to date)". It took new people three days. The lesson I took away: anything a human has to remember will drift, and anything a file declares won't. That's why this chapter cares so much about pin files. They're documentation that tools enforce.</p>
+</div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Install Java 25 (Temurin) and Maven with SDKMAN.</li>
+  <li>Install nvm and Node 24, and see a <code>.nvmrc</code> override the default.</li>
+  <li>Install rustup, and see <code>rust-toolchain.toml</code> pick a different compiler inside <code>rust/</code>.</li>
+  <li>Install Docker Desktop and size its memory and disk so it doesn't bite us later (it bit us).</li>
+  <li>Install Terraform and the LocalStack CLI, and store the LocalStack auth token where git can't see it.</li>
+  <li>Install Neovim with LazyVim and the extras this course uses.</li>
+  <li>Run one checkpoint that prints every version.</li>
+  <li><code>git init</code> the monorepo, write <code>.gitignore</code>, an <code>.editorconfig</code> and a README, and agree on commit messages and branches.</li>
+</ul>
+<p>"Done" means the checkpoint prints the right versions and your first commit exists. Everything here is macOS (the machine this course was built on is an Apple Silicon Mac). Linux works the same with your package manager in place of Homebrew; Windows users should use WSL 2 and follow the Linux paths.</p>
+
+<div class="callout tip">
+  <p class="t">Homebrew first</p>
+  <p>If you don't have <a href="https://brew.sh">Homebrew</a> yet, install it first; most commands below use it. Run <code>brew doctor</code> afterwards and fix anything it shouts about. It's the cheapest five minutes you'll spend today.</p>
+</div>
+
+<h2 id="java">Java 25 and Maven with SDKMAN</h2>
+<p>Java has many distributions of the same OpenJDK code: Temurin (Eclipse Adoptium), Corretto (Amazon), Zulu (Azul), Oracle's own builds and more. For our purposes they behave the same. We use <strong>Temurin</strong>, because it's vendor-neutral, free and what the CI's <code>setup-java</code> action uses in our workflows.</p>
+
+<ol class="steps">
+  <li><h4>Install SDKMAN</h4>
+  <p>SDKMAN manages JDKs and JVM tools (Maven, Gradle and friends) side by side.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -s "https://get.sdkman.io" | bash
+# open a new terminal (or: source "$HOME/.sdkman/bin/sdkman-init.sh")
+sdk version</code></pre></figure>
+  <p><strong>Why</strong> a version manager rather than a Homebrew JDK: you'll have several JDKs over your career (the course machine has 17, 25 and 27 installed side by side), and switching with <code>sdk use</code> beats editing <code>JAVA_HOME</code> by hand.</p></li>
+
+  <li><h4>Install Temurin 25 and Maven</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">sdk list java | grep -i tem        # find the exact Temurin 25 identifier
+sdk install java 25.0.5-tem
+sdk default java 25.0.5-tem
+sdk install maven</code></pre></figure>
+  <p>The identifier is the vendor suffix plus the version. Use whatever the list shows for the newest 25.0.x Temurin; patch releases come out every quarter. Then check it:</p>
+  <figure class="code"><figcaption>Terminal: java -version (real output from the course machine)</figcaption>
+<pre><code class="language-bash">$ java -version
+openjdk version "25.0.5" 2026-10-20 LTS
+OpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)
+OpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)</code></pre></figure>
+  <figure class="code"><figcaption>Terminal: mvn -v (real output, home paths shortened to ~, locale lines trimmed)</figcaption>
+<pre><code class="language-bash">$ mvn -v
+Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)
+Maven home: ~/.sdkman/candidates/maven/current
+Java version: 25.0.5, vendor: Eclipse Adoptium, runtime: ~/.sdkman/candidates/java/25.0.5.0+8-tem
+OS name: "mac os x", version: "27.2.1", arch: "aarch64", family: "mac"</code></pre></figure>
+  <p>Look at the <code>Java version</code> line of <code>mvn -v</code>, not just <code>java -version</code>. Maven runs on whichever JDK <code>JAVA_HOME</code> points to, and a mismatch between the two is a classic source of "but I have Java 25!" confusion. Here both agree.</p></li>
+</ol>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: per-project Java with sdk env</p>
+  <p>Run <code>sdk env init</code> in a project folder and SDKMAN writes a <code>.sdkmanrc</code> with your current JDK in it. Then <code>sdk env</code> switches to it, and with <code>sdkman_auto_env=true</code> in <code>~/.sdkman/etc/config</code> it happens automatically whenever you <code>cd</code> in. The finished repo doesn't commit a <code>.sdkmanrc</code> (CI pins Java in the workflow files instead), so treat this as a suggestion for your own copy. If you add one, it's a one-liner: <code>java=25.0.5-tem</code>.</p>
+</div>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>Java gets a new feature release every six months (March and September), and every two years one of them is a long-term-support release. Java 25 (September 2025) is the LTS after 21. That rhythm is why Spring Boot can move quickly: the platform underneath is predictable.</p>
+</div>
+
+<h2 id="node">Node 24 with nvm, and why .nvmrc matters</h2>
+<p>Both frontends need Node: React's Vite 8 and Angular 22's CLI both run on it. We pin Node 24, the current LTS line. The React app's Dockerfile even builds on <code>node:24-alpine</code>, so your laptop, CI and the image all agree.</p>
+
+<ol class="steps">
+  <li><h4>Install nvm and Node 24</h4>
+  <p>Install nvm with the one-line <code>curl</code> command from its README (github.com/nvm-sh/nvm; use the version the README shows). Then:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">nvm install 24
+nvm alias default 24     # optional: make 24 your global default too
+node -v
+npm -v</code></pre></figure>
+  </li>
+  <li><h4>See the pin file do its job</h4>
+  <p>Each frontend folder in the finished repo has a one-line <code>.nvmrc</code> containing <code>24</code>. You'll create those in Chapters 13 and 15, but here's what they do. This is real output from the course machine, where the global default happens to be Node 22:</p>
+  <figure class="code"><figcaption>Terminal (real output, paths shortened)</figcaption>
+<pre><code class="language-bash">$ node -v                       # outside any project: the global default
+v22.17.0
+$ cd frontend/react
+$ cat .nvmrc
+24
+$ nvm use
+Found '~/code/full-stack-professional/frontend/react/.nvmrc' with version &lt;24&gt;
+Now using node v24.3.0 (npm v11.4.2)
+$ node -v
+v24.3.0</code></pre></figure>
+  <p>That's the whole "works on my machine" problem in six lines. If this developer forgot <code>nvm use</code>, they'd build the React app with Node 22 and get errors that nobody else on the team can reproduce. CI doesn't have that problem: the React and Angular workflows use <code>node-version-file: frontend/react/.nvmrc</code>, so they read the same file.</p></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Gotcha: nvm use only affects the current shell</p>
+  <p><code>nvm use</code> changes the <code>PATH</code> of the shell you typed it in. Run it in a subshell (for example piped, like <code>nvm use | tail -1</code>) and the next command is back on the old version. I hit exactly that while writing this chapter: the pipe ran <code>nvm use</code> in a subshell and <code>node -v</code> on the next line still said 22. Same for scripts: a script that calls <code>nvm use</code> needs to <code>source ~/.nvm/nvm.sh</code> first, and its change ends when the script does.</p>
+</div>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: switch Node automatically on cd</p>
+  <p>nvm's README has a small zsh hook that runs <code>nvm use</code> whenever you enter a folder with an <code>.nvmrc</code>, and switches back to the default when you leave. Add it to <code>~/.zshrc</code>:</p>
+<pre><code class="language-bash">autoload -U add-zsh-hook
+load-nvmrc() {
+  local nvmrc_path="$(nvm_find_nvmrc)"
+  if [ -n "$nvmrc_path" ]; then
+    local nvmrc_node_version=$(nvm version "$(cat "${nvmrc_path}")")
+    if [ "$nvmrc_node_version" = "N/A" ]; then
+      nvm install
+    elif [ "$nvmrc_node_version" != "$(nvm version)" ]; then
+      nvm use
+    fi
+  elif [ -n "$(PWD=$OLDPWD nvm_find_nvmrc)" ] &amp;&amp; [ "$(nvm version)" != "$(nvm version default)" ]; then
+    echo "Reverting to nvm default version"
+    nvm use default
+  fi
+}
+add-zsh-hook chpwd load-nvmrc
+load-nvmrc</code></pre>
+  <p>It adds a few milliseconds to every <code>cd</code>. Worth it.</p>
+</div>
+
+<h2 id="rust">Rust with rustup, pinned by rust-toolchain.toml</h2>
+<p>We won't write Rust until Chapter 23, but install it now so a broken toolchain doesn't ambush you later. <strong>rustup</strong> is Rust's official version manager, and it has the best pinning story of any language in this course.</p>
+
+<ol class="steps">
+  <li><h4>Install rustup and cmake</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+# accept the defaults, then open a new terminal
+brew install cmake        # rdkafka builds librdkafka from source and needs cmake + a C compiler</code></pre></figure>
+  <p>The C compiler comes with the Xcode Command Line Tools (<code>xcode-select --install</code>), which Homebrew already made you install.</p></li>
+
+  <li><h4>Compare inside and outside the Rust folder</h4>
+  <p>Here's the finished repo's pin file. It'll be one of the first files you write in Chapter 23:</p>
+  <figure class="code"><figcaption>rust/rust-toolchain.toml (matches the repo)</figcaption>
+<pre><code class="language-toml"># Pin the toolchain per project: rustup reads this file and installs/uses exactly
+# this compiler for every cargo command run inside rust/, without touching the
+# global default. CI uses the same file, so everyone builds with the same rustc.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"</code></pre></figure>
+  <p>And here's what it does, for real, on the course machine:</p>
+  <figure class="code"><figcaption>Terminal (real output, paths shortened)</figcaption>
+<pre><code class="language-bash">$ rustc --version                 # in your home folder
+rustc 1.93.1 (01f6ddf75 2026-02-11)
+$ cd rust
+$ rustc --version                 # inside rust/: the pin wins
+rustc 1.100.1 (20ddd0171 2026-11-25)
+$ cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+$ rustup show active-toolchain
+1.100.1-aarch64-apple-darwin (overridden by '~/code/full-stack-professional/rust/rust-toolchain.toml')</code></pre></figure>
+  <p>The first time you run any <code>cargo</code> command inside <code>rust/</code>, rustup downloads 1.100.1 with rustfmt, clippy and the WebAssembly target (the Dioxus dashboard compiles to WASM). You never type a version. The global default stays whatever it was.</p></li>
+</ol>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Your global Rust is 1.93.1. You run <code>cargo build</code> inside <code>rust/</code>, where <code>rust-toolchain.toml</code> says 1.100.1, and you've never installed 1.100.1. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It builds with 1.93.1 and prints a warning.</button>
+    <button data-k="b" type="button">rustup installs 1.100.1 with the listed components and targets, then builds with it.</button>
+    <button data-k="c" type="button">It fails until you run <code>rustup default 1.100.1</code>.</button>
+  </div>
+  <p class="explain">rustup acts as a proxy for <code>cargo</code> and <code>rustc</code>: it reads the toolchain file, installs what's missing and runs the pinned compiler. Your global default doesn't change. The CI workflow relies on the same behaviour with <code>rustup show active-toolchain || rustup toolchain install</code>.</p>
+</div>
+
+<h2 id="docker">Docker Desktop: memory, and the disk nobody checks</h2>
+<p>Docker does two jobs in this course. It runs the stack (<code>docker compose up</code>), and it runs your <em>tests</em>: Testcontainers starts a real Postgres and a real Kafka for the Java test suites, and the Rust tests do the same. So Docker must be running whenever you run integration tests.</p>
+
+<ol class="steps">
+  <li><h4>Install and check</h4>
+  <p>Install Docker Desktop from docker.com (Homebrew has a cask for it too; OrbStack or Colima also work). Start it once so it finishes setup, then:</p>
+  <figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ docker version --format '{{.Client.Version}} / {{.Server.Version}} {{.Server.Arch}}'
+29.7.2 / 29.7.2 arm64
+$ docker compose version
+Docker Compose version v5.5.0</code></pre></figure>
+  <p>If the second number is missing or the command hangs, the Docker engine isn't running. Open Docker Desktop and wait for the whale to stop animating.</p></li>
+
+  <li><h4>Give it enough memory</h4>
+  <p>Docker Desktop on a Mac runs containers inside a Linux virtual machine, and that VM gets a fixed slice of your RAM. Settings, Resources. By the end of the course the full compose file runs Postgres, Kafka, Kafka UI, three JVM services, two Rust services and the React app, and the assistant loads an embedding model. Six GB is the floor; I'd give it eight or more if your Mac has 16 GB or above. Too little memory doesn't fail politely: containers get killed with exit code 137 and you'll think your code is broken.</p></li>
+
+  <li><h4>Check the disk, for real</h4>
+  <p>The VM also has its own virtual disk with a size limit, and your Mac's Finder knows nothing about it. This is the command that tells you how full it is:</p>
+  <figure class="code"><figcaption>Terminal (real output from the course machine, in December 2026)</figcaption>
+<pre><code class="language-bash">$ docker system df
+TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+Images          255       31        39.89GB   21.56GB (54%)
+Containers      56        11        1.349GB   1.345GB (99%)
+Local Volumes   159       51        15.56GB   314.2MB (2%)
+Build Cache     59        0         891.6MB   676.6MB</code></pre></figure>
+  <p>255 images, 56 GB used. This is what a developer machine looks like after a year of "I'll clean up later". You'll see why that matters in a second.</p></li>
+</ol>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "No space left on device" with 300 GB free</p>
+  <p>While this course was being built, the backend tests suddenly failed with <code>initdb: error: could not create directory "/var/lib/postgresql/19/docker/pg_wal": No space left on device</code>, and a Kafka container never became ready. The Mac had plenty of free space. The Docker VM's disk was at 100%. Later in the course, ECS tasks on LocalStack couldn't pull their images for the same reason. Three ways out: <strong>clean up</strong> (<code>docker image prune</code> for dangling images, <code>docker builder prune</code> for build cache, read what each deletes first, and be very careful with <code>docker volume prune</code>, which deletes database data); <strong>grow the disk</strong> (Docker Desktop, Settings, Resources, disk usage limit); or <strong>don't write to it in tests</strong>. We do the third one: every Testcontainers database in this course keeps its data in <code>tmpfs</code>, a RAM disk, so tests are faster and leave nothing behind. You'll see the one-line <code>.withTmpFs(...)</code> in Chapter 6.</p>
+</div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Put <code>docker system df</code> in your muscle memory, the same way you'd glance at a fuel gauge. When something Docker-related fails in a weird way (containers exiting, builds hanging, databases refusing to start) check memory and disk <em>before</em> you start debugging your code. It's embarrassing how often the answer is "the disk was full".</p>
+</div>
+
+<h2 id="terraform">Terraform 1.15</h2>
+<p>Terraform turns infrastructure into code: you describe the VPC, the database and the buckets you want, and it works out what to create, change or delete. We start using it in Chapter 8 and grow it in almost every chapter after.</p>
+
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">brew tap hashicorp/tap
+brew install hashicorp/tap/terraform
+terraform version</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ terraform version
+Terraform v1.15.8
+on darwin_arm64
+
+Your version of Terraform is out of date! The latest version
+is 1.17.3. You can update by downloading from https://developer.hashicorp.com/terraform/install</code></pre></figure>
+<p>I kept that nag in on purpose. The course was verified with 1.15.8, and a newer 1.x will work too: every module in the finished repo declares <code>required_version = "&gt;= 1.11"</code>, which is the floor. Terraform refuses to run on anything older, which is exactly what a pin is for.</p>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>Why the extra <code>brew tap</code>? In 2023 HashiCorp moved Terraform from an open-source licence (MPL) to the Business Source License. Homebrew's core repository only ships open-source software, so it froze its Terraform formula at the last MPL version, and HashiCorp's own tap became the way to get current releases. The licence change also triggered a community fork, OpenTofu, now under the Linux Foundation. Our HCL works with both, but the course uses Terraform.</p>
+</div>
+
+<h2 id="localstack">LocalStack CLI and the auth token you never commit</h2>
+<p>LocalStack emulates AWS on your machine: S3, RDS, Secrets Manager, ECS and more, all behind one endpoint on port 4566. The services we need (RDS, ECS, ECR, load balancers) are in the paid <strong>Pro</strong> edition, which needs an auth token.</p>
+
+<ol class="steps">
+  <li><h4>Install the CLI</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">brew install localstack/tap/localstack-cli     # or: pip install localstack
+localstack --version</code></pre></figure>
+  <figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ localstack --version
+LocalStack CLI 2026.6.0</code></pre></figure>
+  <p>We actually start LocalStack through a small compose file in <code>infra/localstack/</code> (Chapter 8) rather than <code>localstack start</code>, so it sits next to a fallback Kafka. The CLI is still handy for checking status and logs. For talking to the emulated AWS you'll also want the AWS CLI and its thin wrapper <code>awslocal</code> (<code>pip install awscli-local</code>), which points every command at <code>localhost:4566</code>.</p></li>
+
+  <li><h4>Store the token outside the repo</h4>
+  <p>Grab your token from the LocalStack web app and put it in your shell environment. Never in a file inside the repo.</p>
+  <figure class="code"><figcaption>~/.zshrc (or a file it sources, outside every repo)</figcaption>
+<pre><code class="language-bash"># LocalStack Pro: read by infra/localstack/docker-compose.yml and infra/scripts/up.sh
+export LOCALSTACK_AUTH_TOKEN="ls-...your-token..."</code></pre></figure>
+  <p>The finished repo's LocalStack compose file reads it like this, and refuses to start without it:</p>
+  <figure class="code"><figcaption>infra/localstack/docker-compose.yml (excerpt, matches the repo)</figcaption>
+<pre><code class="language-yaml">    environment:
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:?set LOCALSTACK_AUTH_TOKEN}</code></pre></figure>
+  <p>And <code>infra/scripts/up.sh</code> starts with the same guard in plain shell: <code>: "${LOCALSTACK_AUTH_TOKEN:?LOCALSTACK_AUTH_TOKEN must be set ...}"</code>.</p></li>
+</ol>
+
+<div class="callout theory">
+  <p class="t">Theory: <code>${VAR:?message}</code>, fail fast on missing config</p>
+  <p>In POSIX shells and in Compose files, <code>${VAR:-default}</code> means "use the default if VAR is unset or empty", and <code>${VAR:?message}</code> means "if VAR is unset or empty, stop right here and print the message". The second one is underrated. Without it, LocalStack would start without Pro features and Terraform would fail ten minutes later with a confusing error about RDS. With it, you get the real problem in the first second. The main compose file uses the other form for its dev JWT secret: <code>${JWT_SECRET:-foobar_...}</code>, a default that's fine on a laptop and deliberately overridden everywhere else.</p>
+</div>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: keep the token in the macOS Keychain</p>
+  <p>A token in <code>~/.zshrc</code> is outside git, but it's still a plain-text file that backup tools and dotfile repos love to copy. On a Mac you can store it in the Keychain once with <code>security add-generic-password -a "$USER" -s localstack-token -w</code> (it prompts for the value), and load it in <code>~/.zshrc</code> with <code>export LOCALSTACK_AUTH_TOKEN="$(security find-generic-password -s localstack-token -w)"</code>. Same trick works for an <code>ANTHROPIC_API_KEY</code> in Chapter 22.</p>
+</div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: the root .gitignore does not ignore .env files</p>
+  <p>The finished repo's root <code>.gitignore</code> (shown below) ignores <code>*.local</code> but not <code>.env</code>, and that's deliberate: <code>frontend/react/.env</code> <em>is</em> committed, because it only holds public settings like <code>VITE_API_BASE_URL</code> (anything in a Vite bundle is visible to every browser anyway). So never put a secret in a <code>.env</code> file in this repo. Secrets live in your shell or Keychain locally, and in Secrets Manager on AWS (Chapter 9). If a secret ever does get committed, rotate it; deleting the file doesn't remove it from history.</p>
+</div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>The secret leaks I've seen in real teams were never clever attacks. They were a token pasted into a README "just for now", a <code>.env</code> committed in a hurry, a terminal screenshot in a bug report. So I treat secrets by one rule: they don't live in any file inside a repository, ever, not even an ignored one, because ignore rules get edited and files get copied. Environment variables for your laptop, a secrets manager for everything else.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">You run <code>docker compose -f infra/localstack/docker-compose.yml up -d</code> in a new terminal where <code>LOCALSTACK_AUTH_TOKEN</code> isn't set. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">LocalStack starts, then quits with "License activation failed", and Terraform fails later with connection errors.</button>
+    <button data-k="b" type="button">Compose prompts you for the token.</button>
+    <button data-k="c" type="button">Compose refuses to start and prints "set LOCALSTACK_AUTH_TOKEN".</button>
+  </div>
+  <p class="explain"><code>${LOCALSTACK_AUTH_TOKEN:?set LOCALSTACK_AUTH_TOKEN}</code> makes interpolation fail when the variable is unset or empty, so nothing starts. Option a is exactly the slow, confusing failure the guard exists to prevent.</p>
+</div>
+
+<h2 id="nvim">Neovim and LazyVim, set up for this course</h2>
+<p>You'll write Java, TypeScript, Rust, SQL, HCL and YAML. An IDE like IntelliJ handles most of that brilliantly, and if that's your tool, use it. This course gives Neovim key bindings for every task, in green "In nvim" boxes, because that's how the learner who asked for it works. They assume one specific setup: <a href="https://www.lazyvim.org">LazyVim</a> on its defaults, leader key <kbd>Space</kbd>.</p>
+
+<ol class="steps">
+  <li><h4>Install Neovim and its helpers</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">brew install neovim git ripgrep fd lazygit tree-sitter-cli
+brew install --cask font-jetbrains-mono-nerd-font   # then select it in your terminal's settings</code></pre></figure>
+  <figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ nvim --version | head -1
+NVIM v0.12.4</code></pre></figure>
+  <p>LazyVim needs Neovim 0.11.2 or newer. <code>ripgrep</code> powers project-wide search, <code>fd</code> powers file finding, <code>lazygit</code> is the git UI behind <kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd>, and the Nerd Font stops icons appearing as little boxes.</p></li>
+
+  <li><h4>Clone the LazyVim starter</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash"># move any existing config aside first (skip if you've never used Neovim)
+mv ~/.config/nvim{,.bak}
+mv ~/.local/share/nvim{,.bak}
+git clone https://github.com/LazyVim/starter ~/.config/nvim
+rm -rf ~/.config/nvim/.git
+nvim        # first start installs all plugins; press q when it's done</code></pre></figure></li>
+
+  <li><h4>Enable the extras for this course</h4>
+  <p>Type <code>:LazyExtras</code>, move to each line below, press <kbd>x</kbd> to toggle it, then restart Neovim. Extras install their language servers through Mason; check them with <code>:Mason</code>.</p>
+  <div class="scroll"><table class="stack">
+  <thead><tr><th>Extra</th><th>What you get</th><th>Chapters</th></tr></thead>
+  <tbody>
+  <tr><td><code>lang.java</code></td><td>jdtls: completion, <kbd>g</kbd><kbd>d</kbd>, rename, organise imports, run JUnit tests</td><td>4–12, 17, 18, 20, 22</td></tr>
+  <tr><td><code>lang.typescript</code></td><td>the TypeScript language server, for both frontends and Playwright</td><td>13–16, 19</td></tr>
+  <tr><td><code>lang.angular</code></td><td>completion and go-to-definition inside Angular templates</td><td>15, 16, 19</td></tr>
+  <tr><td><code>lang.sql</code></td><td>vim-dadbod: run SQL against Postgres from a buffer, <kbd>Space</kbd><kbd>D</kbd> toggles the UI</td><td>6, 7, 11, 17</td></tr>
+  <tr><td><code>lang.docker</code></td><td>Dockerfile and compose language servers, hadolint</td><td>6, 12, 23</td></tr>
+  <tr><td><code>lang.yaml</code></td><td>schema-aware YAML for compose files, Spring config and GitHub workflows</td><td>4, 6, 21, 24</td></tr>
+  <tr><td><code>lang.json</code></td><td>schemas for <code>package.json</code>, <code>tsconfig.json</code></td><td>13–16</td></tr>
+  <tr><td><code>lang.terraform</code></td><td>terraform-ls and tflint for <code>infra/</code></td><td>8 onwards</td></tr>
+  <tr><td><code>lang.rust</code></td><td>rustaceanvim (rust-analyzer), crates.nvim for <code>Cargo.toml</code></td><td>23</td></tr>
+  <tr><td><code>lang.markdown</code></td><td>rendered markdown, for notes and ADRs</td><td>1, 2</td></tr>
+  <tr><td><code>test.core</code></td><td>neotest: run the nearest test, the file or the suite from the editor</td><td>3 onwards</td></tr>
+  <tr><td><code>dap.core</code></td><td>debugger: breakpoints and stepping, including inside tests</td><td>5 onwards</td></tr>
+  <tr><td><code>util.rest</code></td><td>kulala.nvim: <code>.http</code> request files, sent with <kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd></td><td>5, 9, 10</td></tr>
+  </tbody>
+  </table></div>
+  <p>One addition for the React tests: neotest needs a Vitest adapter, which isn't bundled. Add this file to your config (not to the repo):</p>
+  <figure class="code"><figcaption>~/.config/nvim/lua/plugins/neotest-vitest.lua</figcaption>
+<pre><code class="language-lua">return {
+  {
+    "nvim-neotest/neotest",
+    dependencies = { "marilari88/neotest-vitest" },
+    opts = { adapters = { ["neotest-vitest"] = {} } },
+  },
+}</code></pre></figure>
+  <p>Angular's specs are the exception: they run through Angular's own unit-test builder, which compiles templates first, so you'll run those with <code>npm test</code> in a terminal (Chapter 16).</p></li>
+</ol>
+
+<div class="callout vim">
+  <p class="t">In nvim: the first ten minutes</p>
+  <ul>
+    <li><kbd>Space</kbd> and wait: which-key shows everything that can follow; this is how you learn the rest</li>
+    <li><kbd>Space</kbd><kbd>e</kbd> opens the file tree; <kbd>a</kbd> inside it creates a file or folder (end the name with <code>/</code> for a folder)</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> finds a file by name; <kbd>Space</kbd><kbd>/</kbd> greps the whole project</li>
+    <li><code>:checkhealth</code> (or <code>:LazyHealth</code>) after installing extras; red ERROR lines matter, most yellow warnings don't</li>
+  </ul>
+</div>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>The <kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> movement keys come from the ADM-3A terminal that Bill Joy used when he wrote vi in the 1970s: its keyboard had arrows printed on exactly those four keys. The same keyboard put <kbd>Esc</kbd> where most keyboards now have <kbd>Tab</kbd>, which is why reaching for it feels so far away today. (Many people remap Caps Lock to Esc for that reason.)</p>
+</div>
+
+<h2 id="verify">Checkpoint: every version in one go</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: print the toolchain</p>
+  <p>Paste this into a terminal. Your patch versions can be newer; the major versions should match.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">java -version 2&gt;&amp;1 | head -1
+mvn -v | head -1
+node -v              # 24.x once you're in a frontend folder (or if 24 is your default)
+rustc --version      # your global default; inside rust/ it will say 1.100.1
+terraform version | head -1
+docker version --format '{{.Server.Version}}'
+docker compose version
+localstack --version
+nvim --version | head -1
+git --version
+[ -n "$LOCALSTACK_AUTH_TOKEN" ] &amp;&amp; echo "LocalStack token: set" || echo "LocalStack token: MISSING"</code></pre></figure>
+  <figure class="code"><figcaption>Real output on the course machine</figcaption>
+<pre><code class="language-bash">openjdk version "25.0.5" 2026-10-20 LTS
+Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)
+v22.17.0
+rustc 1.93.1 (01f6ddf75 2026-02-11)
+Terraform v1.15.8
+29.7.2
+Docker Compose version v5.5.0
+LocalStack CLI 2026.6.0
+NVIM v0.12.4
+git version 2.56.0
+LocalStack token: set</code></pre></figure>
+  <p>Yes, Node says 22 and Rust says 1.93 here: that's the global defaults talking, run from the home folder. Inside the project folders, the pin files take over, as you saw above. Notice the last line prints whether the token is set, never the token itself. Get into that habit; terminal output ends up in screenshots and bug reports.</p>
+</div>
+
+<div class="exercise">
+  <p class="t">Prove a pin works</p>
+  <p>Without the finished repo, create a scratch folder, put an <code>.nvmrc</code> in it that asks for a Node version different from your default, and show (with commands and output) that <code>node -v</code> changes when you <code>nvm use</code> inside the folder and changes back when you leave (with the zsh hook installed).</p>
+  <details><summary>Hint</summary><p><code>nvm ls</code> shows what you have installed. Pick one that isn't your default, or install another with <code>nvm install 22</code>.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-bash">mkdir -p /tmp/pin-demo &amp;&amp; cd /tmp/pin-demo
+echo 22 &gt; .nvmrc
+node -v            # with the hook: already v22.x (the hook ran on cd)
+cd ~
+node -v            # "Reverting to nvm default version", then your default (24.x)</code></pre>
+  <p>Without the hook, run <code>nvm use</code> by hand inside the folder and <code>nvm use default</code> after leaving. The point is that the folder, not your memory, chooses the version.</p>
+  </details>
+</div>
+
+<h2 id="git-init">git init: the empty monorepo</h2>
+<p>Time to make the repository. We follow ADR-01 from the last chapter: one repo, a folder per deployable, no root build file.</p>
+
+<ol class="steps">
+  <li><h4>Create the folder and the repository</h4>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mkdir -p ~/code/full-stack-professional
+cd ~/code/full-stack-professional
+git init -b main
+git config user.name  "Your Name"        # once per machine you can use --global instead
+git config user.email "you@example.com"</code></pre></figure>
+  <p><code>-b main</code> names the first branch <code>main</code> regardless of your git's default. Use your real email if you'll push to GitHub, so commits link to your account.</p></li>
+
+  <li><h4>Write the root .gitignore</h4>
+  <p>This is the root <code>.gitignore</code> of the finished repo. It's short, and it doesn't change again, so it's already in its final form:</p>
+  <figure class="code"><figcaption>.gitignore (matches the repo)</figcaption>
+<pre><code class="language-bash">**/target/
+**/.idea/
+**/node_modules/
+**/.DS_Store
+**/*.iml
+
+# Javascript
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Angular
+**/.angular/cache
+.sass-cache/
+connect.lock
+coverage
+libpeerconnection.log
+testem.log
+typings
+
+# Visual Studio Code
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.history/*</code></pre></figure>
+  <p>A few things worth noticing. <code>**/target/</code> covers both Maven's output and Rust's (both use <code>target/</code>). <code>*.sw?</code> covers Vim's swap files. The <code>!</code> lines un-ignore a few shared VS Code files. And it's not the only <code>.gitignore</code>: four more appear in their own folders later, each owned by the tool that needs it.</p>
+  <div class="scroll"><table class="stack">
+  <thead><tr><th>Nested .gitignore</th><th>What it adds</th><th>Born in</th></tr></thead>
+  <tbody>
+  <tr><td><code>infra/.gitignore</code></td><td><code>**/.terraform/</code>, <code>*.tfstate</code>, <code>*.tfplan</code>, the LocalStack volume, module lock files, <code>envs/aws/terraform.tfvars</code></td><td>Ch 8</td></tr>
+  <tr><td><code>frontend/react/.gitignore</code></td><td>Vite and Playwright output: <code>dist</code>, <code>coverage</code>, <code>playwright-report</code>, <code>test-results</code></td><td>Ch 13</td></tr>
+  <tr><td><code>frontend/angular/.gitignore</code></td><td><code>.angular/</code>, Playwright and coverage output</td><td>Ch 15</td></tr>
+  <tr><td><code>rust/.gitignore</code></td><td><code>target/</code>, <code>*.snap.new</code> (snapshot-test leftovers)</td><td>Ch 23</td></tr>
+  </tbody>
+  </table></div>
+  </li>
+
+  <li><h4>Add an .editorconfig (suggested)</h4>
+  <p>An <code>.editorconfig</code> tells every editor (Neovim, IntelliJ, VS Code) the basics: indentation, line endings, final newline. The finished repo has exactly one, in <code>frontend/angular/</code>, generated by <code>ng new</code> in Chapter 15. A root one isn't in the repo; here's what I'd suggest if you want one. It's optional, and nothing later depends on it.</p>
+  <figure class="code"><figcaption>.editorconfig (suggestion, not in the finished repo)</figcaption>
+<pre><code class="language-ini"># https://editorconfig.org
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4                 # Java and Rust
+
+[*.{js,jsx,ts,json,yml,yaml,html,css,tf,hcl}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false   # two trailing spaces are a line break in markdown
+
+[Makefile]
+indent_style = tab</code></pre></figure>
+  <p>Neovim has built-in EditorConfig support since 0.9, so this works with no plugin. When the Angular one appears, it simply takes over inside <code>frontend/angular/</code>, since the nearest file wins (and it declares <code>root = true</code> itself).</p></li>
+
+  <li><h4>A README and the first commit</h4>
+  <p>The finished repo's README is the original course's, with a 2026 banner on top. Yours can start much smaller. Something like:</p>
+  <figure class="code"><figcaption>README.md (for now; your own words are fine)</figcaption>
+<pre><code class="language-markdown"># Full Stack Professional
+
+Customer platform: Spring Boot 4.2 (Java 25), Postgres 19, Kafka 4.4,
+React 19, Angular 22, Rust, Terraform on LocalStack.
+
+## Layout
+One folder per deployable; each builds with its own tool.
+See docs in each folder as they appear.
+
+## Prerequisites
+Java 25, Maven, Node 24 (nvm), Rust (rustup), Docker, Terraform &gt;= 1.11.</code></pre></figure>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">git add .gitignore README.md          # and .editorconfig if you made one
+git status --short
+git commit -m "chore: initial repository layout"
+git log --oneline</code></pre></figure>
+  <p>Expect one line in the log: a short hash and <code>chore: initial repository layout</code>. That hash is the root of everything you'll build.</p></li>
+</ol>
+
+<div class="callout vim">
+  <p class="t">In nvim: creating the first files</p>
+  <ul>
+    <li><code>nvim .</code> in the repo root makes it the project root, so file search and grep cover everything</li>
+    <li><kbd>Space</kbd><kbd>e</kbd>, then <kbd>a</kbd> and type <code>.gitignore</code> to create it; <kbd>Enter</kbd> opens it</li>
+    <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit: <kbd>Space</kbd> stages a file, <kbd>c</kbd> commits, <kbd>q</kbd> quits</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> brings the README back later without searching</li>
+  </ul>
+</div>
+
+<h2 id="tree">The monorepo we'll grow</h2>
+<p>Here's the destination: the top of the finished repo, with the chapter where each piece first appears. Right now you have three files. By Chapter 25 you'll have all of this.</p>
+
+<figure class="code"><figcaption>The finished repo (top levels, annotated)</figcaption>
+<pre><code class="language-bash">full-stack-professional/
+├── .gitignore, README.md            Ch 2   (you just wrote these)
+├── backend/                         Ch 4   the customer API: Spring Boot 4.2, Maven
+│   └── src/main/resources/db/migration/   Ch 6 (V1, V2); V4, V5 in 11; V3, V6, V7 in 17
+├── .github/workflows/               Ch 4   backend-ci first, one workflow per app, final forms in Ch 24
+├── docker-compose.yml               Ch 6   Postgres only at first; grows in 12, 14, 17, 18, 22, 23
+├── docker/postgres/init.sql         Ch 6   customer db; notification added in 18, assistant in 22
+├── infra/                           Ch 8   Terraform on LocalStack
+│   ├── localstack/                  Ch 8   LocalStack Pro + fallback Kafka
+│   ├── scripts/                     Ch 8   up, down, smoke, test (+ deploy-frontend in Ch 14)
+│   └── terraform/
+│       ├── modules/                 Ch 8   network, rds; then secrets (9), s3 (10), iam + ecs (12),
+│       │                                   frontend (14), msk (17), db-bootstrap (18)
+│       ├── stack/                   Ch 8   wires the modules together, grows every time
+│       └── envs/{localstack,aws}/   Ch 8   thin roots per environment
+├── frontend/
+│   ├── react/                       Ch 13  Vite 8, React 19, Chakra UI 3, Vitest, Playwright
+│   └── angular/                     Ch 15  Angular 22, PrimeNG 22, Vitest, Playwright
+├── notification-service/            Ch 18  second Spring Boot service, idempotent Kafka consumer
+├── contracts/                       Ch 19  shared fixture both frontends test against
+├── e2e-tests/                       Ch 20  Maven project: Testcontainers + Playwright + Selenium
+├── observability/                   Ch 21  Grafana dashboards and alerts, k6, chaos scripts
+├── docker-compose.observability.yml Ch 21  Grafana LGTM overlay
+├── assistant-service/               Ch 22  RAG over the course with pgvector and Claude
+├── rust/                            Ch 23  Cargo workspace: gateway, analytics, dashboard, loadgen
+├── .ci/build-publish.sh             Ch 24  multi-arch image build helper
+├── Dockerrun.aws.json               Ch 24  legacy Elastic Beanstalk descriptor, updated by backend-cd
+└── tutorial/                        (the 20-chapter Course 1; the assistant indexes it in Ch 22)</code></pre></figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 820 230" role="img" aria-label="Timeline of the monorepo growing. Chapter 4 adds backend and the first workflow, 6 compose and init.sql, 8 infra, 13 React, 15 Angular, 18 notification-service, 19 contracts, 20 e2e-tests, 21 observability, 22 assistant-service, 23 rust, 24 CI/CD files.">
+  <defs>
+    <marker id="g02t-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <path class="ln" d="M20 110H800" marker-end="url(#g02t-a)"/>
+  <text class="sm" x="760" y="134">chapter</text>
+  <!-- ticks: x = 20 + (ch-2)*34 -->
+  <circle cx="20" cy="110" r="6" class="box hl"/><text class="sm" x="20" y="134" text-anchor="middle">2</text>
+  <text class="lbl" x="20" y="92" text-anchor="middle">git init</text>
+  <circle cx="88" cy="110" r="6" class="box hl"/><text class="sm" x="88" y="134" text-anchor="middle">4</text>
+  <text class="lbl" x="88" y="70" text-anchor="middle">backend/</text>
+  <text class="sm" x="88" y="88" text-anchor="middle">+ CI</text>
+  <circle cx="156" cy="110" r="6" class="box"/><text class="sm" x="156" y="134" text-anchor="middle">6</text>
+  <text class="lbl" x="156" y="160" text-anchor="middle">compose</text>
+  <text class="sm" x="156" y="178" text-anchor="middle">+ Postgres</text>
+  <circle cx="224" cy="110" r="6" class="box hl"/><text class="sm" x="224" y="134" text-anchor="middle">8</text>
+  <text class="lbl" x="224" y="80" text-anchor="middle">infra/</text>
+  <circle cx="394" cy="110" r="6" class="box hl"/><text class="sm" x="394" y="134" text-anchor="middle">13</text>
+  <text class="lbl" x="394" y="80" text-anchor="middle">react/</text>
+  <circle cx="462" cy="110" r="6" class="box hl"/><text class="sm" x="462" y="134" text-anchor="middle">15</text>
+  <text class="lbl" x="462" y="160" text-anchor="middle">angular/</text>
+  <circle cx="564" cy="110" r="6" class="box hl"/><text class="sm" x="564" y="134" text-anchor="middle">18</text>
+  <text class="lbl" x="564" y="62" text-anchor="middle">notification-</text>
+  <text class="lbl" x="564" y="80" text-anchor="middle">service/</text>
+  <circle cx="598" cy="110" r="6" class="box"/><text class="sm" x="598" y="134" text-anchor="middle">19</text>
+  <text class="lbl" x="598" y="160" text-anchor="middle">contracts/</text>
+  <circle cx="632" cy="110" r="6" class="box"/><text class="sm" x="632" y="134" text-anchor="middle">20</text>
+  <text class="lbl" x="632" y="196" text-anchor="middle">e2e-tests/</text>
+  <circle cx="666" cy="110" r="6" class="box"/><text class="sm" x="666" y="134" text-anchor="middle">21</text>
+  <text class="lbl" x="676" y="80" text-anchor="middle">observability/</text>
+  <circle cx="700" cy="110" r="6" class="box hl"/><text class="sm" x="700" y="134" text-anchor="middle">22</text>
+  <text class="lbl" x="712" y="160" text-anchor="middle">assistant-service/</text>
+  <circle cx="734" cy="110" r="6" class="box hl"/><text class="sm" x="734" y="134" text-anchor="middle">23</text>
+  <text class="lbl" x="750" y="46" text-anchor="middle">rust/</text>
+  <path class="ln dash" d="M734 104V52"/>
+</svg>
+<figcaption>When each top-level folder is born. Orange rings are new deployables; plain rings are supporting folders. Infrastructure grows inside <code>infra/</code> in nearly every chapter after 8.</figcaption>
+</figure>
+
+<div class="callout vim">
+  <p class="t">In nvim: finding your way around a growing monorepo</p>
+  <ul>
+    <li><kbd>Space</kbd><kbd>e</kbd> then <kbd>H</kbd> inside neo-tree toggles hidden files, so <code>.gitignore</code>, <code>.nvmrc</code> and <code>.github/</code> show up</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>pom</code> lists every Maven project once there are several (backend, notification-service, assistant-service, e2e-tests)</li>
+    <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> then <code>8081</code> finds every place a port is mentioned, across YAML, Java and TypeScript</li>
+  </ul>
+</div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Resist the urge to create empty folders now "to see the structure". Git doesn't track empty folders anyway, and a folder with nothing in it is a promise you haven't kept yet. Each folder appears in the chapter where it gets real content and a test. Your repo should always look like a working system, just a smaller one.</p>
+</div>
+
+<h2 id="commits">Commit messages and branches</h2>
+<p>Two habits make a repository pleasant to live in: commit messages that say what changed and why, and branches that don't live long enough to rot.</p>
+
+<h3 id="conventional">Conventional Commits</h3>
+<p><a href="https://www.conventionalcommits.org">Conventional Commits</a> is a tiny format: <code>type(scope): summary</code>, an optional body, an optional footer. The type says what kind of change it is; the scope says where. In a monorepo the scope is gold, because <code>git log --oneline</code> instantly shows which app a commit touched.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Type</th><th>Use for</th><th>Example from our future</th></tr></thead>
+<tbody>
+<tr><td><code>feat</code></td><td>new behaviour for users</td><td><code>feat(backend): publish customer events through a transactional outbox</code></td></tr>
+<tr><td><code>fix</code></td><td>a bug fix</td><td><code>fix(notification): pin HS256 so backend tokens verify</code></td></tr>
+<tr><td><code>test</code></td><td>tests only</td><td><code>test(react): cover login error toast with MSW</code></td></tr>
+<tr><td><code>refactor</code></td><td>same behaviour, better code</td><td><code>refactor(backend): extract RetryBackoff from OutboxRelay</code></td></tr>
+<tr><td><code>build</code>, <code>ci</code></td><td>build system, pipelines</td><td><code>ci(rust): add clippy and fmt checks</code></td></tr>
+<tr><td><code>docs</code>, <code>chore</code></td><td>docs; housekeeping</td><td><code>chore(infra): bump AWS provider</code></td></tr>
+</tbody>
+</table></div>
+<p>A <code>!</code> after the type, or a <code>BREAKING CHANGE:</code> footer, flags a breaking change: <code>feat(backend)!: rename customerId to id in CustomerEvent</code> would be one (and, per Chapter 1, a bad idea).</p>
+<p>Honesty corner: the finished repo's history doesn't follow this. Its early commits are things like "s3 file uploads" and "fix test", from the original 2023 course. That's normal for real repositories. Conventions start when a team agrees on them, not retroactively.</p>
+
+<div class="exercise">
+  <p class="t">Write three commit messages</p>
+  <p>Write a Conventional Commit message for each change: (1) you add <code>.nvmrc</code> files to both frontends; (2) you fix the API returning 500 instead of 404 when a profile image is missing; (3) you add a Testcontainers test for the JDBC DAO.</p>
+  <details><summary>Hint</summary><p>Pick the type by asking "what would a release note say?" Pick the scope by folder.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-bash">build(frontend): pin Node 24 with .nvmrc in react and angular
+fix(backend): return 404 when a customer has no profile image
+test(backend): cover CustomerJDBCDataAccessService against real Postgres</code></pre>
+  <p>(1) could also be <code>chore</code>; teams vary. What matters is a consistent scope and a summary that reads as "this commit will &lt;summary&gt;". Keep the summary under about 70 characters so it doesn't wrap in <code>git log --oneline</code>.</p>
+  </details>
+</div>
+
+<h3 id="branching">Branching: short-lived branches off main</h3>
+<p>We use <strong>trunk-based development</strong> with short-lived feature branches: <code>main</code> is always releasable, every change lives on a branch for hours or a few days, gets reviewed and tested in a pull request, then merges. Branch names say what's happening: <code>feat/notification-service</code>, <code>fix/jwt-hs256</code>. The finished repo's work happened on a branch called <code>upgrade/spring-boot-4-kafka</code>; long-ish, but it was one coherent upgrade.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 820 200" role="img" aria-label="Trunk-based development. main runs left to right. Short feature branches leave main, get a pull request with CI, and merge back within days. A long-lived branch that drifts for weeks is shown dashed with a merge-conflict warning.">
+  <defs>
+    <marker id="g02b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g02b-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <path class="ln" d="M20 100H800" marker-end="url(#g02b-a)"/>
+  <text class="ttl" x="24" y="90">main</text>
+  <circle cx="100" cy="100" r="6" class="box hl"/><circle cx="240" cy="100" r="6" class="box hl"/>
+  <circle cx="380" cy="100" r="6" class="box hl"/><circle cx="520" cy="100" r="6" class="box hl"/><circle cx="700" cy="100" r="6" class="box hl"/>
+  <path class="ln acc" d="M100 100C130 60 160 50 190 50H210C230 50 235 80 240 94" marker-end="url(#g02b-b)"/>
+  <text class="sm" x="128" y="42">feat/customer-api (1 day)</text>
+  <path class="ln acc" d="M380 100C410 60 440 50 470 50H490C510 50 515 80 520 94" marker-end="url(#g02b-b)"/>
+  <text class="sm" x="408" y="42">fix/jwt-hs256 (hours)</text>
+  <path class="ln dash" d="M240 100C270 150 300 160 340 160H640C670 160 690 130 698 108" marker-end="url(#g02b-a)"/>
+  <text class="sm" x="360" y="182">a branch nobody merged for weeks: painful conflicts at the end</text>
+  <text class="sm" x="540" y="130">PR + CI before every merge</text>
+</svg>
+<figcaption>Short branches merge cleanly because <code>main</code> hasn't moved far. The dashed one is what we avoid: the longer a branch lives, the more it diverges, and the merge becomes a project of its own.</figcaption>
+</figure>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Why do short-lived branches merge more easily than long-lived ones?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Less has changed on <code>main</code> since the branch started, so there are fewer overlapping edits to reconcile.</button>
+    <button data-k="b" type="button">Git uses a faster merge algorithm for small branches.</button>
+    <button data-k="c" type="button">Short branches skip CI, so nothing can fail.</button>
+  </div>
+  <p class="explain">Conflicts come from both sides touching the same lines. The probability grows with time and with the number of people committing to <code>main</code>. Short branches keep the overlap small, and CI on every pull request keeps <code>main</code> releasable.</p>
+</div>
+
+<h2 id="shortcuts">Shortcuts that pay for themselves</h2>
+<p>A handful of aliases and helpers save you thousands of keystrokes over this course. These go in <code>~/.zshrc</code>, not in the repo.</p>
+<figure class="code"><figcaption>~/.zshrc (suggestions)</figcaption>
+<pre><code class="language-bash"># jump to the project
+alias fsp='cd ~/code/full-stack-professional'
+
+# git
+alias gs='git status --short'
+alias gl='git log --oneline --graph --decorate -20'
+alias gco='git switch'
+
+# docker
+alias dps='docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"'
+alias ddf='docker system df'
+alias dcu='docker compose up -d'
+alias dcl='docker compose logs -f --tail=100'
+
+# maven: quiet, offline-ish, no download progress noise
+alias mvt='mvn -B -ntp -q test'          # unit + slice tests
+alias mvv='mvn -B -ntp verify'           # everything, including integration tests</code></pre></figure>
+<p>The <code>-B</code> (batch mode) and <code>-ntp</code> (no transfer progress) flags make Maven output readable, the same flags our CI workflows use. <code>-Dtest=CustomerServiceTest</code> runs a single test class, which you'll use constantly from Chapter 5 on.</p>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: direnv, if you like magic (optional)</p>
+  <p><a href="https://direnv.net">direnv</a> loads environment variables from an <code>.envrc</code> file when you enter a folder and unloads them when you leave. It's lovely for per-project settings like <code>AWS_ENDPOINT_URL=http://localhost:4566</code> for LocalStack work. Two warnings: the finished repo doesn't use it (so nothing depends on it), and an <code>.envrc</code> with secrets in it must never be committed. If you use it, add <code>.envrc</code> to your <em>global</em> gitignore (<code>git config --global core.excludesFile ~/.gitignore_global</code>) so it's ignored in every repo you'll ever touch.</p>
+</div>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: the Course 2 site has Vim keys too</p>
+  <p>While reading these chapters in a browser, press <kbd>?</kbd> for the key list: <kbd>j</kbd>/<kbd>k</kbd> scroll, <kbd>]</kbd><kbd>]</kbd> and <kbd>[</kbd><kbd>[</kbd> jump between sections, <kbd>H</kbd>/<kbd>L</kbd> go to the previous or next chapter.</p>
+</div>
+
+<div class="exercise">
+  <p class="t">Make your own "which version?" alias</p>
+  <p>Write a shell function <code>versions</code> that prints Java, Maven, Node, Rust and Terraform versions on one line each, and also says which <code>.nvmrc</code> or <code>rust-toolchain.toml</code> (if any) applies to the current folder.</p>
+  <details><summary>Hint</summary><p><code>nvm_find_nvmrc</code> is a function nvm provides. For Rust, <code>rustup show active-toolchain</code> already says "overridden by ..." when a toolchain file applies.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-bash">versions() {
+  echo "java:      $(java -version 2&gt;&amp;1 | head -1)"
+  echo "maven:     $(mvn -v 2&gt;/dev/null | head -1)"
+  echo "node:      $(node -v)  (nvmrc: $(nvm_find_nvmrc 2&gt;/dev/null || echo none))"
+  echo "rust:      $(rustup show active-toolchain 2&gt;/dev/null)"
+  echo "terraform: $(terraform version | head -1)"
+}</code></pre>
+  <p>Run it in your home folder and inside <code>rust/</code> later; the Rust line will show the override. It's a tiny function, but it'll save you every time a build fails mysteriously.</p>
+  </details>
+</div>
+
+<h2 id="mission">Mission: a doctor script for new teammates</h2>
+<div class="mission">
+  <p class="t">Write <code>fsp-doctor</code></p>
+  <p>Write a script (keep it in <code>~/bin</code>, outside the repo, since the finished repo doesn't have one) that checks a machine is ready for this course and prints a green or red line per check: Java major version is 25, Node 24 is installed in nvm, rustup exists, cmake exists, Docker is running, Docker's disk has at least 20% reclaimable or the images total is under a limit you choose, Terraform is at least 1.11, and <code>LOCALSTACK_AUTH_TOKEN</code> is set (without printing it). Exit non-zero if anything failed.</p>
+  <details><summary>Hint</summary><p>Write one small <code>check</code> function that takes a label and a command, runs the command quietly, and prints OK or FAIL. Then each check is one line. For Docker, <code>docker info &gt;/dev/null 2&gt;&amp;1</code> tells you if the daemon answers.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# ~/bin/fsp-doctor : is this machine ready for the course?
+set -u
+fail=0
+check() {                       # check "label" command...
+  local label=$1; shift
+  if "$@" &gt;/dev/null 2&gt;&amp;1; then printf '  OK    %s\n' "$label"
+  else printf '  FAIL  %s\n' "$label"; fail=1; fi
+}
+java_major() { java -version 2&gt;&amp;1 | head -1 | grep -q '"25\.'; }
+node24()     { [ -s "$HOME/.nvm/nvm.sh" ] &amp;&amp; . "$HOME/.nvm/nvm.sh" &amp;&amp; nvm ls 24 | grep -q v24; }
+tf_min()     { v=$(terraform version -json | grep -o '"terraform_version": *"[^"]*"' | grep -o '[0-9][^"]*');
+               [ "$(printf '%s\n1.11.0\n' "$v" | sort -V | head -1)" = "1.11.0" ]; }
+token()      { [ -n "${LOCALSTACK_AUTH_TOKEN:-}" ]; }
+
+echo "fsp-doctor"
+check "Java 25"                  java_major
+check "Maven"                    mvn -v
+check "Node 24 in nvm"           node24
+check "rustup"                   rustup --version
+check "cmake (for rdkafka)"      cmake --version
+check "Docker daemon running"    docker info
+check "Terraform &gt;= 1.11"        tf_min
+check "LOCALSTACK_AUTH_TOKEN set" token
+echo
+docker system df 2&gt;/dev/null | head -2    # eyeball the disk; automate it if you like
+exit $fail</code></pre>
+  <p><code>chmod +x ~/bin/fsp-doctor</code> and make sure <code>~/bin</code> is on your <code>PATH</code>. The disk check is left visual on purpose: parsing <code>docker system df</code> robustly is fiddly, and a human glance is fine for a doctor script. If you want to automate it, <code>docker system df --format '{{.Type}} {{.Size}}'</code> gives you parseable lines. Notice the token check never echoes the value.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Java 25 (Temurin 25.0.5) and Maven 3.10 via SDKMAN, with <code>mvn -v</code> confirming Maven runs on the same JDK.</li>
+  <li>Node 24 via nvm; <code>.nvmrc</code> overrides a global default (you saw 22 become 24), and CI reads the same file.</li>
+  <li>Rust via rustup; <code>rust/rust-toolchain.toml</code> turns 1.93.1 into 1.100.1 inside that folder, automatically.</li>
+  <li>Docker Desktop with enough memory, and the habit of checking <code>docker system df</code>, because the VM's disk filling up broke our tests once already.</li>
+  <li>Terraform 1.15 and the LocalStack CLI, with the auth token in your shell or Keychain and a <code>${VAR:?}</code> guard that fails fast without it.</li>
+  <li>Neovim with LazyVim and the extras for every language in the course.</li>
+  <li>An empty monorepo on <code>main</code> with the final <code>.gitignore</code>, a README, an optional <code>.editorconfig</code>, Conventional Commits and short-lived branches.</li>
+</ul>
+<p>Before writing production code, there's one more piece of design: deciding how we'll know the code works. Next chapter is the testing mindset: unit, slice, integration, contract and end-to-end tests, test doubles, and a map of every test we'll write in this course. On to <a href="03-testing-mindset.html">Chapter 3: The testing mindset</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

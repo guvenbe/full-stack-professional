@@ -12,3 +12,8 @@ output "ecr_repository_urls" {
   description = "Push images here."
   value       = module.stack.ecr_repository_urls
 }
+
+output "anthropic_api_key_secret_name" {
+  description = "Set the real key with put-secret-value (null unless enable_assistant)."
+  value       = module.stack.anthropic_api_key_secret_name
+}

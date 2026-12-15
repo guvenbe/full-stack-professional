@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 4: A Spring Boot 4 skeleton · Full Stack Greenfield</title>
+<meta name="claude:search" content="Create the backend from an empty folder with one start.spring.io curl call for Spring Boot 4.2 and Java 25. Read the generated pom (modular starters, per-technology test starters), shape Main, application.yml and profiles, add a /ping endpoint, write the first unit test and the first MockMvcTester slice test, expose Actuator health, attach Mockito as a Java agent, add JaCoCo, and run it all in a first GitHub Actions workflow.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 4</p>
+    <h1>A Spring Boot 4 skeleton that builds, tests and ships from day one</h1>
+    <p class="lede">One curl command gives us a project. By the end of this chapter it answers <code>/ping</code>, reports its health, has a unit test, a slice test and a coverage report, and runs in CI on every pull request. It doesn't do anything useful yet, and that's the point: we're building the road before the traffic.</p>
+    <div class="meta"><span>~60 min</span><span>Spring Boot 4.2</span><span>Java 25</span><span>MockMvcTester</span><span>JaCoCo</span><span>GitHub Actions</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A curl call to start.spring.io produces a zip. The zip becomes the backend folder. The backend runs as an app answering /ping and /actuator/health, is checked by three kinds of tests, and is built by a CI workflow on every pull request.">
+      <defs>
+        <marker id="g04h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g04h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="40" width="130" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="140" width="130" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="196" y="110" width="150" height="112" rx="12" fill="#ff7a1a" fill-opacity=".22" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="392" y="40" width="116" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="392" y="140" width="116" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="392" y="240" width="116" height="52" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M79 92V136" marker-end="url(#g04h-a)"/>
+        <path d="M144 166H192" marker-end="url(#g04h-a)"/>
+        <path d="M346 140L390 72" marker-end="url(#g04h-b)" stroke="#ff7a1a"/>
+        <path d="M346 166H388" marker-end="url(#g04h-b)" stroke="#ff7a1a"/>
+        <path d="M346 196L390 262" marker-end="url(#g04h-b)" stroke="#ff7a1a"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="79" y="62">curl</text>
+        <text x="79" y="80" font-size="11">start.spring.io</text>
+        <text x="79" y="162">starter.tgz</text>
+        <text x="79" y="180" font-size="11">Boot 4.2 · Java 25</text>
+        <text x="271" y="150" font-size="11">/ping</text>
+        <text x="271" y="168" font-size="11">/actuator/health</text>
+        <text x="271" y="186" font-size="11">application.yml</text>
+        <text x="450" y="62">tests</text>
+        <text x="450" y="80" font-size="11">unit · slice · context</text>
+        <text x="450" y="162">JaCoCo</text>
+        <text x="450" y="180" font-size="11">coverage report</text>
+        <text x="450" y="262">CI</text>
+        <text x="450" y="280" font-size="11">mvn -B verify on PRs</text>
+      </g>
+      <text x="271" y="134" fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">backend/</text>
+      <text x="260" y="22" fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">a walking skeleton: thin, but end to end</text>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="what-were-designing">What we're designing: a walking skeleton</h2>
+<p>Three chapters of design and theory, and finally we create a file. Before we do, let me tell you what <em>kind</em> of first step this is, because it's different from what most tutorials do.</p>
+<p>Most tutorials start with a feature: "let's build a customer endpoint". You get something on screen quickly, then three weeks later you try to set up CI and discover the tests need a database nobody configured, the build only works on your laptop, and nobody knows which Java version you're on. Retrofitting the pipeline is miserable, because now there's code that doesn't fit it.</p>
+<p>We'll do the opposite and build a <strong>walking skeleton</strong>: the thinnest possible version of the system that goes through every stage of delivery. It compiles, it runs, it has a health endpoint, it has one test of each cheap kind, it measures coverage, and a CI pipeline runs all of it on every pull request. It does almost nothing, but everything it does is real.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>"Walking skeleton" is Alistair Cockburn's term (he's one of the authors of the Agile Manifesto). He described it as a tiny implementation of the system that performs a small end-to-end function. The skeleton walks; the muscles come later.</p></div>
+
+<p>Here's where this piece sits in the final system from Chapter 1. Everything grey comes later. The orange box is what exists by the end of today.</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 300" role="img" aria-label="The final architecture with the customer API highlighted. Browsers run React and Angular apps that call the API. The API talks to Postgres and, through an outbox, to Kafka. Kafka feeds the notification service, the assistant service and the Rust real-time gateway. Terraform and LocalStack provision AWS-like infrastructure. Only the API exists after Chapter 4.">
+  <defs>
+    <marker id="g04a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="150" height="50" rx="8"/>
+  <text class="lbl" x="95" y="52" text-anchor="middle">React app</text>
+  <text class="sm" x="95" y="68" text-anchor="middle">Ch 13–14</text>
+  <rect class="box" x="20" y="110" width="150" height="50" rx="8"/>
+  <text class="lbl" x="95" y="132" text-anchor="middle">Angular app</text>
+  <text class="sm" x="95" y="148" text-anchor="middle">Ch 15–16</text>
+  <rect class="box hl" x="250" y="60" width="190" height="80" rx="10"/>
+  <text class="ttl" x="345" y="90" text-anchor="middle">customer API</text>
+  <text class="lbl acc" x="345" y="110" text-anchor="middle">Spring Boot 4.2 · Java 25</text>
+  <text class="sm" x="345" y="128" text-anchor="middle">you are here (Ch 4)</text>
+  <rect class="box" x="250" y="200" width="190" height="50" rx="8"/>
+  <text class="lbl" x="345" y="222" text-anchor="middle">Postgres 19</text>
+  <text class="sm" x="345" y="238" text-anchor="middle">Ch 6</text>
+  <rect class="box" x="520" y="60" width="200" height="50" rx="8"/>
+  <text class="lbl" x="620" y="82" text-anchor="middle">Kafka (customer.events)</text>
+  <text class="sm" x="620" y="98" text-anchor="middle">Ch 17</text>
+  <rect class="box" x="520" y="140" width="200" height="50" rx="8"/>
+  <text class="lbl" x="620" y="162" text-anchor="middle">notification · assistant · rust</text>
+  <text class="sm" x="620" y="178" text-anchor="middle">Ch 18, 22, 23</text>
+  <rect class="box sky" x="520" y="220" width="200" height="50" rx="8"/>
+  <text class="lbl" x="620" y="242" text-anchor="middle">Terraform + LocalStack</text>
+  <text class="sm" x="620" y="258" text-anchor="middle">Ch 8 onwards</text>
+  <path class="ln dash" d="M170 55H246" marker-end="url(#g04a-a)"/>
+  <path class="ln dash" d="M170 135L246 115" marker-end="url(#g04a-a)"/>
+  <path class="ln dash" d="M345 140V196" marker-end="url(#g04a-a)"/>
+  <path class="ln dash" d="M440 85H516" marker-end="url(#g04a-a)"/>
+  <path class="ln dash" d="M620 110V136" marker-end="url(#g04a-a)"/>
+  <text class="sm" x="208" y="48" text-anchor="middle">HTTP</text>
+  <text class="sm" x="478" y="78" text-anchor="middle">outbox</text>
+</svg><figcaption>The final system, with today's piece in orange. Dashed arrows are connections that don't exist yet.</figcaption></figure>
+
+<h3>Options we considered for the first step</h3>
+<p>There are three reasonable ways to start a Spring Boot project. Here's the mini ADR.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Option</th><th>Good</th><th>Bad</th></tr></thead>
+<tbody>
+<tr><td>Hand-write the <code>pom.xml</code></td><td>You understand every line</td><td>Slow, and you'll get artifact names wrong (Boot 4 renamed several)</td></tr>
+<tr><td>IDE wizard (IntelliJ, VS Code)</td><td>Point and click</td><td>Not reproducible: nobody can see which boxes you ticked</td></tr>
+<tr><td><strong>start.spring.io via curl</strong></td><td>Same generator the IDEs use, scriptable, the command is documentation</td><td>You need to know the parameter names (we'll list them)</td></tr>
+</tbody></table></div>
+<p><strong>Decision:</strong> curl. A command in a tutorial (or in your team's wiki) can be copy-pasted and diffed. "Click New Project, then tick Web" can't.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>I've joined teams where nobody could say how the project was created or why a dependency was there. Generating with a command you can paste into a pull request description fixes the first half. The second half, knowing why each line exists, is what the next section is for. Never keep a line in a build file you can't explain.</p></div>
+
+<h2 id="the-plan">The plan</h2>
+<ul>
+  <li>Generate <code>backend/</code> with one curl call: Spring Boot 4.2.0, Java 25, the Web and Actuator starters.</li>
+  <li>Read and trim the generated <code>pom.xml</code>, decide about the Maven wrapper.</li>
+  <li>Rename the application class to <code>Main</code>, switch to <code>application.yml</code>, learn profiles.</li>
+  <li>Add <code>PingPongController</code> (final form, it never changes again).</li>
+  <li>Write a unit test, a slice test with <code>MockMvcTester</code>, and keep a context test for now.</li>
+  <li>Expose Actuator <code>health</code> and <code>info</code>, nothing else.</li>
+  <li>Attach Mockito as a Java agent, add JaCoCo coverage.</li>
+  <li>Add a first GitHub Actions workflow.</li>
+</ul>
+<p><strong>Done looks like:</strong> <code>mvn -B -ntp verify</code> prints <code>Tests run: 3, Failures: 0</code>, writes <code>target/site/jacoco/index.html</code>, and <code>curl localhost:8080/ping</code> answers <code>{"result":"Pong: 1"}</code>.</p>
+
+<h2 id="generate">Step 1: generate the project with one command</h2>
+<ol class="steps">
+<li><h4>Ask start.spring.io for a tarball</h4>
+<p>From the root of the monorepo you created in Chapter 2:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -G https://start.spring.io/starter.tgz \
+  -d type=maven-project -d language=java \
+  -d bootVersion=4.2.0 -d javaVersion=25 \
+  -d groupId=org.amigoscode -d artifactId=amigoscode-api -d version=1.0-SNAPSHOT \
+  -d name=amigoscode-api -d packageName=com.amigoscode \
+  -d dependencies=web,actuator \
+  -d baseDir=backend | tar -xzvf -</code></pre></figure>
+<p>I ran exactly this while writing the chapter. <code>tar -v</code> lists what arrived:</p>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-bash">x backend/
+x backend/mvnw
+x backend/pom.xml
+x backend/.mvn/
+x backend/.mvn/wrapper/
+x backend/.mvn/wrapper/maven-wrapper.properties
+x backend/.gitattributes
+x backend/src/
+x backend/src/main/
+x backend/src/main/java/
+x backend/src/main/java/com/
+x backend/src/main/java/com/amigoscode/
+x backend/src/main/java/com/amigoscode/AmigoscodeApiApplication.java
+x backend/src/main/resources/
+x backend/src/main/resources/templates/
+x backend/src/main/resources/application.properties
+x backend/src/main/resources/static/
+x backend/src/test/
+x backend/src/test/java/
+x backend/src/test/java/com/
+x backend/src/test/java/com/amigoscode/
+x backend/src/test/java/com/amigoscode/AmigoscodeApiApplicationTests.java
+x backend/HELP.md
+x backend/.gitignore
+x backend/mvnw.cmd</code></pre></figure>
+<p>Every parameter is doing a job, so let's go through them:</p>
+<ul>
+  <li><code>-G</code> turns the <code>-d</code> pairs into a query string on a GET request, which is how the Initializr's own help page shows it.</li>
+  <li><code>type=maven-project</code>: a Maven build. The repo uses Maven for every Java project, so Course 1's commands and CI work unchanged.</li>
+  <li><code>bootVersion=4.2.0</code>, <code>javaVersion=25</code>: pinned. If you leave them out you get "whatever is default today", which is a different project next month.</li>
+  <li><code>groupId=org.amigoscode</code> and <code>packageName=com.amigoscode</code>: yes, they differ, and that's what the repo has. The Maven coordinate and the Java package are independent things. Normally you'd keep them aligned; this one is a historical quirk of the project, and we reproduce it because the repo is our destination.</li>
+  <li><code>version=1.0-SNAPSHOT</code>: <code>SNAPSHOT</code> means "work in progress, may change under the same version". The generator's default is <code>0.0.1-SNAPSHOT</code>; the repo uses <code>1.0-SNAPSHOT</code>.</li>
+  <li><code>dependencies=web,actuator</code>: only what we need today. No JPA, no Flyway, no Postgres driver yet. Add the JPA starter now and the app refuses to start until you configure a database. We'll add those in Chapter 6, when there's a database to talk to.</li>
+  <li><code>baseDir=backend</code>: the folder name inside the archive, so it lands right where the monorepo layout from Chapter 2 expects it.</li>
+</ul>
+</li>
+<li><h4>Delete what we won't use</h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+rm -r src/main/resources/static src/main/resources/templates HELP.md</code></pre></figure>
+<p><code>static/</code> and <code>templates/</code> are for server-rendered HTML (Thymeleaf and friends). Our UIs are separate React and Angular apps, so the API serves JSON only. <code>HELP.md</code> is a list of links; read it once, then let it go. The generated <code>.gitignore</code> also isn't needed because the monorepo root already ignores <code>**/target/</code> and IDE folders (Chapter 2). Delete it too if you want to match the repo exactly.</p>
+</li>
+</ol>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Run <code>curl https://start.spring.io</code> with no path. Because curl identifies itself as curl, the Initializr replies with a plain-text manual: every parameter, its default (today <code>bootVersion</code> defaults to <code>4.2.0</code>), and the full list of dependency ids. Pipe it through <code>less</code> and search for <code>/data-jpa</code>. It's faster than any docs page.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree so you can see the tree you just unpacked; <kbd>Space</kbd><kbd>e</kbd> again hides it</li>
+  <li>Make sure <code>:LazyExtras</code> has <code>lang.java</code> enabled: that installs jdtls, which needs a few seconds to import the Maven project the first time you open a <code>.java</code> file</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>pom</code> to open <code>backend/pom.xml</code></li>
+</ul></div>
+
+<h2 id="the-pom">Step 2: read the pom like a senior</h2>
+<p>Here's what the generator gave us, minus the empty <code>&lt;licenses&gt;</code>/<code>&lt;developers&gt;</code>/<code>&lt;scm&gt;</code> blocks (they exist only to stop inheriting those elements from the parent; <code>HELP.md</code> explains it).</p>
+<figure class="code"><figcaption>backend/pom.xml (as generated, trimmed: empty override blocks removed)</figcaption>
+<pre><code class="language-xml">&lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;4.2.0&lt;/version&gt;
+    &lt;relativePath/&gt; &lt;!-- lookup parent from repository --&gt;
+&lt;/parent&gt;
+&lt;groupId&gt;org.amigoscode&lt;/groupId&gt;
+&lt;artifactId&gt;amigoscode-api&lt;/artifactId&gt;
+&lt;version&gt;1.0-SNAPSHOT&lt;/version&gt;
+&lt;properties&gt;
+    &lt;java.version&gt;25&lt;/java.version&gt;
+&lt;/properties&gt;
+&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-webmvc&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-actuator-test&lt;/artifactId&gt;
+        &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-webmvc-test&lt;/artifactId&gt;
+        &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</code></pre></figure>
+
+<h3>The parent: a bill of materials you inherit</h3>
+<p>Notice what's missing: versions. There's no <code>&lt;version&gt;</code> on any starter. The <code>spring-boot-starter-parent</code> is a <em>BOM</em> (bill of materials) plus sensible plugin configuration. It pins compatible versions of a few hundred libraries: Spring Framework 7.1, Jackson 3.1, Hibernate 7.4, JUnit 6.1, Mockito, AssertJ, Testcontainers 2.0.5 and so on. You pick one number (4.2.0) and the Spring team has already tested that combination together.</p>
+<p>The <code>java.version</code> property is also a parent feature: the parent turns it into <code>maven.compiler.release=25</code>. You don't set compiler source/target by hand any more.</p>
+
+<div class="callout theory"><p class="t">Theory: what a "starter" is</p><p>A starter is an almost-empty jar whose only job is to pull in a coherent set of dependencies, including an <em>auto-configuration</em> module. Auto-configuration is Spring Boot's "if this class is on the classpath and you haven't defined your own bean, I'll configure a sensible one" mechanism. Add the webmvc starter, and Boot sees Tomcat and Spring MVC on the classpath and starts a web server. Add the actuator starter, and health endpoints appear. Nothing magic: conditional configuration classes, evaluated at startup.</p></div>
+
+<h3>Boot 4's modular starters</h3>
+<p>If you've used Boot 3, two names look new:</p>
+<ul>
+  <li><code>spring-boot-starter-webmvc</code> instead of <code>spring-boot-starter-web</code>. Boot 4 split auto-configuration into smaller, per-technology modules and gave the starters explicit names. <code>-web</code> still exists but is deprecated in favour of the name that says what it is: Spring MVC on a servlet container.</li>
+  <li><strong>Test starters per technology</strong>: <code>spring-boot-starter-webmvc-test</code>, <code>-actuator-test</code>, and later in this course <code>-data-jpa-test</code>, <code>-security-test</code>, <code>-jackson-test</code>, <code>-kafka-test</code>. In Boot 3, one <code>spring-boot-starter-test</code> held every test slice. In Boot 4, the slice annotations moved into the module of the technology they test. <code>@WebMvcTest</code> now lives in <code>org.springframework.boot.webmvc.test.autoconfigure</code> and comes from the webmvc test starter.</li>
+</ul>
+
+<div class="callout warn"><p class="t">Gotcha: old imports don't compile on Boot 4</p><p>Copy a Boot 3 test from Stack Overflow and <code>import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;</code> won't resolve. The annotation moved to <code>org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest</code>. Same story for <code>@DataJpaTest</code> in Chapter 6. And <code>@MockBean</code> is gone entirely; Chapter 5 uses its replacement, <code>@MockitoBean</code>.</p></div>
+
+<h3>What we change</h3>
+<ol class="steps">
+<li><h4>Swap the test starters to the repo's set</h4>
+<p>The repo doesn't keep <code>spring-boot-starter-actuator-test</code> (we never write actuator-specific test support) and it declares <code>spring-boot-starter-test</code> explicitly, because that's where JUnit, AssertJ and Mockito come from and I like that to be visible rather than transitive.</p></li>
+<li><h4>Add JaCoCo and the Mockito agent (explained below)</h4>
+<p>Here's the whole interim pom. It compiles, and I ran <code>mvn verify</code> on exactly this file.</p>
+<figure class="code"><figcaption>backend/pom.xml (for now: we'll grow this in Chapters 5, 6, 9, 10, 12, 17 and 21)</figcaption>
+<pre><code class="language-xml">&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"&gt;
+    &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+
+    &lt;parent&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+        &lt;version&gt;4.2.0&lt;/version&gt;
+        &lt;relativePath/&gt; &lt;!-- lookup parent from repository --&gt;
+    &lt;/parent&gt;
+
+    &lt;groupId&gt;org.amigoscode&lt;/groupId&gt;
+    &lt;artifactId&gt;amigoscode-api&lt;/artifactId&gt;
+    &lt;version&gt;1.0-SNAPSHOT&lt;/version&gt;
+
+    &lt;properties&gt;
+        &lt;!-- spring-boot-starter-parent derives maven.compiler.release from java.version --&gt;
+        &lt;java.version&gt;25&lt;/java.version&gt;
+        &lt;jacoco.version&gt;0.8.16&lt;/jacoco.version&gt;
+        &lt;!-- empty default so @{argLine} resolves even when JaCoCo is skipped --&gt;
+        &lt;argLine/&gt;
+    &lt;/properties&gt;
+
+    &lt;dependencies&gt;
+        &lt;!-- ===== Web ===== --&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-webmvc&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+
+        &lt;!-- ===== Test ===== --&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+            &lt;scope&gt;test&lt;/scope&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-webmvc-test&lt;/artifactId&gt;
+            &lt;scope&gt;test&lt;/scope&gt;
+        &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+
+    &lt;build&gt;
+        &lt;plugins&gt;
+            &lt;plugin&gt;
+                &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+                &lt;artifactId&gt;spring-boot-maven-plugin&lt;/artifactId&gt;
+            &lt;/plugin&gt;
+            &lt;plugin&gt;
+                &lt;!-- exposes ${org.mockito:mockito-core:jar} so we can attach Mockito as a
+                     -javaagent (JDK 21+ warns about / will block dynamically loaded agents) --&gt;
+                &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+                &lt;artifactId&gt;maven-dependency-plugin&lt;/artifactId&gt;
+                &lt;executions&gt;
+                    &lt;execution&gt;
+                        &lt;goals&gt;
+                            &lt;goal&gt;properties&lt;/goal&gt;
+                        &lt;/goals&gt;
+                    &lt;/execution&gt;
+                &lt;/executions&gt;
+            &lt;/plugin&gt;
+            &lt;plugin&gt;
+                &lt;groupId&gt;org.apache.maven.plugins&lt;/groupId&gt;
+                &lt;artifactId&gt;maven-surefire-plugin&lt;/artifactId&gt;
+                &lt;configuration&gt;
+                    &lt;argLine&gt;@{argLine} -javaagent:${org.mockito:mockito-core:jar} -Xshare:off&lt;/argLine&gt;
+                &lt;/configuration&gt;
+            &lt;/plugin&gt;
+            &lt;plugin&gt;
+                &lt;groupId&gt;org.jacoco&lt;/groupId&gt;
+                &lt;artifactId&gt;jacoco-maven-plugin&lt;/artifactId&gt;
+                &lt;version&gt;${jacoco.version}&lt;/version&gt;
+                &lt;executions&gt;
+                    &lt;execution&gt;
+                        &lt;id&gt;prepare-agent&lt;/id&gt;
+                        &lt;goals&gt;
+                            &lt;goal&gt;prepare-agent&lt;/goal&gt;
+                        &lt;/goals&gt;
+                    &lt;/execution&gt;
+                    &lt;execution&gt;
+                        &lt;!-- unit + integration tests both append to target/jacoco.exec --&gt;
+                        &lt;id&gt;report&lt;/id&gt;
+                        &lt;phase&gt;verify&lt;/phase&gt;
+                        &lt;goals&gt;
+                            &lt;goal&gt;report&lt;/goal&gt;
+                        &lt;/goals&gt;
+                    &lt;/execution&gt;
+                &lt;/executions&gt;
+            &lt;/plugin&gt;
+        &lt;/plugins&gt;
+    &lt;/build&gt;
+
+&lt;/project&gt;</code></pre></figure>
+<p>The final pom has the same skeleton with many more dependencies (security, persistence, Kafka, AWS, OpenTelemetry) and two more plugins (Failsafe for integration tests, Jib for container images). We'll add each one in the chapter that needs it, so you always know why it's there.</p>
+</li>
+</ol>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>"Maven" is a Yiddish word meaning an expert, or as the Maven project itself puts it, an "accumulator of knowledge". Given how much of the internet it has downloaded into your <code>~/.m2</code>, it's earned the name.</p></div>
+
+<h2 id="maven-wrapper">./mvnw or mvn?</h2>
+<p>The archive contained <code>mvnw</code>, <code>mvnw.cmd</code> and <code>.mvn/wrapper/maven-wrapper.properties</code>. That's the <strong>Maven Wrapper</strong>: a small script that downloads a specific Maven version on first use and runs it, so everyone builds with the same Maven without installing it. The generated properties file pins it:</p>
+<figure class="code"><figcaption>backend/.mvn/wrapper/maven-wrapper.properties (as generated)</figcaption>
+<pre><code class="language-properties">wrapperVersion=3.3.4
+distributionType=only-script
+distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.2/apache-maven-3.10.2-bin.zip</code></pre></figure>
+<p>So <code>./mvnw verify</code> would fetch Maven 3.10.2 into <code>~/.m2/wrapper</code> and use it. <code>mvn verify</code> uses whatever Maven is on your PATH; on my machine that's 3.10.0 from SDKMAN (Chapter 2).</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th><code>./mvnw</code></th><th><code>mvn</code></th></tr></thead>
+<tbody>
+<tr><td>Same Maven for everyone</td><td>Yes, pinned per project</td><td>Only if everyone installs the same one</td></tr>
+<tr><td>Works on a fresh machine</td><td>Needs only a JDK</td><td>Needs Maven installed</td></tr>
+<tr><td>Extra files in the repo</td><td>Three</td><td>None</td></tr>
+<tr><td>CI</td><td>Script runs anywhere</td><td>GitHub's Ubuntu runners ship with Maven</td></tr>
+</tbody></table></div>
+<p><strong>The repo's choice:</strong> no wrapper. Every Java project in this monorepo (backend, notification-service, assistant-service, e2e-tests) is built with plain <code>mvn</code>, and CI calls <code>mvn</code> too. So, to match the destination:</p>
+<figure class="code"><figcaption>Terminal (in backend/)</figcaption>
+<pre><code class="language-bash">rm -r mvnw mvnw.cmd .mvn .gitattributes</code></pre></figure>
+<p>(<code>.gitattributes</code> only existed to keep <code>mvnw</code>'s line endings Unix-style, so it goes with it.)</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Honestly? On a real team I'd keep the wrapper. "Which Maven are you on?" is a question I've asked in too many bug hunts. This monorepo gets away without it because SDKMAN pins Maven on our machines (Chapter 2) and CI runners come with a recent one. If your team is larger than a handful of people, or contractors join and leave, keep <code>mvnw</code>. It's three small files.</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Maven flags you'll type a thousand times: <code>-B</code> (batch mode: no colours or interactive prompts, perfect for CI logs), <code>-ntp</code> (no transfer progress: hides the "Downloading..." spam), <code>-q</code> (quiet: only errors and test output), <code>-Dtest=ClassName</code> (run one test class; <code>-Dtest='Class#method'</code> for one method), <code>-o</code> (offline: don't hit the network). An alias like <code>alias mvt='mvn -B -ntp -q test -Dtest'</code> pays for itself in a day.</p></div>
+
+<h2 id="main">Step 3: Main, and what @SpringBootApplication really does</h2>
+<p>The generated class is called <code>AmigoscodeApiApplication</code>. The repo calls it <code>Main</code>. Rename the file (and its test, which we'll replace in a minute):</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/Main.java (final: this matches the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class Main {
+
+    public static void main(String[] args) {
+        SpringApplication.run(Main.class, args);
+    }
+
+}</code></pre></figure>
+<p>Short file, but the annotation does three things:</p>
+<ol>
+  <li><code>@SpringBootConfiguration</code>: this class is a configuration class (a source of bean definitions).</li>
+  <li><code>@EnableAutoConfiguration</code>: turn on the "configure what's on the classpath" machinery from the starter theory box.</li>
+  <li><code>@ComponentScan</code>: find <code>@Component</code>, <code>@Service</code>, <code>@Repository</code>, <code>@RestController</code> classes <em>in this package and below</em>. That's why <code>Main</code> sits in <code>com.amigoscode</code> and everything else lives in sub-packages like <code>com.amigoscode.customer</code>. Put a controller in <code>org.foo</code> and Spring simply never sees it.</li>
+</ol>
+
+<div class="callout warn"><p class="t">Gotcha: keep Main empty</p><p>It's tempting to add a <code>@Bean CommandLineRunner</code> to <code>Main</code> to seed some data. Don't. The <code>@Bean</code> methods of your <code>@SpringBootApplication</code> class are processed in <em>every</em> test slice, including <code>@WebMvcTest</code>. When the runner needs a repository the slice doesn't create, every slice test fails with "No qualifying bean". This exact bug hit this repo during the Boot 4 upgrade. Chapter 6 puts the seeder in its own <code>@Component</code>, which slices filter out.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In neo-tree (<kbd>Space</kbd><kbd>e</kbd>), put the cursor on <code>AmigoscodeApiApplication.java</code> and press <kbd>r</kbd> to rename the file to <code>Main.java</code></li>
+  <li>Then in the file, <kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on the class name renames the symbol through jdtls</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>@SpringBootApplication</code> jumps into the annotation's source so you can see the three meta-annotations yourself; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+</ul></div>
+
+<h2 id="configuration">Step 4: application.yml and profiles</h2>
+<p>The generator wrote <code>application.properties</code> with one line, <code>spring.application.name=amigoscode-api</code>. The repo uses YAML, which reads better once the config grows to a hundred lines (it will: Kafka, the outbox and OpenTelemetry all live there by the end). Delete the properties file and create this:</p>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (for now: Chapters 6, 9, 10, 17 and 21 add sections)</figcaption>
+<pre><code class="language-yaml">server:
+  port: 8080
+  error:
+    include-message: always
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "health,info"
+
+spring:
+  application:
+    name: amigoscode-api
+  main:
+    web-application-type: servlet</code></pre></figure>
+<p>Every key is in the final file with the same value. Line by line:</p>
+<ul>
+  <li><code>server.port: 8080</code> is the default anyway. Writing it down tells the next reader which port to <code>curl</code>, and the Dockerfile, compose file and ECS task definition later all agree with it.</li>
+  <li><code>server.error.include-message: always</code> puts exception messages into Boot's default error JSON. Chapter 5 replaces most error responses with our own <code>ApiError</code>, but for errors that never reach our handler this keeps them readable. The trade-off: never put secrets or SQL in exception messages, because clients will see them.</li>
+  <li><code>management.endpoints.web.exposure.include</code>: which Actuator endpoints are reachable over HTTP. More on this in a moment.</li>
+  <li><code>spring.application.name</code> shows up in every log line (you'll see <code>[amigoscode-api]</code>) and, in Chapter 21, becomes the OpenTelemetry service name in Grafana.</li>
+  <li><code>spring.main.web-application-type: servlet</code> pins the web stack. Today only Spring MVC is on the classpath, so Boot would pick servlet anyway, but if a reactive library ever sneaks in transitively, this stops Boot from guessing.</li>
+</ul>
+
+<h3>Profiles, and overriding config without editing files</h3>
+<p>A <strong>profile</strong> is a named set of extra configuration. A file named <code>application-{profile}.yml</code> is loaded on top of <code>application.yml</code> when that profile is active, and its keys win. You activate profiles with <code>spring.profiles.active</code>, usually through the environment variable <code>SPRING_PROFILES_ACTIVE</code>.</p>
+<p>On top of files, Spring reads environment variables and command-line arguments, and those beat the files. The mapping is mechanical ("relaxed binding"): uppercase, dots and dashes become underscores. So <code>server.port</code> can be set with <code>SERVER_PORT=9090</code>, and <code>spring.datasource.url</code> with <code>SPRING_DATASOURCE_URL</code>. This is how one jar runs on your laptop, in docker compose and in ECS without being rebuilt: same file, different environment.</p>
+
+<div class="callout warn"><p class="t">Gotcha: in this repo, "test" is an environment, not your tests</p><p>Later the repo gains <code>application-test.yml</code>, and it's easy to assume it configures the test suite. It doesn't. It's the profile for a deployed AWS "test" environment (it switches the datasource to a Secrets Manager JDBC driver and turns off the fake S3). Our tests never activate it; they get their database from Testcontainers instead (Chapter 6). If I were naming it today I'd call it <code>application-aws.yml</code>, and that kind of naming confusion is exactly why I'm warning you.</p></div>
+
+<div class="exercise"><p class="t">Run on port 9090 without touching a file</p><p>Port 8080 is taken on your machine (on mine it is: something else lives there). Start the app on 9090 twice: once with an environment variable, once with a command-line argument.</p>
+<details><summary>Hint</summary><p>Relaxed binding for the env var. For the argument, the Spring Boot Maven plugin has a property for passing arguments to the app.</p></details>
+<details><summary>Solution</summary><pre><code class="language-bash"># environment variable (relaxed binding: server.port -&gt; SERVER_PORT)
+SERVER_PORT=9090 mvn spring-boot:run
+
+# command-line argument, passed through the Maven plugin
+mvn spring-boot:run -Dspring-boot.run.arguments=--server.port=9090
+
+# or, with a built jar
+java -jar target/amigoscode-api-1.0-SNAPSHOT.jar --server.port=9090</code></pre><p>Command-line arguments beat environment variables, which beat <code>application-{profile}.yml</code>, which beats <code>application.yml</code>. When a value "won't change", the first thing I check is whether something higher in that list is overriding it.</p></details></div>
+
+<h2 id="first-endpoint">Step 5: the first endpoint</h2>
+<p>Here's the smallest useful controller. It's in the final repo unchanged, and the security config in Chapter 9 keeps <code>GET /ping</code> public so load balancers and humans can poke it.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/PingPongController.java (final: this matches the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+public class PingPongController {
+
+    private static int COUNTER = 0;
+
+    record PingPong(String result){}
+
+    @GetMapping("/ping")
+    public PingPong getPingPong() {
+        return new PingPong("Pong: %s".formatted(++COUNTER));
+    }
+}</code></pre></figure>
+<ul>
+  <li><code>@RestController</code> = <code>@Controller</code> + <code>@ResponseBody</code>: whatever the method returns is written to the response body (as JSON, via Jackson), not treated as a view name.</li>
+  <li><code>record PingPong(String result)</code>: a nested record as a response type. Jackson 3 (the version in Boot 4) serialises records out of the box, so the JSON is <code>{"result":"Pong: 1"}</code>.</li>
+  <li><code>"Pong: %s".formatted(...)</code> is <code>String.format</code> as an instance method (Java 15+).</li>
+</ul>
+
+<div class="callout senior"><p class="t">Senior's note: that counter is a bug, and it's fine</p><p><code>++COUNTER</code> on a <code>static int</code> isn't atomic. Tomcat serves requests on a pool of threads, so two simultaneous pings can read the same value and both answer "Pong: 7". In a real service I'd use an <code>AtomicInteger</code>, or more likely not keep state in a controller at all: controllers are singletons shared by every request. Here it's a toy that shows the server is alive and counting, and it's in the repo as-is. Keep the lesson, not the pattern.</p></div>
+
+<p>Run it:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn spring-boot:run
+# in another terminal
+curl -s localhost:8080/ping
+curl -s localhost:8080/ping</code></pre></figure>
+<p>I ran this on port 18080 (my 8080 is busy), and here's what came back, plus the startup line you're looking for in the logs:</p>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-bash">{"result":"Pong: 1"}
+{"result":"Pong: 2"}
+
+INFO 26065 --- [amigoscode-api] [main] o.s.boot.tomcat.TomcatWebServer : Tomcat started on port 18080 (http) with context path '/'
+INFO 26065 --- [amigoscode-api] [main] com.amigoscode.Main             : Started Main in 1.687 seconds (process running for 2.049)</code></pre></figure>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>Tomcat, the servlet container inside your app, got its name from James Duncan Davidson, who wrote it at Sun. He hoped it would be open-sourced one day and wanted an animal that could fend for itself. A tomcat seemed right. It was donated to Apache in 1999 and has been fending for itself since.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens a floating terminal: run <code>mvn spring-boot:run</code> there, press <kbd>Esc</kbd><kbd>Esc</kbd> to get back to normal mode, <kbd>Ctrl</kbd>+<kbd>/</kbd> to hide it while it keeps running</li>
+  <li><kbd>Space</kbd><kbd>|</kbd> splits vertically so you can keep <code>PingPongController.java</code> on the left and the test on the right; <kbd>Ctrl</kbd>+<kbd>h</kbd>/<kbd>Ctrl</kbd>+<kbd>l</kbd> move between them</li>
+  <li><kbd>K</kbd> on <code>formatted</code> shows its Javadoc in a hover window</li>
+</ul></div>
+
+<h2 id="unit-vs-slice">Unit test vs slice test, concretely</h2>
+<p>Chapter 3 gave you the theory. Now we have real code, so let's make it concrete with this one controller. There are three ways to test <code>PingPongController</code>, and they differ in <em>how much of Spring is running</em>:</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 290" role="img" aria-label="Three test scopes side by side. A unit test creates the PingPongController object directly and calls its method. A slice test with WebMvcTest starts a mock servlet environment with DispatcherServlet, Jackson, the controller and controller advice, and sends a fake HTTP request. A full context test with SpringBootTest starts every bean including Actuator and auto-configuration.">
+  <rect class="box" x="20" y="40" width="220" height="220" rx="10"/>
+  <text class="ttl" x="130" y="30" text-anchor="middle">unit test</text>
+  <rect class="box hl" x="50" y="140" width="160" height="44" rx="8"/>
+  <text class="lbl" x="130" y="167" text-anchor="middle">new PingPongController()</text>
+  <text class="sm" x="130" y="80" text-anchor="middle">plain JUnit, no Spring</text>
+  <text class="sm" x="130" y="98" text-anchor="middle">calls getPingPong() directly</text>
+  <text class="sm" x="130" y="236" text-anchor="middle">~ milliseconds</text>
+  <rect class="box" x="270" y="40" width="220" height="220" rx="10"/>
+  <text class="ttl" x="380" y="30" text-anchor="middle">slice test (@WebMvcTest)</text>
+  <rect class="box sky" x="295" y="60" width="170" height="30" rx="6"/>
+  <text class="sm" x="380" y="80" text-anchor="middle">MockMvcTester (fake HTTP)</text>
+  <rect class="box sky" x="295" y="98" width="170" height="30" rx="6"/>
+  <text class="sm" x="380" y="118" text-anchor="middle">DispatcherServlet + mapping</text>
+  <rect class="box sky" x="295" y="136" width="170" height="30" rx="6"/>
+  <text class="sm" x="380" y="156" text-anchor="middle">Jackson (JSON)</text>
+  <rect class="box hl" x="295" y="174" width="170" height="30" rx="6"/>
+  <text class="sm" x="380" y="194" text-anchor="middle">PingPongController</text>
+  <text class="sm" x="380" y="236" text-anchor="middle">~ a few seconds (context start)</text>
+  <rect class="box" x="520" y="40" width="220" height="220" rx="10"/>
+  <text class="ttl" x="630" y="30" text-anchor="middle">context test (@SpringBootTest)</text>
+  <rect class="box sky" x="545" y="60" width="170" height="144" rx="6"/>
+  <text class="sm" x="630" y="86" text-anchor="middle">every bean in the app</text>
+  <text class="sm" x="630" y="106" text-anchor="middle">all auto-configuration</text>
+  <text class="sm" x="630" y="126" text-anchor="middle">Actuator endpoints</text>
+  <text class="sm" x="630" y="146" text-anchor="middle">later: datasource, Flyway,</text>
+  <text class="sm" x="630" y="166" text-anchor="middle">security, Kafka...</text>
+  <text class="sm" x="630" y="236" text-anchor="middle">grows with the app</text>
+</svg><figcaption>Same controller, three scopes. Orange is the code under test; blue is the Spring machinery each test also exercises.</figcaption></figure>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Question</th><th>Unit</th><th>Slice</th><th>Context</th></tr></thead>
+<tbody>
+<tr><td>Does the method compute the right value?</td><td>Yes</td><td>Yes</td><td>No (doesn't call it)</td></tr>
+<tr><td>Is it mapped to <code>GET /ping</code>?</td><td>No</td><td>Yes</td><td>No</td></tr>
+<tr><td>Is the response JSON with a <code>result</code> field?</td><td>No</td><td>Yes</td><td>No</td></tr>
+<tr><td>Does the whole application start?</td><td>No</td><td>No</td><td>Yes</td></tr>
+<tr><td>Needs a database / Docker?</td><td>Never</td><td>Never (we mock what's below)</td><td>Once the app has one, yes</td></tr>
+</tbody></table></div>
+<p>The unit test can't see annotations: <code>@GetMapping("/ping")</code> is just metadata to plain Java. Mistype it as <code>"/pnig"</code> and the unit test stays green. That's not a flaw of unit tests, it's their scope. The slice test is the cheapest test that reads the annotations the way Spring does.</p>
+
+<h2 id="first-unit-test">Step 6: the first unit test</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/PingPongControllerTest.java (practice test: not in the final repo, see the note below)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class PingPongControllerTest {
+
+    @Test
+    void eachPingIncrementsTheCounter() {
+        // Given
+        PingPongController underTest = new PingPongController();
+
+        // When
+        String first = underTest.getPingPong().result();
+        String second = underTest.getPingPong().result();
+
+        // Then
+        int n1 = Integer.parseInt(first.substring("Pong: ".length()));
+        int n2 = Integer.parseInt(second.substring("Pong: ".length()));
+        assertThat(n2).isEqualTo(n1 + 1);
+    }
+}</code></pre></figure>
+<p>Kind: <strong>unit</strong>. No Spring, no HTTP, no I/O. Let's dissect it:</p>
+<ul>
+  <li><code>@Test</code> is JUnit Jupiter's (JUnit 6.1 here; the package is still <code>org.junit.jupiter.api</code>). Test classes and methods can be package-private; no <code>public</code> needed since JUnit 5.</li>
+  <li><strong>Given / When / Then</strong> comments mark Arrange, Act, Assert. Every test in this repo uses them. They cost nothing and make a 40-line test scannable.</li>
+  <li><code>underTest</code>: the repo's naming convention for the object being tested. When a test has five mocks and one real object, you always know which is which.</li>
+  <li><code>assertThat(...).isEqualTo(...)</code> is AssertJ: fluent assertions that read like a sentence and give a readable failure message (<code>expected: 3 but was: 2</code>).</li>
+  <li>The test is in package <code>com.amigoscode</code>, same as the controller, so it can see the package-private <code>PingPong</code> record and call <code>.result()</code>.</li>
+</ul>
+
+<div class="callout warn"><p class="t">Gotcha: why not just assert "Pong: 1"?</p><p>Because <code>COUNTER</code> is <code>static</code>: it lives as long as the JVM, not as long as the object. Surefire runs all test classes in one JVM, and our slice test (next) also calls <code>/ping</code>. Depending on which class runs first, the first value this test sees might be 1 or 3. A test that passes or fails depending on run order is <em>flaky</em>, and flaky tests are worse than no tests because people learn to ignore red. So we assert the behaviour that's always true: each call is one more than the last. Static mutable state is the number one cause of order-dependent tests I've debugged.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: practice tests vs the repo</p><p>The final repo doesn't contain a ping test, so strictly speaking this file and the next aren't part of the destination. I'm including them because the first test of a project should be trivial, so that when it fails, it fails for a boring reason (wrong JDK, broken build) rather than a business-logic one. On a real team I'd keep them; they cost a few milliseconds and catch a broken <code>/ping</code>, which your load balancer depends on. If you want your tree to match the repo byte for byte at the end of the course, delete them then. Nothing later depends on them.</p></div>
+
+<h2 id="first-slice-test">Step 7: the first slice test with MockMvcTester</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/PingPongControllerWebTest.java (practice test: not in the final repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@WebMvcTest(PingPongController.class)
+class PingPongControllerWebTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @Test
+    void pingReturnsPongAsJson() {
+        assertThat(mvc.get().uri("/ping"))
+                .hasStatusOk()
+                .hasContentType(MediaType.APPLICATION_JSON)
+                .bodyJson()
+                .extractingPath("$.result").asString().startsWith("Pong: ");
+    }
+}</code></pre></figure>
+<p>Kind: <strong>slice</strong> (also called a "web layer test"). Here's every moving part:</p>
+<ul>
+  <li><code>@WebMvcTest(PingPongController.class)</code> starts a Spring context containing <em>only</em> the MVC infrastructure (DispatcherServlet, message converters, Jackson, <code>@ControllerAdvice</code> classes, filters) plus the controller you name. No services, no repositories, no datasource. Leave out the class argument and it loads all controllers. Naming one keeps the slice small and the failure messages focused.</li>
+  <li>There's no real Tomcat and no network socket. MockMvc calls the DispatcherServlet in-process with a fake <code>HttpServletRequest</code>. That's why it's fast compared to a real server, and why it can't catch problems that only exist on the wire (TLS, proxies).</li>
+  <li><code>MockMvcTester</code> is the AssertJ flavour of MockMvc, added in Spring Framework 6.2. Older code uses <code>mockMvc.perform(get("/ping")).andExpect(status().isOk())</code>; the tester gives you <code>assertThat(mvc.get().uri("/ping")).hasStatusOk()</code> with proper AssertJ failure messages. <code>@WebMvcTest</code> registers one for you when AssertJ is on the classpath, so <code>@Autowired</code> is all it takes.</li>
+  <li><code>.bodyJson().extractingPath("$.result")</code> evaluates a JSONPath expression against the response body. <code>$</code> is the root object, <code>.result</code> the field. Chapter 5 uses <code>$[0].email</code> to reach into arrays.</li>
+  <li><code>@Autowired</code> on a field is fine <em>in tests</em>. In production code we inject through constructors only, and Chapter 5 adds an ArchUnit rule that enforces it.</li>
+</ul>
+<p>What does this prove that the unit test couldn't? That <code>GET /ping</code> is routed to the method, that the response is <code>application/json</code>, and that the record becomes <code>{"result": ...}</code>. Rename the record field to <code>answer</code> and the unit test still passes (it calls <code>.answer()</code> after you fix the compile error), but this one fails, and so would every client parsing <code>result</code>. That's a contract, and slice tests are where you protect it cheaply.</p>
+
+<div class="exercise"><p class="t">Prove that an unknown path is a 404</p><p>Add a second test to <code>PingPongControllerWebTest</code>: <code>GET /pong</code> should return 404. Keep this test around; it becomes interesting in Chapter 5.</p>
+<details><summary>Hint</summary><p><code>MockMvcTester</code>'s assert has <code>hasStatus(int)</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">@Test
+void unknownPathIs404() {
+    assertThat(mvc.get().uri("/pong")).hasStatus(404);
+}</code></pre><p>It passes today: Spring MVC finds no handler and no static resource for <code>/pong</code> and answers 404. In Chapter 5 we add a global exception handler with a catch-all, and this exact test turns red. That's the whole point of having it: it'll tell you the moment a change breaks something you didn't think you touched.</p></details></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>With the cursor inside <code>pingReturnsPongAsJson</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs the nearest test; <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file (needs the <code>test.core</code> extra)</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the output of the last run, handy when an AssertJ message is long</li>
+  <li>Missing an import for <code>MockMvcTester</code>? <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on the red symbol offers "Import 'MockMvcTester'"</li>
+  <li><kbd>]</kbd><kbd>d</kbd> jumps to the next diagnostic if jdtls complains about something else</li>
+</ul></div>
+
+<h2 id="context-test">Step 8: the context test (for now)</h2>
+<p>The generator also wrote a test that starts the whole application. Rename it to match <code>Main</code>:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/MainTest.java (temporary: deleted in Chapter 6)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.SpringBootTest;
+
+@SpringBootTest
+class MainTest {
+
+    @Test
+    void contextLoads() {
+        // fails if the application context can't start: a missing bean, a bad property...
+    }
+}</code></pre></figure>
+<p>An empty test method looks silly until you realise the test is the <em>annotation</em>. <code>@SpringBootTest</code> builds the full application context before the method runs, so a missing bean, a circular dependency or an invalid property fails it. It's a smoke test for wiring.</p>
+<p>Why only "for now"? In Chapter 6 the application gains a datasource and Flyway. From then on, starting the full context needs a running Postgres, and this test would fail on any machine without one. Instead of patching it, we'll delete it: by then we'll have Testcontainers-backed tests, and in Chapter 9 full-application integration tests (<code>CustomerIT</code>) that start the context against a real database <em>and</em> make HTTP calls. Those prove everything this one does and more.</p>
+
+<div class="quiz" data-answer="b"><p class="q">You change <code>@GetMapping("/ping")</code> to <code>@GetMapping("/pnig")</code> by accident. Which of our three tests fails?</p><div class="opts"><button data-k="a" type="button">All three</button><button data-k="b" type="button">Only the slice test</button><button data-k="c" type="button">The unit test and the slice test</button><button data-k="d" type="button">Only the context test</button></div><p class="explain">The unit test calls the method directly and never looks at annotations. The context test only checks the app starts, and it still does (a typo'd path is a valid path). Only the slice test sends <code>GET /ping</code> through the DispatcherServlet and gets a 404. Each layer of test sees different mistakes; that's why we have more than one.</p></div>
+
+<h2 id="actuator">Step 9: Actuator, and why we expose only two endpoints</h2>
+<p>The actuator starter adds production-readiness endpoints under <code>/actuator</code>. With our config, here's what I got back from the running app:</p>
+<figure class="code"><figcaption>Terminal (real output, app on port 18080)</figcaption>
+<pre><code class="language-bash">$ curl -s -i localhost:18080/actuator/health
+HTTP/1.1 200
+Content-Type: application/vnd.spring-boot.actuator.v3+json
+
+{"groups":["liveness","readiness"],"status":"UP"}
+
+$ curl -s localhost:18080/actuator
+{"_links":{"self":{"href":"http://localhost:18080/actuator","templated":false},"info":{"href":"http://localhost:18080/actuator/info","templated":false},"health":{"href":"http://localhost:18080/actuator/health","templated":false},"health-path":{"href":"http://localhost:18080/actuator/health/{*path}","templated":true}}}
+
+$ curl -s localhost:18080/actuator/info
+{}
+
+$ curl -s localhost:18080/nope
+{"timestamp":"2026-12-15T02:34:23.776Z","status":404,"error":"Not Found","path":"/nope"}</code></pre></figure>
+<p>And the startup log confirms it: <code>Exposing 2 endpoints beneath base path '/actuator'</code>.</p>
+<ul>
+  <li><code>status: UP</code> is the aggregate of every health indicator. Today there's barely anything to check. In Chapter 6, Boot adds a database indicator automatically; if Postgres goes away, health turns <code>DOWN</code> and returns 503.</li>
+  <li><code>groups: ["liveness","readiness"]</code>: Boot detects it can serve Kubernetes-style probes at <code>/actuator/health/liveness</code> and <code>/actuator/health/readiness</code>. <em>Liveness</em> answers "should you restart me?", <em>readiness</em> answers "should you send me traffic?" Different questions: a service waiting for its database is alive but not ready.</li>
+  <li><code>info</code> is empty until you put something in it (that's this chapter's mission).</li>
+  <li>The last call shows Boot's default error JSON for an unknown path. Remember it; Chapter 5 changes this response (by accident).</li>
+</ul>
+<p>Who uses health? The ECS task and the load balancer's target group in Chapter 12 poll it, docker compose healthchecks can use it, and the e2e test harness in Chapter 20 waits for it before it starts clicking.</p>
+<div class="callout warn"><p class="t">Gotcha: <code>include: "*"</code> in production</p><p>Actuator has endpoints like <code>env</code> (every configuration property, often including credentials), <code>heapdump</code> (a memory snapshot, with whatever secrets were in memory) and <code>loggers</code> (which can be changed with a POST). Exposing all of them over HTTP on a public service has caused real breaches. Our list is two names long on purpose, and in Chapter 9 the security config makes exactly <code>GET /actuator/**</code> public, which is safe only <em>because</em> the list is short.</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Pipe Actuator output through <code>jq</code>: <code>curl -s localhost:8080/actuator | jq '._links | keys'</code> gives you the list of exposed endpoints in one line. When you're on a box with no <code>jq</code>, <code>python3 -m json.tool</code> does the pretty-printing part.</p></div>
+
+<h2 id="jacoco-and-mockito">Step 10: a quiet Mockito and a coverage report</h2>
+<p>Run the build before adding the Mockito agent configuration, and you'll see this in the middle of the test output. I did:</p>
+<figure class="code"><figcaption>Output (before the fix)</figcaption>
+<pre><code class="language-bash">WARNING: A Java agent has been loaded dynamically (/Users/guvenbe/.m2/repository/net/bytebuddy/byte-buddy-agent/1.18.17/byte-buddy-agent-1.18.17.jar)
+WARNING: If a serviceability tool is in use, please run with -XX:+EnableDynamicAgentLoading to hide this warning
+WARNING: If a serviceability tool is not in use, please run with -Djdk.instrument.traceUsage for more information
+WARNING: Dynamic loading of agents will be disallowed by default in a future release</code></pre></figure>
+<p>We haven't written a single mock, so where does this come from? <code>@WebMvcTest</code> brings Spring's Mockito integration with it, and Mockito installs a bytecode agent (via Byte Buddy) into the running JVM to be able to mock final classes. JDK 21 started warning about agents loaded at runtime, and the last line is the important one: a future JDK will refuse. The fix is to load Mockito as a proper agent at JVM startup, which is what the two plugin blocks in our pom do:</p>
+<ul>
+  <li><code>maven-dependency-plugin</code> with the <code>properties</code> goal sets a Maven property for every dependency, named <code>groupId:artifactId:type</code>, containing the jar's path. So <code>${org.mockito:mockito-core:jar}</code> becomes the path to the Mockito jar in your <code>~/.m2</code>.</li>
+  <li>Surefire's <code>argLine</code> passes <code>-javaagent:&lt;that path&gt;</code> to the forked test JVM. <code>-Xshare:off</code> turns off class data sharing, which otherwise prints its own warning when an agent is attached.</li>
+  <li><code>@{argLine}</code> (with <code>@</code>, not <code>$</code>) is <em>late replacement</em>: Surefire substitutes it when it runs, after JaCoCo's <code>prepare-agent</code> has set <code>argLine</code> to its own <code>-javaagent:...jacoco...</code>. That way both agents attach. With <code>${argLine}</code>, Maven would substitute it too early and JaCoCo's agent would be lost.</li>
+  <li>The empty <code>&lt;argLine/&gt;</code> property is a safety net: skip JaCoCo (<code>-Djacoco.skip=true</code>) and <code>@{argLine}</code> resolves to nothing instead of the literal text <code>@{argLine}</code>, which would crash the forked JVM.</li>
+</ul>
+<p><strong>JaCoCo</strong> works the same way: <code>prepare-agent</code> attaches an agent that records which bytecode lines ran during tests into <code>target/jacoco.exec</code>, and the <code>report</code> goal (bound to the <code>verify</code> phase) turns that into HTML, XML and CSV under <code>target/site/jacoco/</code>.</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 210" role="img" aria-label="The Maven lifecycle phases used by mvn verify: validate, compile, test-compile, test, package and verify. During initialize JaCoCo prepare-agent sets argLine. During test Surefire forks a JVM with the JaCoCo and Mockito agents and writes jacoco.exec. During verify the JaCoCo report goal writes target/site/jacoco.">
+  <defs>
+    <marker id="g04c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g04c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="40" width="100" height="40" rx="6"/><text class="lbl" x="70" y="65" text-anchor="middle">initialize</text>
+  <rect class="box" x="145" y="40" width="100" height="40" rx="6"/><text class="lbl" x="195" y="65" text-anchor="middle">compile</text>
+  <rect class="box hl" x="270" y="40" width="100" height="40" rx="6"/><text class="lbl" x="320" y="65" text-anchor="middle">test</text>
+  <rect class="box" x="395" y="40" width="100" height="40" rx="6"/><text class="lbl" x="445" y="65" text-anchor="middle">package</text>
+  <rect class="box hl" x="520" y="40" width="100" height="40" rx="6"/><text class="lbl" x="570" y="65" text-anchor="middle">verify</text>
+  <path class="ln" d="M120 60H141" marker-end="url(#g04c-a)"/>
+  <path class="ln" d="M245 60H266" marker-end="url(#g04c-a)"/>
+  <path class="ln" d="M370 60H391" marker-end="url(#g04c-a)"/>
+  <path class="ln" d="M495 60H516" marker-end="url(#g04c-a)"/>
+  <text class="sm" x="70" y="110" text-anchor="middle">jacoco:prepare-agent</text>
+  <text class="sm" x="70" y="126" text-anchor="middle">sets argLine</text>
+  <path class="ln acc" d="M70 132V160H300V84" marker-end="url(#g04c-b)"/>
+  <text class="sm" x="320" y="110" text-anchor="middle">surefire forks a JVM</text>
+  <text class="sm" x="320" y="126" text-anchor="middle">JaCoCo + Mockito agents</text>
+  <text class="sm" x="320" y="190" text-anchor="middle">writes target/jacoco.exec</text>
+  <path class="ln acc" d="M350 180H560V84" marker-end="url(#g04c-b)"/>
+  <text class="sm" x="570" y="110" text-anchor="middle">jacoco:report</text>
+  <text class="sm" x="570" y="126" text-anchor="middle">target/site/jacoco/</text>
+  <text class="sm" x="690" y="65" text-anchor="middle">CI runs</text>
+  <text class="sm" x="690" y="81" text-anchor="middle">mvn -B verify</text>
+</svg><figcaption>What <code>mvn verify</code> does with our plugins. Phases run left to right; each includes all earlier ones.</figcaption></figure>
+
+<div class="callout senior"><p class="t">Senior's note: what coverage is (and isn't)</p><p>Coverage tells you which lines <em>ran</em> during tests, not which lines were <em>checked</em>. A test that calls every method and asserts nothing gets 100% and proves nothing. I use the report the other way round: not "are we at 80%?", but "which branches did nobody ever execute?" Red lines in a service method usually mean an untested business rule. By the end of the course the backend sits around 90% line coverage, and I'd still rather show you one good assertion than another five percent.</p></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>JaCoCo is short for <strong>Ja</strong>va <strong>Co</strong>de <strong>Co</strong>verage. It was written by the team behind EclEmma, the Eclipse coverage plugin, as a replacement for their older EMMA-based engine.</p></div>
+
+<h2 id="checkpoint">Checkpoint: build, test, measure</h2>
+<div class="checkpoint"><p class="t">Checkpoint: the skeleton is green</p><p>From <code>backend/</code>, run the full build. Three tests (four if you did the 404 exercise), no Mockito warning, a JaCoCo report.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp verify</code></pre></figure>
+<figure class="code"><figcaption>Expected output (excerpt, real run)</figcaption>
+<pre><code class="language-bash">[INFO] --- jacoco:0.8.16:prepare-agent (prepare-agent) @ amigoscode-api ---
+[INFO] argLine set to -javaagent:/Users/guvenbe/.m2/repository/org/jacoco/org.jacoco.agent/0.8.16/org.jacoco.agent-0.8.16-runtime.jar=destfile=.../backend/target/jacoco.exec
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.149 s -- in com.amigoscode.PingPongControllerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 3.739 s -- in com.amigoscode.PingPongControllerWebTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.108 s -- in com.amigoscode.MainTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0
+[INFO] --- jacoco:0.8.16:report (report) @ amigoscode-api ---
+[INFO] Loading execution data file .../backend/target/jacoco.exec
+[INFO] BUILD SUCCESS
+[INFO] Total time:  11.122 s</code></pre></figure>
+<p>Then <code>open target/site/jacoco/index.html</code> (macOS; <code>xdg-open</code> on Linux) and click into <code>com.amigoscode</code>. Notice the unit test took 0.15 s and the slice test 3.7 s: almost all of that is starting a Spring context. Hold onto that number; it's why we'll write many more unit tests than slice tests.</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>T</kbd> runs all test files through neotest; <kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the summary tree with a green or red mark per test</li>
+  <li>For the full <code>verify</code> with JaCoCo, the terminal is still the honest way: <kbd>Ctrl</kbd>+<kbd>/</kbd> and run <code>mvn -B -ntp verify</code></li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>Tests run</code> inside <code>target/surefire-reports</code> when you need the per-class numbers again</li>
+</ul></div>
+
+<h2 id="ci">CI from day one</h2>
+<p>A test suite that only runs when someone remembers to run it is a suggestion. Let's make GitHub run ours on every pull request that touches the backend. Create this at the <em>repo root</em> (not inside <code>backend/</code>):</p>
+<figure class="code"><figcaption>.github/workflows/backend-ci.yml (for now: simplified; Chapter 24 shows the final version)</figcaption>
+<pre><code class="language-yaml">name: CI - Build Backend
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - backend/**
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+      - name: Build and run Unit/Integration Tests with Maven
+        run: mvn -ntp -B verify</code></pre></figure>
+<p>Read it top to bottom:</p>
+<ul>
+  <li><code>on.pull_request</code> with <code>branches: [main]</code> and <code>paths: [backend/**]</code>: run for PRs into <code>main</code> that change something under <code>backend/</code>. In a monorepo with two frontends, a Rust workspace and Terraform, path filters stop a CSS change from running the Java build.</li>
+  <li><code>permissions: contents: read</code>: the job's automatic <code>GITHUB_TOKEN</code> can read the code and nothing else. If a malicious dependency ran code in your build, it couldn't push commits or edit releases. Default-deny is cheap; Chapter 24 is all about this.</li>
+  <li><code>defaults.run.working-directory: ./backend</code>: every <code>run:</code> step starts in <code>backend/</code>, because that's where the pom is.</li>
+  <li><code>actions/setup-java</code> with <code>temurin</code> 25: the same JDK distribution you installed with SDKMAN. <code>cache: 'maven'</code> caches <code>~/.m2/repository</code> keyed on your pom, so the second run doesn't download the internet again.</li>
+  <li><code>mvn -ntp -B verify</code>: the same command you just ran locally. That's the most important property of a CI pipeline: no CI-only magic. If it's green on your machine and red in CI, the difference is the environment, and you can reason about that.</li>
+</ul>
+<p>The final workflow (Chapter 24) is the same with one addition: an <code>actions/upload-artifact</code> step that keeps the JaCoCo report from every run, even failed ones. It also gains a comment explaining why there's no Postgres service container: from Chapter 6 on, Testcontainers starts databases inside the tests, using the Docker that GitHub's Ubuntu runners already have.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>"We'll add CI later" is how teams end up with a build that has never been green on a clean machine. Adding it now, when it takes 15 seconds and runs three tests, means every future chapter keeps it green as a habit. When it breaks in Chapter 6 because a test needs Docker, you'll know that the only thing that changed is your last commit. That's the real value: the pipeline turns "it broke sometime this month" into "it broke in this PR".</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Install <code>act</code> or just use the GitHub CLI: <code>gh workflow list</code> shows your workflows, <code>gh run watch</code> follows the current run live in your terminal, and <code>gh run view --log-failed</code> prints only the failing step's log. You'll rarely need to open the Actions tab.</p></div>
+
+<div class="quiz" data-answer="c"><p class="q">The surefire config says <code>@{argLine} -javaagent:${org.mockito:mockito-core:jar}</code>. What would happen if you wrote <code>${argLine}</code> instead?</p><div class="opts"><button data-k="a" type="button">Nothing changes; the two syntaxes are aliases</button><button data-k="b" type="button">The build fails because <code>${argLine}</code> is undefined</button><button data-k="c" type="button">Maven substitutes it before JaCoCo sets it, so the empty default is used and coverage silently stops being recorded</button><button data-k="d" type="button">Mockito would no longer be attached</button></div><p class="explain"><code>${...}</code> is resolved when Maven reads the pom, before any plugin runs. At that point <code>argLine</code> is our empty default, so the JaCoCo agent never makes it onto the command line. The build stays green, the report is empty. <code>@{...}</code> defers the substitution until Surefire actually forks the JVM, after <code>prepare-agent</code> ran. Silent failures like this are why I always open the report once after touching build config.</p></div>
+
+<div class="quiz" data-answer="a"><p class="q">Why did we not tick "Spring Data JPA" and "PostgreSQL Driver" on start.spring.io today, even though we know we'll need them?</p><div class="opts"><button data-k="a" type="button">With the JPA starter on the classpath, the app won't start (and the context test fails) until a datasource is configured</button><button data-k="b" type="button">start.spring.io doesn't support Postgres for Boot 4</button><button data-k="c" type="button">They'd make the jar too big for CI</button></div><p class="explain">Auto-configuration sees JPA on the classpath and tries to build a DataSource and an EntityManagerFactory. Without a URL it fails at startup. Adding dependencies when you have the configuration (and a test) for them keeps every commit runnable. That's the skeleton rule: always walking.</p></div>
+
+<h2 id="mission">Mission: make /actuator/info useful</h2>
+<div class="mission"><p class="t">Show the app name at /actuator/info, and prove it with a test</p><p><code>/actuator/info</code> currently returns <code>{}</code>. Make it return <code>{"app":{"name":"amigoscode-api"}}</code> using configuration only (no Java code in <code>src/main</code>), and write a test that proves it. Bonus: decide which kind of test this has to be, and why a <code>@WebMvcTest</code> won't do.</p>
+<details><summary>Hint 1</summary><p>Actuator's info endpoint can publish any property under the <code>info.</code> prefix, but since Boot 2.6 that "env" contributor is off by default. Look for <code>management.info.env.enabled</code>.</p></details>
+<details><summary>Hint 2</summary><p>Actuator endpoints aren't controllers, so a web slice doesn't load them. You need the full context, plus a way to send requests to it: <code>@AutoConfigureMockMvc</code> (Boot 4 package: <code>org.springframework.boot.webmvc.test.autoconfigure</code>).</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml"># application.yml: add under management, and a new top-level info block
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "health,info"
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    name: amigoscode-api</code></pre>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class ActuatorInfoTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @Test
+    void infoShowsTheAppName() {
+        assertThat(mvc.get().uri("/actuator/info"))
+                .hasStatusOk()
+                .bodyJson()
+                .extractingPath("$.app.name").isEqualTo("amigoscode-api");
+    }
+
+    @Test
+    void healthIsUp() {
+        assertThat(mvc.get().uri("/actuator/health"))
+                .hasStatusOk()
+                .bodyJson()
+                .extractingPath("$.status").isEqualTo("UP");
+    }
+}</code></pre>
+<p>I ran this against the skeleton: <code>Tests run: 2, Failures: 0</code> for <code>ActuatorInfoTest</code>. It's a full-context test (<code>@SpringBootTest</code>) because Actuator endpoints are registered by auto-configuration, which a <code>@WebMvcTest</code> slice deliberately leaves out. <code>@AutoConfigureMockMvc</code> gives you the same <code>MockMvcTester</code> on top of the full context, still without a real server. This is a practice exercise: the final repo doesn't publish <code>info.app.name</code>, so undo it (or keep it on a branch) if you want to match the repo. And note this test has the same fate as <code>MainTest</code>: once Chapter 6 adds a database, a full context needs one.</p></details></div>
+
+<h2 id="file-states">Where every file stands</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>File</th><th>State after this chapter</th></tr></thead>
+<tbody>
+<tr><td><code>backend/pom.xml</code></td><td>Interim: grows in Ch 5 (ArchUnit), 6 (persistence, Testcontainers, failsafe), 9 (security, jjwt), 10 (AWS S3), 12 (Jib), 17 (Kafka), 21 (OpenTelemetry). Final in Ch 21.</td></tr>
+<tr><td><code>backend/src/main/java/com/amigoscode/Main.java</code></td><td>Final</td></tr>
+<tr><td><code>backend/src/main/java/com/amigoscode/PingPongController.java</code></td><td>Final</td></tr>
+<tr><td><code>backend/src/main/resources/application.yml</code></td><td>Interim: datasource and JPA in Ch 6, CORS and JWT in Ch 9, AWS/S3 and multipart in Ch 10, Kafka and outbox in Ch 17, observability in Ch 21</td></tr>
+<tr><td><code>backend/src/test/java/com/amigoscode/PingPongControllerTest.java</code></td><td>Practice test, not in the final repo (keep or delete, nothing depends on it)</td></tr>
+<tr><td><code>backend/src/test/java/com/amigoscode/PingPongControllerWebTest.java</code></td><td>Practice test, not in the final repo</td></tr>
+<tr><td><code>backend/src/test/java/com/amigoscode/MainTest.java</code></td><td>Temporary: deleted in Ch 6</td></tr>
+<tr><td><code>.github/workflows/backend-ci.yml</code></td><td>Interim: final form in Ch 24 (adds the JaCoCo artifact upload)</td></tr>
+<tr><td><code>mvnw</code>, <code>mvnw.cmd</code>, <code>.mvn/</code>, <code>HELP.md</code>, <code>static/</code>, <code>templates/</code></td><td>Deleted (the repo doesn't have them)</td></tr>
+</tbody></table></div>
+
+<h2 id="recap">Recap</h2>
+<p>From an empty folder to a walking skeleton:</p>
+<ul>
+  <li>One reproducible curl call to start.spring.io, with every parameter explained, including the <code>org.</code>/<code>com.</code> quirk.</li>
+  <li>A pom you can read: the parent BOM, Boot 4's modular starters and per-technology test starters, and no line you can't justify.</li>
+  <li>A conscious decision about the Maven wrapper (the repo drops it; you might not).</li>
+  <li><code>Main</code>, a YAML config, relaxed binding and profiles, and a warning about a profile named "test".</li>
+  <li><code>/ping</code> and Actuator health, with only two endpoints exposed.</li>
+  <li>A unit test, a slice test with <code>MockMvcTester</code>, a context test, and a clear picture of what each one can and can't see.</li>
+  <li>Mockito attached as a proper Java agent, JaCoCo coverage, and CI running the same command you run.</li>
+</ul>
+<p>Next we give the skeleton some muscle: REST semantics, the <code>Customer</code> domain, records for DTOs, a DAO you can swap like a battery, real business rules with 404 and 409, and the unit and slice tests that pin them down. On to <a href="05-customer-api.html">Chapter 5: The customer API</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

@@ -1,0 +1,1401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 7: SQL exercises on your own schema · Full Stack Greenfield</title>
+<meta name="claude:search" content="Eighteen SQL exercises on the customer table we built in Chapter 6, run for real in a throwaway Postgres 19 container: generate_series seeding, NULL logic, GROUP BY and HAVING, joins and anti-joins, subqueries versus CTEs, recursive CTEs, window functions, upserts, JSONB on a preview of the outbox table, B-tree, partial, expression, covering and GIN indexes, reading EXPLAIN (ANALYZE, BUFFERS), MVCC, a two-session locking demo and a SKIP LOCKED preview.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 7</p>
+    <h1>SQL exercises on your own schema</h1>
+    <p class="lede">We take the <code>customer</code> table you just migrated, fill a throwaway Postgres 19 with 20,000 fake customers and 100,000 page visits, and work through 18 exercises from "filter some rows" to "two sessions fighting over one row". Every output on this page came from really running the query.</p>
+    <div class="meta"><span>~2 h</span><span>Postgres 19</span><span>window functions</span><span>indexes</span><span>EXPLAIN</span><span>MVCC</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The SQL gym: the real customer table from migrations V1 and V2 in the middle, highlighted. Around it, practice tables we create only for this chapter (customer_visit, referral, customer_visit_stats) and, dashed, two preview tables that the app gets later: audit_log in Chapter 11 and outbox_event in Chapter 17.">
+      <defs>
+        <marker id="g07h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="180" y="110" width="160" height="110" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="20" y="24" width="140" height="56" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="20" y="138" width="140" height="56" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="20" y="252" width="140" height="56" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="360" y="40" width="140" height="56" rx="10" stroke-dasharray="6 5" fill="rgb(255 255 255 / .2)"/>
+        <rect x="360" y="234" width="140" height="56" rx="10" stroke-dasharray="6 5" fill="rgb(255 255 255 / .2)"/>
+        <path d="M160 60L196 106" marker-end="url(#g07h-a)"/>
+        <path d="M160 166H176" marker-end="url(#g07h-a)"/>
+        <path d="M160 270L196 224" marker-end="url(#g07h-a)"/>
+        <path d="M360 76L344 110" stroke-dasharray="4 4" marker-end="url(#g07h-a)"/>
+        <path d="M360 254L344 220" stroke-dasharray="4 4" marker-end="url(#g07h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,Inter,sans-serif" text-anchor="middle">
+        <text x="260" y="148" font-size="17" font-weight="600">customer</text>
+        <text x="260" y="170" font-size="12">V1 + V2, 20,000 rows</text>
+        <text x="260" y="190" font-size="12">the real schema</text>
+        <text x="90" y="50" font-size="13" font-weight="600">customer_visit</text>
+        <text x="90" y="68" font-size="11">practice, 100k rows</text>
+        <text x="90" y="164" font-size="13" font-weight="600">referral</text>
+        <text x="90" y="182" font-size="11">practice, a tree</text>
+        <text x="90" y="276" font-size="13" font-weight="600">visit_stats</text>
+        <text x="90" y="294" font-size="11">practice, upserts</text>
+        <text x="430" y="66" font-size="13" font-weight="600">audit_log</text>
+        <text x="430" y="84" font-size="11">preview · Ch 11</text>
+        <text x="430" y="260" font-size="13" font-weight="600">outbox_event</text>
+        <text x="430" y="278" font-size="11">preview · Ch 17</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: a gym, not a schema</h2>
+<p>This chapter doesn't add a single line to the app. That's on purpose. In Chapter 6 you wrote two Flyway migrations, a <code>JdbcTemplate</code> DAO and a JPA repository, and both of them do the same thing in the end: send SQL to Postgres. Spring hides a lot, Hibernate hides more, and that's fine right up until the day a page takes nine seconds, or two requests overwrite each other, or someone asks "how many customers signed up per domain last week?" and the answer isn't an endpoint.</p>
+<p>On that day you need to read and write SQL fluently, and you need to read a query plan. I've watched good Java developers spend a day adding caching to a service when the real fix was one index. I've also watched someone "fix" a duplicate-row bug with a <code>synchronized</code> block, on a service running three replicas. Both problems were five-minute SQL problems for someone who knew where to look.</p>
+<p>So we're building a gym. One real table (yours, exactly as V1 and V2 left it), a few practice tables we invent just to have something to join against, and a sneak peek at two tables the app gets later. Then eighteen exercises, from warm-up to heavy. Do them in order: each one leans on the previous.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Where the gym sits. The Spring Boot API talks to Postgres through JdbcTemplate and JPA. In this chapter we bypass the app and talk to a throwaway Postgres 19 container directly with psql or vim-dadbod. The container holds the real customer table, practice tables, and preview tables that arrive in Chapters 11 and 17.">
+  <defs>
+    <marker id="g07d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g07d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="200" height="90" rx="12"/>
+  <text class="ttl" x="120" y="64" text-anchor="middle">amigoscode-api</text>
+  <text class="sm" x="120" y="86" text-anchor="middle">JdbcTemplate · JPA</text>
+  <text class="sm" x="120" y="104" text-anchor="middle">(Chapters 5-6)</text>
+  <rect class="box" x="20" y="180" width="200" height="90" rx="12"/>
+  <text class="ttl" x="120" y="214" text-anchor="middle">you</text>
+  <text class="sm" x="120" y="236" text-anchor="middle">psql · vim-dadbod</text>
+  <text class="sm" x="120" y="254" text-anchor="middle">(this chapter)</text>
+  <rect class="box" x="300" y="30" width="190" height="90" rx="12"/>
+  <text class="ttl" x="395" y="64" text-anchor="middle">compose db</text>
+  <text class="sm" x="395" y="86" text-anchor="middle">localhost:5332</text>
+  <text class="sm" x="395" y="104" text-anchor="middle">your dev data</text>
+  <rect class="box hl" x="300" y="170" width="440" height="110" rx="12"/>
+  <text class="ttl" x="520" y="194" text-anchor="middle">sql-gym: postgres:19.0-alpine, tmpfs, localhost:55432</text>
+  <rect class="box sky" x="316" y="208" width="120" height="56" rx="8"/>
+  <text class="lbl" x="376" y="232" text-anchor="middle">customer</text>
+  <text class="sm" x="376" y="250" text-anchor="middle">V1 + V2</text>
+  <rect class="box" x="458" y="208" width="120" height="56" rx="8"/>
+  <text class="lbl" x="518" y="232" text-anchor="middle">practice</text>
+  <text class="sm" x="518" y="250" text-anchor="middle">visits, referrals</text>
+  <rect class="box" x="600" y="208" width="124" height="56" rx="8" stroke-dasharray="6 5"/>
+  <text class="lbl" x="662" y="232" text-anchor="middle">preview</text>
+  <text class="sm" x="662" y="250" text-anchor="middle">Ch 11 / Ch 17</text>
+  <path class="ln" d="M220 75H296" marker-end="url(#g07d1-a)"/>
+  <text class="sm" x="258" y="68" text-anchor="middle">SQL</text>
+  <path class="ln acc" d="M220 225H296" marker-end="url(#g07d1-b)"/>
+  <text class="sm" x="258" y="218" text-anchor="middle">SQL</text>
+</svg>
+<figcaption>The gym is a separate, disposable container. Your compose database (and its data) is never touched.</figcaption>
+</figure>
+
+<div class="callout theory"><p class="t">Theory: SQL is declarative, and that's the whole point</p>
+<p>When you write <code>SELECT ... WHERE email = ?</code> you describe <em>what</em> you want, not <em>how</em> to fetch it. A component called the <strong>planner</strong> (or optimiser) turns your query into a <strong>plan</strong>: a tree of operations like "scan this index", "hash these rows", "sort that". It considers many candidate plans, estimates the cost of each from <strong>statistics</strong> about your data (how many rows, how many distinct values, how they're distributed), and picks the cheapest. Then the <strong>executor</strong> runs that tree.</p>
+<p>Two consequences you'll feel today. One: the same query can get a completely different plan when the data changes, which is why "it was fast in dev" means very little. Two: you can ask Postgres to show its plan with <code>EXPLAIN</code>, and with <code>EXPLAIN ANALYZE</code> it also runs the query and shows what actually happened. Reading those plans is a skill, and we'll practise it in exercises 16 and 17.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Start a throwaway Postgres 19 on tmpfs and load <em>your</em> V1 and V2 migrations into it.</li>
+  <li>Seed 20,000 customers with <code>generate_series</code> (exercise 1), then warm up with filters, NULLs and aggregates (2 to 5).</li>
+  <li>Find a real gap in our schema: the database doesn't enforce unique emails (6).</li>
+  <li>Joins, anti-joins, subqueries, CTEs and a recursive CTE (7 to 10).</li>
+  <li>Window functions: top-N per group, ranks, running totals, <code>LAG</code> (11 to 13).</li>
+  <li>Upserts and JSONB, using a preview of the outbox table that arrives in Chapter 17 (14, 15).</li>
+  <li>Indexes and plans: B-tree, expression, covering, partial, GIN, and reading <code>EXPLAIN (ANALYZE, BUFFERS)</code> (16, 17).</li>
+  <li>MVCC and a two-session fight over one row, plus a <code>SKIP LOCKED</code> preview (18).</li>
+</ul>
+<p><strong>Done</strong> means you've run every exercise yourself, your numbers look like mine (random data, so close but not identical unless you use the same seed), and you can explain to a colleague why the anti-join with <code>NOT IN</code> returned zero rows.</p>
+
+<h2 id="setup">Set up the gym: a throwaway Postgres 19</h2>
+<ol class="steps">
+<li><h4>Start a disposable container</h4>
+<p>We don't want to pollute the compose database from Chapter 6 with 100,000 fake visits, and we want to be able to throw everything away with one command. So: a separate container, data on <strong>tmpfs</strong> (RAM), published on port 55432 so it clashes neither with the compose database on 5332 nor with the 5433 that other local Postgres installs like to grab.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker images | grep postgres          # postgres:19.0-alpine should already be there from Chapter 6
+docker run -d --name sql-gym \
+  --tmpfs /var/lib/postgresql:rw,size=512m \
+  -e POSTGRES_USER=amigoscode -e POSTGRES_PASSWORD=password -e POSTGRES_DB=customer \
+  -p 127.0.0.1:55432:5432 \
+  postgres:19.0-alpine
+docker exec sql-gym psql -U amigoscode -d customer -c "select version();"
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">                                            version
+-----------------------------------------------------------------------------------------------
+ PostgreSQL 19.0 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+(1 row)
+</code></pre></figure>
+<p>Why tmpfs? Two reasons. It's fast (no fsync to a real disk), and it keeps the Docker Desktop VM disk out of it, which matters on this course machine: the VM disk is nearly full, which is also why our Testcontainers tests in Chapter 6 run Postgres on tmpfs. Postgres 18+ images keep their data under <code>/var/lib/postgresql/&lt;major&gt;/docker</code>, so we mount tmpfs on the parent directory.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Put <code>alias gym='docker exec -it sql-gym psql -U amigoscode -d customer'</code> in your shell config. Then <code>gym</code> drops you straight into psql, and <code>gym -f file.sql</code>... doesn't work, because the file is on your machine, not in the container. For files, pipe them: <code>docker exec -i sql-gym psql -U amigoscode -d customer &lt; file.sql</code>.</p></div>
+</li>
+<li><h4>Load your real migrations</h4>
+<p>Don't retype the schema. Feed Postgres the same two files Flyway runs, straight from the repo, so the gym can never drift from the app:</p>
+<figure class="code"><figcaption>Terminal (from the repo root)</figcaption>
+<pre><code class="language-bash">cat backend/src/main/resources/db/migration/V1__Initial_Setup.sql \
+    backend/src/main/resources/db/migration/V2__Add_Customer_Profile_Image.sql \
+  | docker exec -i sql-gym psql -U amigoscode -d customer
+docker exec sql-gym psql -U amigoscode -d customer -c '\d customer'
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">CREATE TABLE
+ALTER TABLE
+ALTER TABLE
+                                        Table "public.customer"
+      Column      |         Type          | Collation | Nullable |               Default
+------------------+-----------------------+-----------+----------+--------------------------------------
+ id               | bigint                |           | not null | nextval('customer_id_seq'::regclass)
+ name             | text                  |           | not null |
+ email            | text                  |           | not null |
+ password         | text                  |           | not null |
+ gender           | text                  |           | not null |
+ age              | integer               |           | not null |
+ profile_image_id | character varying(36) |           |          |
+Indexes:
+    "customer_pkey" PRIMARY KEY, btree (id)
+    "profile_image_id_unique" UNIQUE CONSTRAINT, btree (profile_image_id)
+</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> and type <code>V1__</code> to open the migration you're piping in, so you can compare it with the <code>\d</code> output</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> toggles a floating terminal for the <code>docker exec</code> commands; <kbd>Esc</kbd><kbd>Esc</kbd> then <kbd>Ctrl</kbd>+<kbd>/</kbd> hides it again</li>
+</ul></div>
+<p>Look closely at that index list. Two indexes: the primary key, and the unique constraint on <code>profile_image_id</code> from V2. Hold that thought; exercise 6 is about what's <em>not</em> there.</p>
+</li>
+<li><h4>Connect from nvim (optional but lovely)</h4>
+<p>psql is fine, but writing a 20-line CTE at a psql prompt is not. LazyVim's <code>lang.sql</code> extra brings vim-dadbod and its UI: a database browser plus query buffers you can execute.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><code>:LazyExtras</code>, find <code>lang.sql</code>, press <kbd>x</kbd> to enable it, restart nvim</li>
+  <li><kbd>Space</kbd><kbd>D</kbd> toggles the DB UI; add a connection with <kbd>A</kbd> and the URL <code>postgresql://amigoscode:password@localhost:55432/customer</code></li>
+  <li>Open a new query buffer on the connection, write SQL, then <kbd>Space</kbd><kbd>S</kbd> executes the buffer (or a visual selection made with <kbd>V</kbd>)</li>
+  <li>Results open in a split; <kbd>Ctrl</kbd>+<kbd>w</kbd> <kbd>w</kbd> or <kbd>Ctrl</kbd>+<kbd>k</kbd>/<kbd>j</kbd> hops between the query and the results</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Exercise 1: seed 20,000 customers with generate_series</p>
+<p>Fill <code>customer</code> with 20,000 rows. Names should be combinations of a handful of first and last names, emails unique (<code>first.last&lt;n&gt;@domain</code>, four domains), gender random, age 16 to 98, and about 30% of customers should have a <code>profile_image_id</code>. Make it reproducible.</p>
+<details><summary>Hint</summary><p><code>generate_series(1, 20000)</code> gives you a row per number. <code>setseed(0.42)</code> makes <code>random()</code> repeatable within the session. Pick an array element with <code>(ARRAY[...])[1 + floor(random() * n)::int]</code>. Postgres 13+ has <code>gen_random_uuid()</code> built in. Watch out: if your random pick lives in a subquery that doesn't mention the outer row, Postgres may compute it only once.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT setseed(0.42);
+
+INSERT INTO customer (name, email, password, gender, age, profile_image_id)
+SELECT f.first || ' ' || l.last,
+       lower(f.first) || '.' || lower(l.last) || g || '@' ||
+           (ARRAY['amigoscode.com','gmail.com','proton.me','example.org'])[1 + (g % 4)],
+       '$2a$10$notARealHashJustSeedData',
+       CASE WHEN random() &lt; 0.5 THEN 'MALE' ELSE 'FEMALE' END,
+       16 + floor(random() * 83)::int,
+       CASE WHEN random() &lt; 0.3 THEN gen_random_uuid()::text END
+FROM generate_series(1, 20000) AS g
+CROSS JOIN LATERAL (
+    SELECT (ARRAY['Ada','Alan','Grace','Linus','Margaret','Dennis','Barbara',
+                  'Ken','Frances','Guido','Radia','James','Anita','Bjarne'])[1 + floor(random() * 14)::int + (g * 0)] AS first
+) f
+CROSS JOIN LATERAL (
+    SELECT (ARRAY['Lovelace','Turing','Hopper','Torvalds','Hamilton','Ritchie','Liskov',
+                  'Thompson','Allen','van Rossum','Perlman','Gosling','Borg','Stroustrup'])[1 + floor(random() * 14)::int + (g * 0)] AS last
+) l;
+
+ANALYZE customer;
+SELECT count(*) AS customers, count(profile_image_id) AS with_image, min(age), max(age)
+FROM customer;
+</code></pre>
+<pre><code class="language-text">INSERT 0 20000
+ANALYZE
+ customers | with_image | min | max
+-----------+------------+-----+-----
+     20000 |       6036 |  16 |  98
+(1 row)
+</code></pre>
+<p>The weird <code>+ (g * 0)</code> is the interesting bit. A <code>LATERAL</code> subquery that doesn't reference the outer row is <em>uncorrelated</em>, and Postgres is allowed to evaluate it once and reuse the result. I tested it: without the trick, 1,000 rows got exactly <strong>1</strong> distinct first name; with it, all <strong>3</strong> of the 3 options appeared. Adding zero times <code>g</code> changes nothing numerically but makes the subquery depend on each row. <code>count(profile_image_id)</code> counts non-NULL values only, so 6,036 of 20,000 is our "about 30%". And <code>ANALYZE</code> refreshes the planner's statistics after a bulk load; autovacuum would get there eventually, but "eventually" is not when you want to read plans.</p>
+</details></div>
+<div class="callout senior"><p class="t">Senior's note</p><p>Seed data is a tool, so treat it like code: deterministic (<code>setseed</code>), versioned (keep the script next to your notes), and shaped like production. Uniform random data hides problems; real data is skewed, has NULLs, has the one customer with 600 visits. We'll add that skew deliberately in a minute.</p></div>
+
+<h2 id="warm-up">Warm-up: filtering and NULLs</h2>
+<p>Two short ones to get the psql muscle memory going, and one of SQL's oldest traps.</p>
+
+<div class="exercise"><p class="t">Exercise 2: filter, sort, limit</p>
+<p>Find the five oldest customers in their thirties who use Gmail and whose name starts with "grace" in any letter case. Oldest first, then by id.</p>
+<details><summary>Hint</summary><p><code>BETWEEN</code> is inclusive on both ends. <code>LIKE</code> is case-sensitive, <code>ILIKE</code> isn't (a Postgres extension).</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT id, name, email, age
+FROM customer
+WHERE age BETWEEN 30 AND 39
+  AND email LIKE '%@gmail.com'
+  AND name ILIKE 'grace%'
+ORDER BY age DESC, id
+LIMIT 5;
+</code></pre>
+<pre><code class="language-text">  id   |       name       |              email              | age
+-------+------------------+---------------------------------+-----
+  1425 | Grace Ritchie    | grace.ritchie1425@gmail.com     |  39
+  8001 | Grace Hopper     | grace.hopper8001@gmail.com      |  39
+ 10589 | Grace Hamilton   | grace.hamilton10589@gmail.com   |  39
+ 15133 | Grace Stroustrup | grace.stroustrup15133@gmail.com |  39
+  7941 | Grace Liskov     | grace.liskov7941@gmail.com      |  38
+(5 rows)
+</code></pre>
+<p>The <code>, id</code> tie-breaker matters more than it looks. Four people are 39; without a second sort key their order is whatever the executor happens to produce, and it can change between runs. Any time you paginate (our API's <code>LIMIT 1000</code> in the JDBC DAO is a crude version of this), an unstable sort means rows appear twice or vanish between pages. Always end <code>ORDER BY</code> with something unique.</p>
+</details></div>
+
+<div class="callout theory"><p class="t">Theory: three-valued logic</p><p>SQL booleans have three values: <code>true</code>, <code>false</code> and <code>NULL</code> (unknown). <code>NULL</code> means "I don't know", so <code>NULL = NULL</code> is not true; it's "unknown whether two unknowns are equal", which is <code>NULL</code>. A <code>WHERE</code> clause keeps a row only when the condition is <em>true</em>, so unknown rows silently disappear. Most NULL bugs are that sentence.</p></div>
+
+<div class="exercise"><p class="t">Exercise 3: who has no profile image?</p>
+<p>Count customers without a profile image. Then list the first three customers showing <code>(no image)</code> instead of NULL. Try the "obvious" <code>= NULL</code> version first and see what happens.</p>
+<details><summary>Hint</summary><p><code>IS NULL</code>, <code>COALESCE(a, b)</code>, and for null-safe comparison, <code>IS [NOT] DISTINCT FROM</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT count(*) FROM customer WHERE profile_image_id = NULL;   -- the trap
+SELECT count(*) FROM customer WHERE profile_image_id IS NULL;
+SELECT id, name, COALESCE(profile_image_id, '(no image)') AS image
+FROM customer ORDER BY id LIMIT 3;
+SELECT NULL = NULL AS eq, NULL IS NOT DISTINCT FROM NULL AS not_distinct;
+</code></pre>
+<pre><code class="language-text"> count
+-------
+     0
+(1 row)
+
+ count
+-------
+ 13964
+(1 row)
+
+ id |      name      |                image
+----+----------------+--------------------------------------
+  1 | Radia Ritchie  | 12d1aa97-e0c9-4915-884d-b97f6b6364a3
+  2 | Grace Liskov   | (no image)
+  3 | Ken Stroustrup | 3e735c40-acf6-45ad-ba9d-d8dd56df59c0
+(3 rows)
+
+ eq | not_distinct
+----+--------------
+    | t
+(1 row)
+</code></pre>
+<p><code>= NULL</code> returns zero rows without an error, which is the worst kind of wrong. 13,964 + 6,036 = 20,000, so the numbers add up. Notice <code>eq</code> prints as empty: that's psql showing NULL. Where does this bite in our code? <code>profile_image_id</code> is nullable, and in Chapter 10 the API returns 404 for a customer without an image; the Java side checks <code>null</code>, the SQL side must use <code>IS NULL</code>.</p>
+</details></div>
+
+<h2 id="aggregates">Aggregates, GROUP BY and HAVING</h2>
+<div class="callout theory"><p class="t">Theory: the order SQL really runs in</p><p>You write <code>SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ... ORDER BY ... LIMIT</code>, but logically it's evaluated as <strong>FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT</strong>. That explains a lot of error messages: <code>WHERE</code> runs before grouping, so it can't see <code>count(*)</code>; that's what <code>HAVING</code> is for. Strictly, <code>SELECT</code> aliases don't exist yet in <code>GROUP BY</code> either, but Postgres is kind and lets you group by an output column name, which we'll use below.</p></div>
+
+<div class="exercise"><p class="t">Exercise 4: a per-domain report in one pass</p>
+<p>For each email domain: number of customers, average age (one decimal), how many are female, how many have a profile image. One query, one scan, biggest domain first.</p>
+<details><summary>Hint</summary><p><code>split_part(email, '@', 2)</code> gives the domain. For "count only some rows", use the aggregate <code>FILTER (WHERE ...)</code> clause instead of a <code>CASE</code> inside <code>sum</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT split_part(email, '@', 2)                             AS domain,
+       count(*)                                              AS customers,
+       round(avg(age), 1)                                    AS avg_age,
+       count(*) FILTER (WHERE gender = 'FEMALE')             AS female,
+       count(*) FILTER (WHERE profile_image_id IS NOT NULL)  AS with_image
+FROM customer
+GROUP BY domain
+ORDER BY customers DESC;
+</code></pre>
+<pre><code class="language-text">     domain     | customers | avg_age | female | with_image
+----------------+-----------+---------+--------+------------
+ gmail.com      |      5000 |    56.5 |   2537 |       1536
+ amigoscode.com |      5000 |    57.9 |   2497 |       1540
+ example.org    |      5000 |    57.0 |   2464 |       1482
+ proton.me      |      5000 |    57.6 |   2468 |       1478
+(4 rows)
+</code></pre>
+<p>Exactly 5,000 each, because the seed used <code>g % 4</code> for the domain. <code>FILTER</code> is standard SQL and reads far better than <code>sum(CASE WHEN gender = 'FEMALE' THEN 1 ELSE 0 END)</code>. One scan, four answers: this is the kind of query you'd put behind an admin dashboard rather than loading 20,000 rows into Java and counting with streams.</p>
+</details></div>
+
+<div class="exercise"><p class="t">Exercise 5: HAVING</p>
+<p>Which first names belong to more than 1,450 customers? Show the count and average age.</p>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT split_part(name, ' ', 1) AS first_name,
+       count(*)                 AS customers,
+       round(avg(age), 1)       AS avg_age
+FROM customer
+GROUP BY first_name
+HAVING count(*) &gt; 1450
+ORDER BY customers DESC;
+</code></pre>
+<pre><code class="language-text"> first_name | customers | avg_age
+------------+-----------+---------
+ James      |      1476 |    56.9
+ Dennis     |      1475 |    56.9
+ Grace      |      1459 |    56.9
+ Bjarne     |      1454 |    56.8
+(4 rows)
+</code></pre>
+<p>14 names over 20,000 rows is about 1,429 each, so these four are the lucky ones. Try moving <code>count(*) &gt; 1450</code> into <code>WHERE</code> and read the error: "aggregate functions are not allowed in WHERE". That's the evaluation order from the theory box, enforced.</p>
+</details></div>
+
+<h2 id="missing-constraint">The constraint that isn't there</h2>
+<p>Here's the exercise I'm proudest of, because it found something real while I was writing this chapter.</p>
+<div class="exercise"><p class="t">Exercise 6: can the database hold two customers with the same email?</p>
+<p>Our API answers 409 Conflict when you register an email that's already taken (Chapter 5). Prove whether the <em>database</em> agrees. Insert the same email twice, plus a variant that differs only in letter case, then write a query that finds duplicates case-insensitively.</p>
+<details><summary>Hint</summary><p>Look again at the <code>\d customer</code> output from the setup. Then group by <code>lower(email)</code> and keep groups with more than one row. <code>array_agg(id ORDER BY id)</code> shows which rows are involved.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Ada Lovelace', 'ada@amigoscode.com', 'x', 'FEMALE', 36),
+       ('Ada Lovelace', 'ada@amigoscode.com', 'x', 'FEMALE', 36),
+       ('ADA LOVELACE', 'Ada@AmigosCode.com', 'x', 'FEMALE', 36);
+
+SELECT lower(email) AS email, count(*) AS copies, array_agg(id ORDER BY id) AS ids
+FROM customer
+GROUP BY lower(email)
+HAVING count(*) &gt; 1;
+</code></pre>
+<pre><code class="language-text">INSERT 0 3
+       email        | copies |         ids
+--------------------+--------+---------------------
+ ada@amigoscode.com |      3 | {20001,20002,20003}
+(1 row)
+</code></pre>
+<p>All three inserts succeed. The database is perfectly happy with duplicates.</p>
+</details></div>
+<p>So where does our 409 come from? From the service: <code>CustomerService</code> calls <code>existsCustomerWithEmail</code> first and throws <code>DuplicateResourceException</code> if it finds one. That's a <strong>check-then-act</strong>, and it has a race: two sign-up requests for the same email arrive at the same moment, both check, both see "no such email", both insert. Under load, with more than one replica, this happens.</p>
+<p>And here's the twist. Open <code>Customer.java</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (excerpt)</figcaption>
+<pre><code class="language-java">@Entity
+@Table(
+        name = "customer",
+        uniqueConstraints = {
+                @UniqueConstraint(
+                        name = "customer_email_unique",
+                        columnNames = "email"
+                ),
+</code></pre></figure>
+<p>The entity <em>declares</em> a unique constraint, but nothing creates it. Flyway owns the schema, V1 doesn't have it, and Hibernate's <code>ddl-auto: validate</code> checks tables and column types, not unique constraints. The annotation is documentation that looks like enforcement. That's exactly the kind of thing you only find by looking at the database itself.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Rule of thumb I'd defend in any design review: <strong>invariants live in the database</strong>. Application checks are for friendly error messages; constraints are for correctness. Keep the <code>existsCustomerWithEmail</code> check (it gives a nice 409 in the common case), add a unique index, and translate the rare <code>DataIntegrityViolationException</code> from the race into the same 409. The mission at the end of this chapter walks through the SQL half of that. The repo as it stands doesn't have the index, so treat it as a proposal you could bring to your team, not as something the later chapters rely on.</p></div>
+
+<div class="quiz" data-answer="c"><p class="q">You run <code>SELECT count(*) FROM customer WHERE profile_image_id &lt;&gt; 'abc'</code>. Which rows are counted?</p><div class="opts">
+<button data-k="a" type="button">Every row except the one whose image id is 'abc'</button>
+<button data-k="b" type="button">Only rows whose image id is NULL</button>
+<button data-k="c" type="button">Only rows that have an image id and it isn't 'abc'</button>
+</div><p class="explain">For a NULL image id, <code>NULL &lt;&gt; 'abc'</code> is unknown, and WHERE drops unknown rows. So the 13,964 customers without an image are silently excluded. Use <code>profile_image_id IS DISTINCT FROM 'abc'</code> if you want them included.</p></div>
+
+<h2 id="joins">Joins and anti-joins</h2>
+<p>We need a second table to join against. The app doesn't have one yet (the first real child table, <code>audit_log</code>, arrives in Chapter 11), so let's invent a practice table of page visits. This table is <strong>not</strong> part of the app and never will be; it exists to give us something with a foreign key, skew and timestamps.</p>
+<figure class="code"><figcaption>Practice tables (gym only)</figcaption>
+<pre><code class="language-sql">SELECT setseed(0.7);
+
+CREATE TABLE customer_visit (
+    id          BIGSERIAL PRIMARY KEY,
+    customer_id BIGINT      NOT NULL REFERENCES customer (id) ON DELETE CASCADE,
+    page        TEXT        NOT NULL,
+    visited_at  TIMESTAMPTZ NOT NULL,
+    duration_ms INT         NOT NULL
+);
+
+INSERT INTO customer_visit (customer_id, page, visited_at, duration_ms)
+SELECT 1 + floor(power(random(), 2) * 20000)::bigint,          -- skewed: low ids visit a lot
+       (ARRAY['/customers','/profile','/activity','/settings'])[1 + floor(random() * 4)::int + (g * 0)],
+       timestamptz '2026-12-01 00:00+00' + random() * interval '14 days',
+       50 + floor(random() * 5000)::int
+FROM generate_series(1, 100000) AS g;
+
+-- who referred whom: customer n was referred by n / 2, a binary tree of 63 people
+CREATE TABLE referral (
+    customer_id BIGINT PRIMARY KEY REFERENCES customer (id),
+    referred_by BIGINT REFERENCES customer (id)
+);
+INSERT INTO referral (customer_id, referred_by)
+SELECT g, CASE WHEN g = 1 THEN NULL ELSE g / 2 END
+FROM generate_series(1, 63) AS g;
+
+ANALYZE customer_visit;
+ANALYZE referral;
+SELECT count(*) AS visits, count(DISTINCT customer_id) AS visitors,
+       min(visited_at)::date AS first_day, max(visited_at)::date AS last_day
+FROM customer_visit;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> visits | visitors | first_day  |  last_day
+--------+----------+------------+------------
+ 100000 |    19320 | 2026-12-01 | 2026-12-14
+(1 row)
+</code></pre></figure>
+<p><code>power(random(), 2)</code> squashes the distribution towards zero, so low ids visit a lot and high ids rarely do: real traffic is lumpy like that, and lumpy data is where planners earn their keep. The <code>referral</code> table has a NULL (customer 1 wasn't referred by anyone); remember that, it's about to matter.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 230" role="img" aria-label="Three kinds of join between customer and customer_visit. Inner join keeps only customers that have visits. Left join keeps every customer, with NULLs where there are no visits. Anti-join keeps only customers with no visits at all, 683 of them.">
+  <g>
+    <circle class="box" cx="90" cy="110" r="60"/><circle class="box" cx="150" cy="110" r="60"/>
+    <path d="M120 58A60 60 0 0 1 120 162A60 60 0 0 1 120 58Z" fill="#ff7a1a" fill-opacity=".45"/>
+    <text class="ttl" x="120" y="200" text-anchor="middle">INNER JOIN</text>
+    <text class="sm" x="120" y="218" text-anchor="middle">customers with visits</text>
+  </g>
+  <g>
+    <circle class="box" cx="350" cy="110" r="60"/><circle class="box" cx="410" cy="110" r="60"/>
+    <circle cx="350" cy="110" r="60" fill="#ff7a1a" fill-opacity=".45"/>
+    <text class="ttl" x="380" y="200" text-anchor="middle">LEFT JOIN</text>
+    <text class="sm" x="380" y="218" text-anchor="middle">every customer, NULLs if none</text>
+  </g>
+  <g>
+    <circle class="box" cx="610" cy="110" r="60"/><circle class="box" cx="670" cy="110" r="60"/>
+    <path d="M640 58A60 60 0 1 0 640 162A60 60 0 0 1 640 58Z" fill="#ff7a1a" fill-opacity=".45"/>
+    <text class="ttl" x="640" y="200" text-anchor="middle">ANTI-JOIN</text>
+    <text class="sm" x="640" y="218" text-anchor="middle">customers with no visits: 683</text>
+  </g>
+  <text class="lbl" x="70" y="30" text-anchor="middle">customer</text><text class="lbl" x="172" y="30" text-anchor="middle">visit</text>
+  <text class="lbl" x="330" y="30" text-anchor="middle">customer</text><text class="lbl" x="432" y="30" text-anchor="middle">visit</text>
+  <text class="lbl" x="590" y="30" text-anchor="middle">customer</text><text class="lbl" x="692" y="30" text-anchor="middle">visit</text>
+</svg>
+<figcaption>The three joins you'll use 95% of the time. The orange area is what each one returns.</figcaption>
+</figure>
+
+<div class="exercise"><p class="t">Exercise 7: top visitors, and customers with zero visits</p>
+<p>(a) The five customers with the most visits, with their average visit duration. (b) Visit counts for customers 1, 19999 and 20003, including zero for someone who never visited.</p>
+<details><summary>Hint</summary><p>(b) needs a <code>LEFT JOIN</code>, and you must count a column from the right-hand table, not <code>*</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT c.id, c.name, count(*) AS visits, round(avg(v.duration_ms)) AS avg_ms
+FROM customer c
+JOIN customer_visit v ON v.customer_id = c.id
+GROUP BY c.id, c.name
+ORDER BY visits DESC
+LIMIT 5;
+
+SELECT c.id, c.name, count(v.id) AS visits
+FROM customer c
+LEFT JOIN customer_visit v ON v.customer_id = c.id
+WHERE c.id IN (1, 19999, 20003)
+GROUP BY c.id, c.name
+ORDER BY c.id;
+</code></pre>
+<pre><code class="language-text"> id |      name       | visits | avg_ms
+----+-----------------+--------+--------
+  1 | Radia Ritchie   |    660 |   2607
+  2 | Grace Liskov    |    275 |   2494
+  3 | Ken Stroustrup  |    210 |   2339
+  4 | Grace Hamilton  |    198 |   2331
+  5 | Dennis Hamilton |    193 |   2548
+(5 rows)
+
+  id   |       name       | visits
+-------+------------------+--------
+     1 | Radia Ritchie    |    660
+ 19999 | Linus Stroustrup |      3
+ 20003 | ADA LOVELACE     |      0
+(3 rows)
+</code></pre>
+<p>The skew shows: customer 1 has 660 visits. In the second query, <code>count(*)</code> would have said 1 for customer 20003, because a LEFT JOIN produces one row with NULLs on the right; <code>count(v.id)</code> skips NULLs and says 0. Also notice <code>GROUP BY c.id, c.name</code>: since <code>id</code> is the primary key, Postgres would actually accept <code>GROUP BY c.id</code> alone (it knows the name is functionally dependent on the key), but spelling it out is friendlier to other databases and readers.</p>
+</details></div>
+
+<div class="exercise"><p class="t">Exercise 8: the anti-join, and the NOT IN trap</p>
+<p>(a) How many customers never visited? Write it with <code>NOT EXISTS</code> and with <code>LEFT JOIN ... IS NULL</code>. (b) How many customers never referred anyone? Write it with <code>NOT IN (SELECT referred_by FROM referral)</code> and explain the result.</p>
+<details><summary>Hint</summary><p>For (b): what does <code>5 NOT IN (1, 2, NULL)</code> evaluate to? Expand it to <code>5 &lt;&gt; 1 AND 5 &lt;&gt; 2 AND 5 &lt;&gt; NULL</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT count(*) AS never_visited
+FROM customer c
+WHERE NOT EXISTS (SELECT 1 FROM customer_visit v WHERE v.customer_id = c.id);
+
+SELECT count(*) AS never_visited_left_join
+FROM customer c
+LEFT JOIN customer_visit v ON v.customer_id = c.id
+WHERE v.id IS NULL;
+
+SELECT count(*) AS not_in_with_null
+FROM customer c
+WHERE c.id NOT IN (SELECT referred_by FROM referral);
+
+SELECT count(*) AS not_in_without_null
+FROM customer c
+WHERE c.id NOT IN (SELECT referred_by FROM referral WHERE referred_by IS NOT NULL);
+</code></pre>
+<pre><code class="language-text"> never_visited
+---------------
+           683
+
+ never_visited_left_join
+-------------------------
+                     683
+
+ not_in_with_null
+------------------
+                0
+
+ not_in_without_null
+---------------------
+               19972
+</code></pre>
+<p>20,003 customers minus 19,320 visitors is 683, and both anti-joins agree. Then <code>NOT IN</code> returns <strong>zero</strong>, because the subquery contains customer 1's NULL <code>referred_by</code>, which turns every comparison into "unknown". Filter the NULL out and you get the expected 19,972 (20,003 minus the 31 people who referred someone). My advice: never write <code>NOT IN (subquery)</code>. Write <code>NOT EXISTS</code>. It's NULL-safe, reads as what you mean, and Postgres plans it as a proper anti-join.</p>
+</details></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>SQL was born at IBM in the early 1970s as SEQUEL, "Structured English Query Language", designed by Donald Chamberlin and Raymond Boyce. The name was shortened to SQL because "SEQUEL" was already a trademark of another company. That's why half the industry still says "sequel" and the other half spells it out.</p></div>
+
+<h2 id="ctes">Subqueries, CTEs, and a recursive CTE</h2>
+<div class="exercise"><p class="t">Exercise 9: older than average for their gender</p>
+<p>Count customers who are older than the average age of their own gender. Write it once as a correlated subquery and once as a CTE that also shows each gender's average.</p>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">-- correlated subquery: conceptually re-evaluated per outer row
+SELECT count(*) AS older_than_gender_avg
+FROM customer c
+WHERE c.age &gt; (SELECT avg(age) FROM customer c2 WHERE c2.gender = c.gender);
+
+-- CTE: compute the two averages once, then join
+WITH gender_avg AS (
+    SELECT gender, avg(age) AS avg_age
+    FROM customer
+    GROUP BY gender
+)
+SELECT c.gender, count(*) AS older_than_avg, round(min(g.avg_age), 2) AS avg_age
+FROM customer c
+JOIN gender_avg g USING (gender)
+WHERE c.age &gt; g.avg_age
+GROUP BY c.gender
+ORDER BY c.gender;
+</code></pre>
+<pre><code class="language-text"> older_than_gender_avg
+-----------------------
+                  9909
+
+ gender | older_than_avg | avg_age
+--------+----------------+---------
+ FEMALE |           4951 |   57.40
+ MALE   |           4958 |   57.07
+</code></pre>
+<p>4,951 + 4,958 = 9,909, same answer both ways. Which is better? Readability first: the CTE names the intermediate result, which helps the next person. Performance second: since Postgres 12, a CTE that's referenced once and has no side effects is <em>inlined</em> into the main query, so it's not an "optimisation fence" any more. If you ever want the old behaviour (compute once, materialise), write <code>WITH gender_avg AS MATERIALIZED (...)</code>.</p>
+</details></div>
+
+<div class="callout vim"><p class="t">In nvim: writing longer queries</p><ul>
+  <li>Keep one query per paragraph in a <code>gym.sql</code> buffer; <kbd>v</kbd><kbd>i</kbd><kbd>p</kbd> selects the paragraph under the cursor, then <kbd>Space</kbd><kbd>S</kbd> runs just that query</li>
+  <li><kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> then <kbd>p</kbd> duplicates a query so you can try a variant below the original</li>
+  <li><code>:%s/2016/2018/gc</code> swaps the customer id in every query, confirming each one</li>
+  <li><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> comments a line out with <code>--</code>, handy for toggling a <code>WHERE</code> condition</li>
+</ul></div>
+
+<div class="exercise"><p class="t">Exercise 10: walk a tree, then build a calendar</p>
+<p>(a) Using <code>referral</code>, print the chain of referrers from customer 45 up to the root, with depth and name. (b) For customer 2016, show visits per day from 1 to 7 December, <em>including days with zero visits</em>.</p>
+<details><summary>Hint</summary><p><code>WITH RECURSIVE</code> has two parts glued by <code>UNION ALL</code>: an anchor (the starting row) and a recursive term that joins the table to the CTE itself. It stops when the recursive term returns nothing. For (b), recursion can generate the days; then LEFT JOIN the visits.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">WITH RECURSIVE chain AS (
+    SELECT customer_id, referred_by, 0 AS depth
+    FROM referral
+    WHERE customer_id = 45                       -- anchor
+  UNION ALL
+    SELECT r.customer_id, r.referred_by, chain.depth + 1
+    FROM referral r
+    JOIN chain ON r.customer_id = chain.referred_by   -- recursive step
+)
+SELECT chain.depth, chain.customer_id, c.name
+FROM chain JOIN customer c ON c.id = chain.customer_id
+ORDER BY depth;
+
+WITH RECURSIVE day AS (
+    SELECT date '2026-12-01' AS d
+  UNION ALL
+    SELECT d + 1 FROM day WHERE d &lt; date '2026-12-07'
+)
+SELECT day.d, count(v.id) AS profile_visits
+FROM day
+LEFT JOIN customer_visit v
+       ON v.visited_at &gt;= day.d AND v.visited_at &lt; day.d + 1
+      AND v.customer_id = 2016
+GROUP BY day.d
+ORDER BY day.d;
+</code></pre>
+<pre><code class="language-text"> depth | customer_id |       name
+-------+-------------+------------------
+     0 |          45 | James Ritchie
+     1 |          22 | Frances Allen
+     2 |          11 | Grace Stroustrup
+     3 |           5 | Dennis Hamilton
+     4 |           2 | Grace Liskov
+     5 |           1 | Radia Ritchie
+(6 rows)
+
+     d      | profile_visits
+------------+----------------
+ 2026-12-01 |              0
+ 2026-12-02 |              0
+ 2026-12-03 |              0
+ 2026-12-04 |              0
+ 2026-12-05 |              2
+ 2026-12-06 |              1
+ 2026-12-07 |              0
+(7 rows)
+</code></pre>
+<p>45 → 22 → 11 → 5 → 2 → 1, integer division all the way up. The recursion stops at customer 1 because its <code>referred_by</code> is NULL, so the join finds nothing. The calendar is the classic "zero rows don't show up in GROUP BY" fix: generate the dimension first, then LEFT JOIN the facts. In Postgres you'd usually write <code>generate_series(date '2026-12-01', date '2026-12-07', interval '1 day')</code> instead, but the recursive version works in any SQL database and is good practice. Note the half-open range <code>&gt;= day AND &lt; day + 1</code>: never use <code>BETWEEN</code> on timestamps, or midnight belongs to two days.</p>
+</details></div>
+<div class="callout warn"><p class="t">Gotcha: infinite recursion</p><p>A recursive CTE over data with a cycle (A referred B, B referred A) never terminates with <code>UNION ALL</code>. Postgres 14+ has a <code>CYCLE</code> clause (<code>CYCLE customer_id SET is_cycle USING path</code>) that detects it for you. On data you don't control, use it, or at least add <code>WHERE depth &lt; 100</code>.</p></div>
+
+<h2 id="windows">Window functions: aggregates that keep the rows</h2>
+<p>A <code>GROUP BY</code> collapses rows into one per group. A window function computes over a group of rows (the <em>window</em>) but keeps every row. That one idea unlocks "latest X per Y", rankings, running totals and comparisons with the previous row, all without self-joins.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="A window function. Rows of daily visit counts are ordered by day. For the row of 3 December, the frame for a running total covers 1 to 3 December, the frame for a three-day moving average covers the same three rows, and LAG looks one row back to 2 December.">
+  <defs>
+    <marker id="g07d3-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="40" y="40" width="120" height="40" rx="6"/><text class="lbl" x="100" y="65" text-anchor="middle">Dec 1 · 7020</text>
+  <rect class="box" x="40" y="88" width="120" height="40" rx="6"/><text class="lbl" x="100" y="113" text-anchor="middle">Dec 2 · 7219</text>
+  <rect class="box hl" x="40" y="136" width="120" height="40" rx="6"/><text class="lbl acc" x="100" y="161" text-anchor="middle">Dec 3 · 7150</text>
+  <rect class="box" x="40" y="184" width="120" height="40" rx="6"/><text class="lbl" x="100" y="209" text-anchor="middle">Dec 4 · 6998</text>
+  <path class="ln dash" d="M180 40V176"/><path class="ln dash" d="M172 40H188M172 176H188"/>
+  <text class="lbl" x="200" y="64">running-total frame:</text>
+  <text class="sm" x="200" y="82">UNBOUNDED PRECEDING → CURRENT ROW</text>
+  <text class="lbl acc" x="200" y="100">sum = 21389</text>
+  <path class="ln acc" d="M170 156C236 152 236 112 172 108" marker-end="url(#g07d3-a)"/>
+  <text class="lbl" x="246" y="140">LAG(visits) = 7219</text>
+  <text class="lbl acc" x="246" y="158">change = -69</text>
+  <rect class="box sky" x="520" y="40" width="210" height="184" rx="10"/>
+  <text class="ttl" x="625" y="70" text-anchor="middle">OVER (</text>
+  <text class="lbl" x="540" y="100">PARTITION BY → which rows</text>
+  <text class="lbl" x="540" y="124">  belong together</text>
+  <text class="lbl" x="540" y="152">ORDER BY → order inside</text>
+  <text class="lbl" x="540" y="176">frame → how far to look</text>
+  <text class="ttl" x="625" y="210" text-anchor="middle">)</text>
+</svg>
+<figcaption>Every window function answers three questions: which rows are in my partition, in what order, and how much of it (the frame) do I look at.</figcaption>
+</figure>
+
+<div class="exercise"><p class="t">Exercise 11: the latest visit per customer (top-N per group)</p>
+<p>For customers 2011, 2016 and 2018, show only their most recent visit. Do it with <code>row_number()</code>, then with Postgres's <code>DISTINCT ON</code>.</p>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT customer_id, page, visited_at
+FROM (
+    SELECT v.*,
+           row_number() OVER (PARTITION BY customer_id ORDER BY visited_at DESC) AS rn
+    FROM customer_visit v
+    WHERE customer_id IN (2011, 2016, 2018)
+) t
+WHERE rn = 1
+ORDER BY customer_id;
+
+SELECT DISTINCT ON (customer_id) customer_id, page, visited_at
+FROM customer_visit
+WHERE customer_id IN (2011, 2016, 2018)
+ORDER BY customer_id, visited_at DESC;
+</code></pre>
+<pre><code class="language-text"> customer_id |   page    |          visited_at
+-------------+-----------+-------------------------------
+        2011 | /activity | 2026-12-14 08:51:33.506659+00
+        2016 | /profile  | 2026-12-08 22:08:19.862564+00
+        2018 | /settings | 2026-12-14 00:27:57.765615+00
+(3 rows)
+</code></pre>
+<p>Both return the same three rows. Why the subquery in the first version? Because window functions are computed after <code>WHERE</code> (remember the evaluation order), so you can't filter <code>WHERE rn = 1</code> in the same query level. <code>DISTINCT ON</code> is shorter but Postgres-only; its rule is "keep the first row of each group according to ORDER BY", so the ORDER BY must start with the DISTINCT ON columns. You'll meet this exact pattern in Chapter 17: the outbox relay claims only the <em>oldest</em> unpublished event per customer.</p>
+</details></div>
+
+<div class="exercise"><p class="t">Exercise 12: rank, dense_rank, row_number, and ties</p>
+<p>Among customers 3000 to 3040, rank them by number of visits. Show all three ranking functions side by side and explain where they differ.</p>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">WITH visits AS (
+    SELECT customer_id, count(*) AS visits
+    FROM customer_visit
+    WHERE customer_id BETWEEN 3000 AND 3040
+    GROUP BY customer_id
+)
+SELECT customer_id, visits,
+       rank()       OVER w AS rnk,
+       dense_rank() OVER w AS dense,
+       row_number() OVER w AS rn
+FROM visits
+WINDOW w AS (ORDER BY visits DESC)
+ORDER BY visits DESC, customer_id
+LIMIT 8;
+</code></pre>
+<pre><code class="language-text"> customer_id | visits | rnk | dense | rn
+-------------+--------+-----+-------+----
+        3025 |     11 |   1 |     1 |  1
+        3001 |     10 |   2 |     2 |  2
+        3019 |     10 |   2 |     2 |  5
+        3023 |     10 |   2 |     2 |  3
+        3029 |     10 |   2 |     2 |  4
+        3028 |      9 |   6 |     3 |  6
+        3037 |      9 |   6 |     3 |  7
+        3000 |      8 |   8 |     4 |  8
+(8 rows)
+</code></pre>
+<p>Four customers tie on 10 visits. <code>rank()</code> gives them all 2 and then <em>skips</em> to 6 (Olympic style: four silver medals, no bronze). <code>dense_rank()</code> gives 2 and continues with 3. <code>row_number()</code> hands out 2, 3, 4, 5 in an order the database chose, and look: customer 3019 got 5 while 3023 got 3. That order isn't by id, it isn't guaranteed, and it may change next run. If you use <code>row_number()</code> for "pick one per group", put a unique tie-breaker in the window's <code>ORDER BY</code>. The <code>WINDOW w AS (...)</code> clause just names a window so you don't repeat it three times.</p>
+</details></div>
+
+<div class="exercise"><p class="t">Exercise 13: running total, day-over-day change, moving average</p>
+<p>Visits per day for the first week, with a running total, the change from the previous day, and a three-day moving average.</p>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">WITH daily AS (
+    SELECT visited_at::date AS day, count(*) AS visits
+    FROM customer_visit
+    GROUP BY 1
+)
+SELECT day, visits,
+       sum(visits) OVER (ORDER BY day)                                        AS running_total,
+       visits - lag(visits) OVER (ORDER BY day)                               AS change,
+       round(avg(visits) OVER (ORDER BY day ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) AS avg_3d
+FROM daily
+ORDER BY day
+LIMIT 7;
+</code></pre>
+<pre><code class="language-text">    day     | visits | running_total | change | avg_3d
+------------+--------+---------------+--------+--------
+ 2026-12-01 |   7020 |          7020 |        |   7020
+ 2026-12-02 |   7219 |         14239 |    199 |   7120
+ 2026-12-03 |   7150 |         21389 |    -69 |   7130
+ 2026-12-04 |   6998 |         28387 |   -152 |   7122
+ 2026-12-05 |   7194 |         35581 |    196 |   7114
+ 2026-12-06 |   7286 |         42867 |     92 |   7159
+ 2026-12-07 |   7218 |         50085 |    -68 |   7233
+(7 rows)
+</code></pre>
+<p>With just <code>ORDER BY</code>, the default frame is "from the start of the partition to the current row", which is a running total. <code>lag(visits)</code> is NULL on the first row (nothing before it), so <code>change</code> is NULL there. The moving average names its frame explicitly. One subtle thing: the default frame is actually <code>RANGE</code>, not <code>ROWS</code>, which treats rows with equal <code>ORDER BY</code> values as peers and sums them together. With unique days it makes no difference; with duplicate sort keys it can surprise you, so name the frame when it matters.</p>
+</details></div>
+<div class="callout senior"><p class="t">Senior's note</p><p>Window functions are where SQL stops being "just storage" for most developers. Before you write a loop in Java that walks rows remembering the previous one, ask whether <code>LAG</code> or a running <code>sum</code> does it in the database. It usually does, on far less data over the wire. The flip side: a window over a whole big table sorts the whole table. Filter first, window second.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>In psql, <code>\x auto</code> switches to vertical output when a row is too wide for the terminal, <code>\timing on</code> prints how long each statement took, and <code>\e</code> opens the last query in <code>$EDITOR</code> (set it to <code>nvim</code>). Put all three in <code>~/.psqlrc</code>.</p></div>
+
+<div class="quiz" data-answer="b"><p class="q">You want "the most recent visit of each customer" and write <code>SELECT ..., row_number() OVER (...) AS rn FROM customer_visit WHERE rn = 1</code>. What happens?</p><div class="opts">
+<button data-k="a" type="button">It works, Postgres is smart enough to push the filter down</button>
+<button data-k="b" type="button">An error: rn doesn't exist yet when WHERE runs</button>
+<button data-k="c" type="button">It silently returns every row</button>
+</div><p class="explain">Window functions are evaluated after WHERE, GROUP BY and HAVING, together with the SELECT list. Wrap the query in a subquery or CTE and filter outside, or use DISTINCT ON.</p></div>
+
+<h2 id="upsert">Upserts: INSERT ... ON CONFLICT</h2>
+<div class="exercise"><p class="t">Exercise 14: an idempotent statistics table</p>
+<p>Create <code>customer_visit_stats(customer_id PK, visits, last_seen)</code>. Load visits before 8 December, then merge in the rest with a single upsert that adds to existing counts and keeps the latest <code>last_seen</code>. Report how many rows the second statement inserted versus updated. Finally, try <code>ON CONFLICT (email)</code> on <code>customer</code>.</p>
+<details><summary>Hint</summary><p><code>EXCLUDED</code> is the row you tried to insert. An alias on the target (<code>INSERT INTO t AS s</code>) lets you refer to the existing row. A freshly inserted row version has <code>xmax = 0</code>; an updated one doesn't, which is a well-known (if slightly hacky) way to tell them apart in <code>RETURNING</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">CREATE TABLE customer_visit_stats (
+    customer_id BIGINT PRIMARY KEY REFERENCES customer (id),
+    visits      INT         NOT NULL,
+    last_seen   TIMESTAMPTZ NOT NULL
+);
+
+INSERT INTO customer_visit_stats (customer_id, visits, last_seen)
+SELECT customer_id, count(*), max(visited_at)
+FROM customer_visit
+WHERE visited_at &lt; '2026-12-08'
+GROUP BY customer_id;
+
+WITH up AS (
+    INSERT INTO customer_visit_stats AS s (customer_id, visits, last_seen)
+    SELECT customer_id, count(*), max(visited_at)
+    FROM customer_visit
+    WHERE visited_at &gt;= '2026-12-08'
+    GROUP BY customer_id
+    ON CONFLICT (customer_id) DO UPDATE
+        SET visits    = s.visits + EXCLUDED.visits,
+            last_seen = greatest(s.last_seen, EXCLUDED.last_seen)
+    RETURNING (xmax = 0) AS inserted
+)
+SELECT inserted, count(*) FROM up GROUP BY inserted ORDER BY inserted;
+
+SELECT count(*) AS rows, sum(visits) AS total_visits FROM customer_visit_stats;
+
+INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Ada Lovelace', 'ada@amigoscode.com', 'x', 'FEMALE', 36)
+ON CONFLICT (email) DO NOTHING;
+</code></pre>
+<pre><code class="language-text">INSERT 0 16863
+ inserted | count
+----------+-------
+ f        | 14386
+ t        |  2457
+(2 rows)
+
+ rows  | total_visits
+-------+--------------
+ 19320 |       100000
+(1 row)
+
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+</code></pre>
+<p>16,863 customers visited before the 8th. The second batch touched 16,843 customers: 14,386 already had a row (updated), 2,457 were new (inserted). Final check: 19,320 rows (every visitor) and exactly 100,000 visits, so nothing was double-counted or lost. The last statement is exercise 6 coming back to haunt us: <code>ON CONFLICT</code> needs a unique index or constraint to detect the conflict, and there's none on <code>email</code>.</p>
+<p>Why is upsert better than "SELECT, then INSERT or UPDATE in Java"? Same race as before: two transactions both see "no row" and both insert. <code>ON CONFLICT</code> is atomic: Postgres takes the decision inside the index while holding the right locks. You'll see the same idea in Chapter 18, where the notification service records processed event ids so a redelivered Kafka message is ignored.</p>
+</details></div>
+
+<h2 id="jsonb">A preview of later tables, and JSONB</h2>
+<p>Time for a sneak peek. Two tables arrive in the app later, and I want you to have played with them before you need them:</p>
+<ul>
+  <li><code>audit_log</code> comes with migration V4 in <strong>Chapter 11</strong> (transactions), written in its own transaction so audit rows survive a rollback.</li>
+  <li><code>outbox_event</code> comes with migration V3 in <strong>Chapter 17</strong> (Kafka and the outbox). Each customer change writes an event row in the same transaction; a relay publishes it to Kafka later. Its <code>payload</code> is <code>JSONB</code>.</li>
+</ul>
+<div class="callout warn"><p class="t">Preview only: these arrive in Chapters 11 and 17</p><p>The two tables below are copied from the migrations they'll arrive in, but they are <strong>not</strong> in your app yet. Don't create migration files for them now: Chapters 11 and 17 add them, with their real version numbers, together with the code that writes to them. For today they're just gym equipment.</p></div>
+<figure class="code"><figcaption>Preview tables (from V3 and V4, gym only)</figcaption>
+<pre><code class="language-sql">-- V3__Create_Outbox_Event.sql (arrives in Chapter 17)
+CREATE TABLE outbox_event (
+    id             UUID PRIMARY KEY,
+    aggregate_type TEXT        NOT NULL,
+    aggregate_id   TEXT        NOT NULL,
+    event_type     TEXT        NOT NULL,
+    payload        JSONB       NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    published_at   TIMESTAMPTZ,
+    attempts       INT         NOT NULL DEFAULT 0
+);
+CREATE INDEX outbox_event_unpublished_idx
+    ON outbox_event (created_at)
+    WHERE published_at IS NULL;
+
+-- V4__Create_Audit_Log.sql (arrives in Chapter 11)
+CREATE TABLE audit_log (
+    id         BIGSERIAL PRIMARY KEY,
+    action     TEXT        NOT NULL,
+    details    TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+</code></pre></figure>
+<p>(Trimmed: the real V3 has comments explaining every column, and V6/V7 later add <code>trace_parent</code> and <code>next_attempt_at</code>. We'll read them properly in Chapter 17.) Now fake a history: one <code>CUSTOMER_REGISTERED</code> event per customer, a <code>CUSTOMER_UPDATED</code> for every 7th, a <code>CUSTOMER_DELETED</code> for every 50th, all published except the newest 39:</p>
+<figure class="code"><figcaption>Seed the preview tables</figcaption>
+<pre><code class="language-sql">INSERT INTO outbox_event (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at)
+SELECT e.event_id, 'Customer', c.id::text, e.type,
+       jsonb_build_object('eventId', e.event_id, 'type', e.type, 'customerId', c.id,
+                          'name', c.name, 'email', c.email, 'occurredAt', e.at),
+       e.at,
+       e.at + interval '300 ms'
+FROM customer c
+CROSS JOIN LATERAL (
+    VALUES (gen_random_uuid(), 'CUSTOMER_REGISTERED',
+            timestamptz '2026-11-01 00:00+00' + (c.id * interval '3 minutes')),
+           (gen_random_uuid(), CASE WHEN c.id % 7 = 0 THEN 'CUSTOMER_UPDATED' END,
+            timestamptz '2026-11-01 00:00+00' + (c.id * interval '3 minutes') + interval '1 day'),
+           (gen_random_uuid(), CASE WHEN c.id % 50 = 0 THEN 'CUSTOMER_DELETED' END,
+            timestamptz '2026-11-01 00:00+00' + (c.id * interval '3 minutes') + interval '2 days')
+) AS e(event_id, type, at)
+WHERE e.type IS NOT NULL;
+
+UPDATE outbox_event SET published_at = NULL WHERE aggregate_id::bigint &gt; 19970;
+
+INSERT INTO audit_log (action, details, created_at)
+SELECT event_type, 'customer ' || aggregate_id, created_at FROM outbox_event;
+
+ANALYZE outbox_event; ANALYZE audit_log;
+SELECT event_type, count(*) AS events FROM outbox_event GROUP BY event_type ORDER BY events DESC;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">INSERT 0 23260
+UPDATE 39
+INSERT 0 23260
+     event_type      | events
+---------------------+--------
+ CUSTOMER_REGISTERED |  20003
+ CUSTOMER_UPDATED    |   2857
+ CUSTOMER_DELETED    |    400
+(3 rows)
+</code></pre></figure>
+<p>The payload has exactly the fields of the real <code>CustomerEvent</code> contract we'll define in Chapter 17: <code>eventId</code>, <code>type</code>, <code>customerId</code>, <code>name</code>, <code>email</code>, <code>occurredAt</code>.</p>
+
+<div class="exercise"><p class="t">Exercise 15: query the payloads</p>
+<p>(a) Show the type, email and customer id of customer 2016's events, read from the JSON, plus the JSON type of <code>customerId</code>. (b) Count registrations of proton.me users using the containment operator. (c) Pretty-print one payload and look at the key order. (d) Return a payload without the personal fields (a redacted copy for logs).</p>
+<details><summary>Hint</summary><p><code>-&gt;</code> returns JSON, <code>-&gt;&gt;</code> returns text. <code>@&gt;</code> means "contains". <code>?</code> tests for a key. <code>-</code> removes a key.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">SELECT payload-&gt;&gt;'type' AS type, payload-&gt;&gt;'email' AS email, payload-&gt;'customerId' AS id_json,
+       jsonb_typeof(payload-&gt;'customerId') AS json_type
+FROM outbox_event
+WHERE aggregate_id = '2016'
+ORDER BY created_at;
+
+SELECT count(*) AS proton_registrations
+FROM outbox_event
+WHERE payload @&gt; '{"type": "CUSTOMER_REGISTERED"}'
+  AND payload-&gt;&gt;'email' LIKE '%@proton.me';
+
+SELECT jsonb_pretty(payload) FROM outbox_event
+WHERE aggregate_id = '2016' AND event_type = 'CUSTOMER_REGISTERED';
+
+SELECT payload ? 'traceParent' AS has_trace, payload - 'email' - 'name' AS redacted
+FROM outbox_event WHERE aggregate_id = '7' AND event_type = 'CUSTOMER_UPDATED';
+</code></pre>
+<pre><code class="language-text">        type         |              email              | id_json | json_type
+---------------------+---------------------------------+---------+-----------
+ CUSTOMER_REGISTERED | ada.thompson2016@amigoscode.com | 2016    | number
+ CUSTOMER_UPDATED    | ada.thompson2016@amigoscode.com | 2016    | number
+(2 rows)
+
+ proton_registrations
+----------------------
+                 5000
+(1 row)
+
+                      jsonb_pretty
+--------------------------------------------------------
+ {                                                     +
+     "name": "Ada Thompson",                           +
+     "type": "CUSTOMER_REGISTERED",                    +
+     "email": "ada.thompson2016@amigoscode.com",       +
+     "eventId": "0ff4c0f9-3ca0-431e-b18f-5d16b871cae2",+
+     "customerId": 2016,                               +
+     "occurredAt": "2026-11-05T04:48:00+00:00"         +
+ }
+(1 row)
+
+ has_trace |                                                                  redacted
+-----------+---------------------------------------------------------------------------------------------------------------------------------------------
+ f         | {"type": "CUSTOMER_UPDATED", "eventId": "864936b1-03dc-4d31-bc44-c482054574a7", "customerId": 7, "occurredAt": "2026-11-02T00:21:00+00:00"}
+(1 row)
+</code></pre>
+<p>Look at the pretty-printed key order: <code>name, type, email, eventId, customerId, occurredAt</code>. We built it as <code>eventId, type, customerId, ...</code>. <strong>JSONB doesn't keep your key order</strong>: it stores a parsed, normalised binary form (keys sorted by length, then bytes), drops duplicate keys and whitespace. That's why it's fast to query, and it's also why, in Chapter 17, the Kafka consumer must never depend on key order. JSON never promised it anyway. If you need the exact text back, use <code>json</code> (not <code>jsonb</code>), which stores the string verbatim but can't be indexed with GIN.</p>
+</details></div>
+<p>A quick one with <code>audit_log</code> while it's here, and it's worth knowing because "what happened most recently, per kind" is a question you'll ask an audit table weekly:</p>
+<figure class="code"><figcaption>Latest audit entry per action</figcaption>
+<pre><code class="language-sql">SELECT DISTINCT ON (action) action, details, created_at
+FROM audit_log
+ORDER BY action, created_at DESC;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">       action        |    details     |       created_at
+---------------------+----------------+------------------------
+ CUSTOMER_DELETED    | customer 20000 | 2026-12-14 16:00:00+00
+ CUSTOMER_REGISTERED | customer 20003 | 2026-12-12 16:09:00+00
+ CUSTOMER_UPDATED    | customer 19999 | 2026-12-13 15:57:00+00
+(3 rows)
+</code></pre></figure>
+<p>Same <code>DISTINCT ON</code> pattern as exercise 11: one row per action, the newest.</p>
+
+<h2 id="indexes">Indexes: B-tree, expression, covering, partial, GIN</h2>
+<div class="callout theory"><p class="t">Theory: what a B-tree index really is</p><p>A table in Postgres is a <strong>heap</strong>: rows in 8 kB pages, in no particular order. Finding one email means reading every page (a sequential scan). A <strong>B-tree</strong> index is a separate, sorted structure: a shallow tree of pages where each leaf entry is "key → location of the row in the heap" (a <code>ctid</code>). Lookups walk from the root to a leaf in 3 or 4 page reads even for millions of rows, because each page holds hundreds of keys. The price: every <code>INSERT</code>, and every <code>UPDATE</code> that changes indexed columns, must also update the index, and the index takes disk and memory. Indexes speed reads and slow writes; that's the deal.</p></div>
+
+<div class="exercise"><p class="t">Exercise 16: make the app's own query fast</p>
+<p>Every registration runs the DAO's <code>existsCustomerWithEmail</code>, which is <code>SELECT count(id) FROM customer WHERE email = ?</code>. (a) Look at its plan with <code>EXPLAIN (ANALYZE, BUFFERS)</code>. (b) Add a B-tree index and compare. (c) Show that a case-insensitive lookup can't use that index, and fix it with an expression index. (d) For a query that needs <code>id</code> and <code>name</code> by email range, compare a plain index with a covering index (<code>INCLUDE</code>). (e) Compare index sizes, including the partial index from V3.</p>
+<details><summary>Hint</summary><p><code>COSTS OFF, TIMING OFF, SUMMARY OFF</code> trims the plan to its shape so you can compare. "Buffers: shared hit" counts 8 kB pages read from Postgres's cache. Run <code>VACUUM</code> after creating a covering index so the visibility map is fresh and an index-only scan can skip the heap.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">-- (a) as the app runs it today
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(id) FROM customer WHERE email = 'grace.hopper8001@gmail.com';
+
+-- (b) a plain B-tree
+CREATE INDEX customer_email_idx ON customer (email);
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(id) FROM customer WHERE email = 'grace.hopper8001@gmail.com';
+</code></pre>
+<pre><code class="language-text">-- (a)
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=342
+   -&gt;  Seq Scan on customer (actual rows=1.00 loops=1)
+         Filter: (email = 'grace.hopper8001@gmail.com'::text)
+         Rows Removed by Filter: 20002
+         Buffers: shared hit=342
+
+-- (b)
+ Aggregate (actual rows=1.00 loops=1)
+   Buffers: shared hit=1 read=3
+   -&gt;  Index Only Scan using customer_email_idx on customer (actual rows=1.00 loops=1)
+         Index Cond: (email = 'grace.hopper8001@gmail.com'::text)
+         Heap Fetches: 0
+         Index Searches: 1
+         Buffers: shared hit=1 read=3
+</code></pre>
+<p>342 pages (the whole table) and 20,002 rows thrown away, versus 4 pages. That's the difference between "fine at 20,000 customers" and "fine at 20 million". Interesting detail: it's an <em>Index Only Scan</em> even though we asked for <code>count(id)</code> and <code>id</code> isn't in the index. <code>id</code> is <code>NOT NULL</code>, so <code>count(id)</code> means the same as <code>count(*)</code>, and the planner doesn't need the column at all.</p>
+<pre><code class="language-sql">-- (c) case-insensitive lookups
+EXPLAIN (COSTS OFF)
+SELECT id FROM customer WHERE lower(email) = 'grace.hopper8001@gmail.com';
+CREATE INDEX customer_email_lower_idx ON customer (lower(email));
+ANALYZE customer;
+EXPLAIN (COSTS OFF)
+SELECT id FROM customer WHERE lower(email) = 'grace.hopper8001@gmail.com';
+</code></pre>
+<pre><code class="language-text"> Seq Scan on customer
+   Filter: (lower(email) = 'grace.hopper8001@gmail.com'::text)
+
+ Index Scan using customer_email_lower_idx on customer
+   Index Cond: (lower(email) = 'grace.hopper8001@gmail.com'::text)
+</code></pre>
+<p>An index on <code>email</code> stores <code>email</code>; it knows nothing about <code>lower(email)</code>. Wrap a column in a function and the plain index is useless. An <strong>expression index</strong> stores the computed value. Note the <code>ANALYZE</code>: Postgres keeps statistics for indexed expressions too, and the planner wants them.</p>
+<pre><code class="language-sql">-- (d) covering index: plain vs INCLUDE, on a range of 1,459 rows
+CREATE INDEX customer_email_cover_idx ON customer (email) INCLUDE (id, name);
+VACUUM ANALYZE customer;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, name FROM customer WHERE email &gt;= 'grace.' AND email &lt; 'grace/';
+
+DROP INDEX customer_email_cover_idx;   -- now only the plain index is left
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT id, name FROM customer WHERE email &gt;= 'grace.' AND email &lt; 'grace/';
+</code></pre>
+<pre><code class="language-text">-- covering
+ Index Only Scan using customer_email_cover_idx on customer (actual rows=1459.00 loops=1)
+   Index Cond: ((email &gt;= 'grace.'::text) AND (email &lt; 'grace/'::text))
+   Heap Fetches: 0
+   Index Searches: 1
+   Buffers: shared hit=4 read=14
+
+-- plain
+ Bitmap Heap Scan on customer (actual rows=1459.00 loops=1)
+   Recheck Cond: ((email &gt;= 'grace.'::text) AND (email &lt; 'grace/'::text))
+   Heap Blocks: exact=337
+   Buffers: shared hit=340 read=9
+   -&gt;  Bitmap Index Scan on customer_email_idx (actual rows=1459.00 loops=1)
+         Index Cond: ((email &gt;= 'grace.'::text) AND (email &lt; 'grace/'::text))
+         Index Searches: 1
+         Buffers: shared hit=3 read=9
+</code></pre>
+<p>18 pages versus 349. The plain index finds the 1,459 matching entries quickly, but then has to visit 337 heap pages to fetch <code>name</code>, because the Graces are scattered all over the table. The covering index carries <code>id</code> and <code>name</code> in its leaves (<code>INCLUDE</code> columns are stored but not part of the sort key), so the heap is never touched: "Heap Fetches: 0". I tried the single-row lookup first, by the way, and the covering index made no measurable difference there (4 buffers either way). Covering indexes pay off when you read many rows. Why <code>&gt;= 'grace.' AND &lt; 'grace/'</code> instead of <code>LIKE 'grace.%'</code>? This database's collation is <code>en_US.utf8</code>, and a plain B-tree can only serve <code>LIKE</code> prefixes under the <code>C</code> collation or with a <code>text_pattern_ops</code> index. The range is the portable version (<code>/</code> is the character right after <code>.</code>).</p>
+<pre><code class="language-sql">-- (e) sizes
+SELECT relname AS index, pg_size_pretty(pg_relation_size(oid)) AS size
+FROM pg_class
+WHERE relname LIKE 'customer_email%' OR relname LIKE 'outbox_event%idx'
+ORDER BY relname;
+</code></pre>
+<pre><code class="language-text">            index             |  size
+------------------------------+---------
+ customer_email_cover_idx     | 1608 kB
+ customer_email_idx           | 1040 kB
+ customer_email_lower_idx     | 1040 kB
+ outbox_event_unpublished_idx | 16 kB
+(4 rows)
+</code></pre>
+<p>(Measured with the covering index in place, before the <code>DROP</code> in (d).) Each plain email index is about 1 MB for 20,000 rows; carrying <code>name</code> in the covering index costs another 50%. The partial index from V3 is <strong>16 kB</strong> for a 23,260-row table, because it only contains the 39 rows where <code>published_at IS NULL</code>. That's the trick the outbox relay relies on in Chapter 17: the table grows forever (well, for the 7-day retention), but the index the relay reads stays tiny. One page, basically.</p>
+</details></div>
+
+<p>One more index type, because <code>@&gt;</code> on JSONB can't use a B-tree:</p>
+<figure class="code"><figcaption>A GIN index for JSONB containment</figcaption>
+<pre><code class="language-sql">EXPLAIN (COSTS OFF)
+SELECT count(*) FROM outbox_event WHERE payload @&gt; '{"customerId": 2016}';
+
+CREATE INDEX outbox_event_payload_gin ON outbox_event USING gin (payload jsonb_path_ops);
+ANALYZE outbox_event;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)
+SELECT count(*) FROM outbox_event WHERE payload @&gt; '{"customerId": 2016}';
+
+SELECT pg_size_pretty(pg_relation_size('outbox_event_payload_gin')) AS gin_size,
+       pg_size_pretty(pg_relation_size('outbox_event'))             AS table_size;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text"> Aggregate
+   -&gt;  Seq Scan on outbox_event
+         Filter: (payload @&gt; '{"customerId": 2016}'::jsonb)
+
+ Aggregate (actual rows=1.00 loops=1)
+   -&gt;  Bitmap Heap Scan on outbox_event (actual rows=2.00 loops=1)
+         Recheck Cond: (payload @&gt; '{"customerId": 2016}'::jsonb)
+         Heap Blocks: exact=1
+         -&gt;  Bitmap Index Scan on outbox_event_payload_gin (actual rows=2.00 loops=1)
+               Index Cond: (payload @&gt; '{"customerId": 2016}'::jsonb)
+               Index Searches: 1
+
+ gin_size | table_size
+----------+------------
+ 4880 kB  | 7768 kB
+</code></pre></figure>
+<p>It works, and look at the price: the GIN index is 4.9 MB on a 7.8 MB table. GIN (Generalized Inverted Index) indexes every key/value inside every document, like a book's index lists every word. <code>jsonb_path_ops</code> is the smaller, containment-only flavour. We don't add this to the real outbox: the relay never searches payloads. Index what you query, not what you might.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Before you add an index on a real system, answer three questions. Which query does it serve (paste the plan)? How often does that query run versus how often the table is written? And is there an existing index it duplicates? Every index slows every insert a little, forever. I've cleaned up tables with eleven indexes where three were used. <code>pg_stat_user_indexes.idx_scan</code> tells you which ones never get touched.</p></div>
+<div class="callout warn"><p class="t">Gotcha: foreign keys aren't indexed for you</p><p>Postgres creates an index for a <code>PRIMARY KEY</code> and for <code>UNIQUE</code>, but <strong>not</strong> for the referencing side of a foreign key. Our practice <code>customer_visit.customer_id</code> has no index. Deleting a customer (which cascades to visits) must then scan all 100,000 visits to find the children. On a big table that turns a quick delete into a long one that holds locks. Index your foreign-key columns unless you're sure you never delete or join from the parent side.</p></div>
+
+<h2 id="explain">Reading EXPLAIN (ANALYZE, BUFFERS) like a senior</h2>
+<div class="callout theory"><p class="t">Theory: how the planner chooses</p><p>For each candidate plan the planner adds up <strong>estimated costs</strong> in arbitrary units: reading a page sequentially costs 1 (<code>seq_page_cost</code>), a random page read 4 (<code>random_page_cost</code>), processing a row 0.01 (<code>cpu_tuple_cost</code>), and so on. Row counts come from statistics gathered by <code>ANALYZE</code>: the number of rows, the most common values of each column, a histogram of the rest, and the <strong>correlation</strong> between physical order and value order. Get the row estimates right and the plan is usually right. Most bad plans are bad estimates: stale statistics, correlated columns the planner assumes are independent, or functions it can't see through.</p></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 290" role="img" aria-label="An EXPLAIN plan is a tree read from the innermost node outwards. Seq Scan on customer feeds Hash; Bitmap Index Scan feeds Bitmap Heap Scan on customer_visit; both feed Hash Join, then HashAggregate, Sort with top-N heapsort, and Limit at the top. Rows flow upwards.">
+  <defs>
+    <marker id="g07d4-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box" x="300" y="14" width="160" height="34" rx="8"/><text class="lbl" x="380" y="36" text-anchor="middle">Limit 3</text>
+  <rect class="box" x="300" y="64" width="160" height="34" rx="8"/><text class="lbl" x="380" y="86" text-anchor="middle">Sort (top-N heapsort)</text>
+  <rect class="box" x="300" y="114" width="160" height="34" rx="8"/><text class="lbl" x="380" y="136" text-anchor="middle">HashAggregate · 4,303</text>
+  <rect class="box hl" x="300" y="164" width="160" height="34" rx="8"/><text class="lbl" x="380" y="186" text-anchor="middle">Hash Join · 5,340</text>
+  <rect class="box" x="90" y="222" width="250" height="34" rx="8"/><text class="lbl" x="215" y="244" text-anchor="middle">Bitmap Heap Scan customer_visit</text>
+  <rect class="box sky" x="420" y="222" width="130" height="34" rx="8"/><text class="lbl" x="485" y="244" text-anchor="middle">Hash (20,003)</text>
+  <rect class="box sky" x="580" y="222" width="160" height="34" rx="8"/><text class="lbl" x="660" y="244" text-anchor="middle">Seq Scan customer</text>
+  <text class="sm" x="215" y="274" text-anchor="middle">← Bitmap Index Scan page_time_idx</text>
+  <path class="ln" d="M380 64V52" marker-end="url(#g07d4-a)"/>
+  <path class="ln" d="M380 114V102" marker-end="url(#g07d4-a)"/>
+  <path class="ln" d="M380 164V152" marker-end="url(#g07d4-a)"/>
+  <path class="ln" d="M215 222L330 202" marker-end="url(#g07d4-a)"/>
+  <path class="ln" d="M485 222L430 202" marker-end="url(#g07d4-a)"/>
+  <path class="ln" d="M580 239H554" marker-end="url(#g07d4-a)"/>
+  <text class="sm" x="40" y="40">read from the</text><text class="sm" x="40" y="56">deepest node up:</text><text class="sm" x="40" y="72">rows flow upwards</text>
+</svg>
+<figcaption>The plan from exercise 17 as a tree. Indentation in the text output is this tree, drawn sideways.</figcaption>
+</figure>
+
+<div class="exercise"><p class="t">Exercise 17: read a real plan, then change it</p>
+<p>Find the three customers who viewed <code>/activity</code> most since 12 December. Run it under <code>EXPLAIN (ANALYZE, BUFFERS)</code> and answer: which node is the most expensive, are the row estimates close, what does the Hash Join hash and why that side? Then add an index on <code>customer_visit (page, visited_at)</code>, rerun, and explain why it helped less than you'd hope.</p>
+<details><summary>Hint</summary><p>Each node shows <code>(cost=startup..total rows=estimate)</code> then <code>(actual time=first..last rows=actual loops=n)</code>. Compare estimate against actual. The planner hashes the side it expects to be smaller or that fits better in memory, and probes with the other.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.id, c.name, count(*) AS activity_views
+FROM customer c
+JOIN customer_visit v ON v.customer_id = c.id
+WHERE v.page = '/activity'
+  AND v.visited_at &gt;= timestamptz '2026-12-12 00:00+00'
+GROUP BY c.id, c.name
+ORDER BY activity_views DESC
+LIMIT 3;
+</code></pre>
+<pre><code class="language-text"> Limit  (cost=3390.08..3390.09 rows=3 width=30) (actual time=20.791..20.794 rows=3.00 loops=1)
+   Buffers: shared hit=1280
+   -&gt;  Sort  (cost=3390.08..3403.42 rows=5336 width=30) (actual time=20.789..20.791 rows=3.00 loops=1)
+         Sort Key: (count(*)) DESC
+         Sort Method: top-N heapsort  Memory: 25kB
+         Buffers: shared hit=1280
+         -&gt;  HashAggregate  (cost=3267.75..3321.11 rows=5336 width=30) (actual time=19.820..20.255 rows=4303.00 loops=1)
+               Group Key: c.id
+               Batches: 1  Memory Usage: 409kB
+               Buffers: shared hit=1277
+               -&gt;  Hash Join  (cost=792.07..3241.07 rows=5336 width=22) (actual time=6.762..18.213 rows=5340.00 loops=1)
+                     Hash Cond: (v.customer_id = c.id)
+                     Buffers: shared hit=1277
+                     -&gt;  Seq Scan on customer_visit v  (cost=0.00..2435.00 rows=5336 width=8) (actual time=0.019..9.327 rows=5340.00 loops=1)
+                           Filter: ((visited_at &gt;= '2026-12-12 00:00:00+00'::timestamp with time zone) AND (page = '/activity'::text))
+                           Rows Removed by Filter: 94660
+                           Buffers: shared hit=935
+                     -&gt;  Hash  (cost=542.03..542.03 rows=20003 width=22) (actual time=6.570..6.570 rows=20003.00 loops=1)
+                           Buckets: 32768  Batches: 1  Memory Usage: 1319kB
+                           Buffers: shared hit=342
+                           -&gt;  Seq Scan on customer c  (cost=0.00..542.03 rows=20003 width=22) (actual time=0.024..2.323 rows=20003.00 loops=1)
+                                 Buffers: shared hit=342
+ Planning:
+   Buffers: shared hit=227
+ Planning Time: 1.244 ms
+ Execution Time: 21.166 ms
+</code></pre>
+<p>Read it bottom-up. The most expensive leaf is the <strong>Seq Scan on customer_visit</strong>: 9.3 ms and 935 pages, keeping 5,340 rows and discarding 94,660. The estimates are excellent (5,336 estimated, 5,340 actual), so the planner isn't confused; it simply has no index to use. The <strong>Hash</strong> node builds a hash table of all 20,003 customers (1.3 MB, one batch, so it fit in <code>work_mem</code>), and the Hash Join probes it with each visit. Why hash the customers and not the visits? It needs every customer's name anyway, and 20,003 narrow rows are cheap to hash; probing with 5,340 visits is quick. Then <strong>HashAggregate</strong> groups into 4,303 customers and <strong>Sort</strong> keeps only the top 3 in a heap (25 kB) instead of sorting all 4,303. "shared hit" everywhere means every page came from Postgres's cache, no disk reads.</p>
+<pre><code class="language-sql">CREATE INDEX customer_visit_page_time_idx ON customer_visit (page, visited_at);
+ANALYZE customer_visit;
+-- rerun the same EXPLAIN (ANALYZE, BUFFERS)
+</code></pre>
+<pre><code class="language-text">               -&gt;  Hash Join  (cost=961.32..1994.05 rows=5545 width=22) (actual time=5.795..9.081 rows=5340.00 loops=1)
+                     -&gt;  Bitmap Heap Scan on customer_visit v  (cost=169.25..1187.43 rows=5545 width=8) (actual time=0.569..2.345 rows=5340.00 loops=1)
+                           Recheck Cond: ((page = '/activity'::text) AND (visited_at &gt;= '2026-12-12 00:00:00+00'::timestamp with time zone))
+                           Heap Blocks: exact=933
+                           Buffers: shared hit=933 read=30
+                           -&gt;  Bitmap Index Scan on customer_visit_page_time_idx  (cost=0.00..167.87 rows=5545 width=0) (actual time=0.479..0.480 rows=5340.00 loops=1)
+                                 Index Cond: ((page = '/activity'::text) AND (visited_at &gt;= '2026-12-12 00:00:00+00'::timestamp with time zone))
+                                 Buffers: shared read=30
+ ...
+ Execution Time: 12.000 ms
+</code></pre>
+<p>(Trimmed to the changed part.) The index finds the 5,340 rows in 30 index pages, and execution drops from 21 to 12 ms, but look at <strong>Heap Blocks: exact=933</strong>. The table has 935 pages. We still visit nearly every page, because 5,340 random visits are sprinkled evenly across the whole heap: on average almost every page holds at least one matching row. An index saves you work only when the matching rows are few <em>pages</em>, not just few rows. The usual remedies: a covering index (<code>INCLUDE (customer_id)</code>) so the heap isn't needed at all, or data that's physically ordered by time (append-only tables are, naturally; our random seed isn't). The column order in the composite index also matters: <code>page</code> first (equality), then <code>visited_at</code> (range). Reverse it and the range on the leading column makes the <code>page</code> condition far less useful.</p>
+</details></div>
+<div class="callout vim"><p class="t">In nvim: comparing two plans</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> opens a vertical split; run the plan before the index on the left and after on the right</li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> moves between the two</li>
+  <li><code>:windo diffthis</code> highlights the lines that changed between the plans; <code>:diffoff!</code> turns it off</li>
+  <li><kbd>*</kbd> on <code>Buffers</code> jumps through every buffer count in the plan, <kbd>n</kbd> for the next</li>
+</ul></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Plans longer than a screen are easier to read visually. Paste the output of <code>EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)</code> into a plan visualiser such as explain.depesz.com or explain.dalibo.com (don't paste plans that contain customer data from production; they include literal values). In nvim, dadbod-ui shows the plan in a split you can fold with <kbd>z</kbd><kbd>a</kbd>.</p></div>
+
+<h2 id="mvcc">MVCC, two sessions, and SKIP LOCKED</h2>
+<div class="callout theory"><p class="t">Theory: MVCC in one page</p><p>Postgres never updates a row in place. An <code>UPDATE</code> writes a <strong>new row version</strong> and marks the old one as expired. Each version carries two hidden transaction ids: <code>xmin</code> (the transaction that created it) and <code>xmax</code> (the one that deleted or replaced it, 0 if none). Each statement (READ COMMITTED) or transaction (REPEATABLE READ) gets a <strong>snapshot</strong>: a note of which transactions had committed when it started. A version is visible to you if its creator committed before your snapshot and its deleter didn't. Result: <strong>readers never block writers and writers never block readers</strong>. Two writers on the same row do block each other: the second waits for the first to commit or roll back. Old versions pile up as "dead tuples" until <code>VACUUM</code> reclaims them.</p></div>
+<p>You can watch it happen. <code>ctid</code> is the physical location (page, slot):</p>
+<figure class="code"><figcaption>Watch a row move</figcaption>
+<pre><code class="language-sql">SELECT ctid, xmin, xmax, age FROM customer WHERE id = 1;
+UPDATE customer SET age = 36 WHERE id = 1;
+SELECT ctid, xmin, xmax, age FROM customer WHERE id = 1;
+SELECT n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relname = 'customer';
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">   ctid   | xmin | xmax | age
+----------+------+------+-----
+ (341,40) |  725 |    0 |  25
+
+UPDATE 1
+   ctid   | xmin | xmax | age
+----------+------+------+-----
+ (341,41) |  728 |    0 |  36
+
+ n_live_tup | n_dead_tup
+------------+------------
+      20003 |          7
+</code></pre></figure>
+<p>(I ran this after exercise 18, which is why the age starts at 25.) Same customer, new physical slot, new <code>xmin</code>. The old version at <code>(341,40)</code> is now dead, waiting for vacuum (7 dead tuples by then, from this and the earlier experiments). This is also why "UPDATE every row of a big table" doubles its size temporarily.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Sequence diagram of two sessions. Session A begins, updates customer 1 to age 22 and holds the row lock for four seconds. Session B, in REPEATABLE READ, reads age 21 from its snapshot, then tries to update the same row and waits. When A commits, B fails with could not serialize access due to concurrent update after about three seconds. Under READ COMMITTED B would instead re-read the new row and succeed.">
+  <defs>
+    <marker id="g07d5-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g07d5-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="60" y="14" width="150" height="34" rx="8"/><text class="ttl" x="135" y="36" text-anchor="middle">session A</text>
+  <rect class="box sky" x="320" y="14" width="120" height="34" rx="8"/><text class="ttl" x="380" y="36" text-anchor="middle">customer 1</text>
+  <rect class="box" x="550" y="14" width="150" height="34" rx="8"/><text class="ttl" x="625" y="36" text-anchor="middle">session B (RR)</text>
+  <path class="ln dash" d="M135 48V262"/><path class="ln dash" d="M380 48V262"/><path class="ln dash" d="M625 48V262"/>
+  <path class="ln" d="M135 80H376" marker-end="url(#g07d5-a)"/><text class="sm" x="255" y="72" text-anchor="middle">UPDATE age = age + 1 → 22 (row locked)</text>
+  <path class="ln" d="M625 112H384" marker-end="url(#g07d5-a)"/><text class="sm" x="505" y="104" text-anchor="middle">SELECT age → 21 (snapshot)</text>
+  <path class="ln acc" d="M625 150H384" marker-end="url(#g07d5-b)"/><text class="sm" x="505" y="142" text-anchor="middle">UPDATE age = age + 1 ... waits</text>
+  <rect class="box hl" x="560" y="160" width="130" height="50" rx="6"/><text class="sm" x="625" y="182" text-anchor="middle">blocked</text><text class="sm" x="625" y="198" text-anchor="middle">~3 s</text>
+  <text class="sm" x="127" y="190" text-anchor="end">pg_sleep(4)</text>
+  <path class="ln" d="M135 226H376" marker-end="url(#g07d5-a)"/><text class="sm" x="255" y="218" text-anchor="middle">COMMIT</text>
+  <path class="ln acc" d="M384 250H621" marker-end="url(#g07d5-b)"/><text class="sm" x="505" y="242" text-anchor="middle">ERROR: could not serialize access</text>
+  <text class="sm" x="380" y="286" text-anchor="middle">(under READ COMMITTED, B would instead re-read 22, write 23 and succeed)</text>
+</svg>
+<figcaption>Two writers on one row: the second always waits. What happens after the wait depends on its isolation level.</figcaption>
+</figure>
+
+<div class="exercise"><p class="t">Exercise 18: two sessions, one row</p>
+<p>Open two terminals (or two psql sessions; in nvim, two terminal splits). (a) Session A updates customer 1 and holds the transaction open for 4 seconds. Session B, in <code>REPEATABLE READ</code>, reads the age, then tries to increment it. (b) Repeat with session B in the default <code>READ COMMITTED</code>. (c) Now the dangerous one: both sessions read the age, "think", and write back the value they computed in the application (<code>SET age = 25</code>). What's the final age after two increments?</p>
+<div class="callout vim"><p class="t">In nvim: two sessions side by side</p><ul>
+  <li><code>:term docker exec -it sql-gym psql -U amigoscode -d customer</code> opens session A in a terminal buffer</li>
+  <li><kbd>Space</kbd><kbd>|</kbd>, then the same <code>:term</code> command, gives you session B next to it</li>
+  <li><kbd>i</kbd> to type into a terminal, <kbd>Esc</kbd><kbd>Esc</kbd> to leave terminal mode, <kbd>Ctrl</kbd>+<kbd>h</kbd>/<kbd>l</kbd> to switch sessions</li>
+</ul></div>
+<details><summary>Hint</summary><p>Use <code>SELECT pg_sleep(4);</code> inside session A's transaction to keep it open. Turn on <code>\timing</code> in session B to see the wait.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">-- session A (customer 1 is age 21 at the start)
+BEGIN;
+UPDATE customer SET age = age + 1 WHERE id = 1 RETURNING age;
+SELECT pg_sleep(4);
+COMMIT;
+
+-- (a) session B, started one second later
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT age FROM customer WHERE id = 1;
+\timing on
+UPDATE customer SET age = age + 1 WHERE id = 1;
+ROLLBACK;
+</code></pre>
+<pre><code class="language-text">-- session A
+ age
+-----
+  22
+UPDATE 1
+COMMIT
+
+-- session B (REPEATABLE READ)
+ age
+-----
+  21
+UPDATE customer SET age = age + 1 WHERE id = 1;
+ERROR:  could not serialize access due to concurrent update
+Time: 2995.778 ms (00:02.996)
+</code></pre>
+<p>B's snapshot says the age is 21, even though A already changed it, because A hadn't committed. B's update waits about 3 seconds for A's lock. When A commits, B is in trouble: under REPEATABLE READ it promised to work on a consistent snapshot, and the row it wants to change has changed since. Postgres refuses rather than silently overwrite. The application must <strong>retry the whole transaction</strong>.</p>
+<pre><code class="language-sql">-- (b) session B again, READ COMMITTED (A ran once more, so the age went 22 → 23)
+BEGIN;
+SELECT age FROM customer WHERE id = 1;
+\timing on
+UPDATE customer SET age = age + 1 WHERE id = 1 RETURNING age;
+COMMIT;
+</code></pre>
+<pre><code class="language-text"> age
+-----
+  22
+UPDATE customer SET age = age + 1 WHERE id = 1 RETURNING age;
+ age
+-----
+  24
+UPDATE 1
+Time: 2982.326 ms (00:02.982)
+</code></pre>
+<p>B read 22 (A hadn't committed its 23 yet), waited, and then wrote <strong>24</strong>, not 23. Under READ COMMITTED, after the wait Postgres re-reads the latest committed version of the row and re-applies <code>age + 1</code> to it. No increment was lost, because the arithmetic happened in SQL.</p>
+<pre><code class="language-sql">-- (c) both sessions run this, half a second apart (age is 24 at the start)
+BEGIN;
+SELECT age FROM customer WHERE id = 1;      -- the app reads 24 ...
+SELECT pg_sleep(2);                         -- ... thinks for a bit ...
+UPDATE customer SET age = 25 WHERE id = 1;  -- ... and writes 24 + 1
+COMMIT;
+</code></pre>
+<pre><code class="language-text">-- both sessions printed: 24, UPDATE 1, COMMIT
+SELECT age FROM customer WHERE id = 1;
+ age
+-----
+  25
+</code></pre>
+<p>Two successful increments, final age 25. One update is simply gone: a <strong>lost update</strong>, and Postgres reported no error to anyone, because from its point of view both writes were legal. This is exactly what a JPA "load entity, change field, save" does under READ COMMITTED. Chapter 11 fixes it in the app with <strong>optimistic locking</strong>: a <code>version</code> column (V5), <code>UPDATE ... WHERE id = ? AND version = ?</code>, and HTTP 409 when the version moved.</p>
+</details></div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Three ways out of the lost update, and I've used all of them. Do the arithmetic in SQL (<code>SET age = age + 1</code>) when you can; it's the simplest. Use optimistic locking (a version column) for "user edits a form" flows, where the gap between read and write is seconds or minutes and conflicts are rare. Use <code>SELECT ... FOR UPDATE</code> (pessimistic) only for short, hot sections inside one transaction, because it makes others wait. What doesn't work: <code>synchronized</code> in Java. It protects one JVM. You'll have several.</p></div>
+
+<p>Last stop, a preview of Chapter 17. The outbox relay runs on every replica of the API, and they must not publish the same event twice at the same time. Watch two "workers" claim work from the preview table:</p>
+<figure class="code"><figcaption>Worker 1 (holds its rows for 3 s) and worker 2 (one second later)</figcaption>
+<pre><code class="language-sql">BEGIN;
+SELECT aggregate_id FROM outbox_event
+WHERE published_at IS NULL
+ORDER BY created_at
+LIMIT 5
+FOR UPDATE SKIP LOCKED;
+SELECT pg_sleep(3);      -- worker 2 runs the same SELECT without the sleep
+COMMIT;
+</code></pre></figure>
+<figure class="code"><figcaption>Output</figcaption>
+<pre><code class="language-text">--- worker 1          --- worker 2
+ aggregate_id          aggregate_id
+--------------        --------------
+ 19971                 19976
+ 19972                 19977
+ 19973                 19978
+ 19974                 19979
+ 19975                 19980
+</code></pre></figure>
+<p><code>FOR UPDATE</code> locks the rows it returns. <code>SKIP LOCKED</code> tells the second worker "don't wait for locked rows, skip them and take the next ones". No waiting, no duplicates, no coordinator. It's a job queue in one clause, and the partial index from V3 keeps it cheap. Chapter 17 adds the hard part: keeping events of the <em>same customer</em> in order while different customers go in parallel.</p>
+
+<div class="quiz" data-answer="a"><p class="q">Two requests run <code>UPDATE customer SET age = 40 WHERE id = 7</code> at the same moment, both in READ COMMITTED. What happens?</p><div class="opts">
+<button data-k="a" type="button">The second waits for the first's lock, then also succeeds; age ends up 40</button>
+<button data-k="b" type="button">The second fails with a serialization error</button>
+<button data-k="c" type="button">Both run in parallel because readers don't block writers</button>
+</div><p class="explain">Two writers on the same row always serialise on the row lock. Under READ COMMITTED the second then re-checks the row and applies its update, so no error. (Readers not blocking writers is about SELECTs, not two UPDATEs.) Serialization errors only appear at REPEATABLE READ or SERIALIZABLE.</p></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: the whole gym in one query</p><p>If you did everything, this summary should match mine (row counts are deterministic thanks to the seeds; your <code>customer</code> count may be 20,003 like mine if you inserted the three Adas):</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-sql">SELECT relname, n_live_tup
+FROM pg_stat_user_tables
+ORDER BY relname;
+</code></pre></figure>
+<figure class="code"><figcaption>Output (after ANALYZE)</figcaption>
+<pre><code class="language-text">       relname        | n_live_tup
+----------------------+------------
+ audit_log            |      23260
+ customer             |      20003
+ customer_visit       |     100000
+ customer_visit_stats |      19320
+ outbox_event         |      23260
+ referral             |         63
+(6 rows)
+</code></pre></figure>
+<p><code>n_live_tup</code> is an estimate kept by the statistics system; run <code>ANALYZE;</code> first if a number looks off.</p></div>
+
+<h2 id="mission">Mission: make unique emails a database fact</h2>
+<div class="mission"><p class="t">Enforce case-insensitive unique emails, safely</p>
+<p>In the gym, turn exercise 6's finding into a fix you could propose to your team. (1) Remove the duplicate Adas, keeping the oldest row of each email (case-insensitive). (2) Create a unique index that makes <code>ada@amigoscode.com</code> and <code>ADA@amigoscode.com</code> collide. (3) Prove that a new duplicate now fails. (4) Do it all in one transaction you roll back, so you can rerun it. Then answer in a sentence each: why <code>lower(email)</code> rather than <code>email</code>; what the Java side must do when the insert fails; and why on a big production table you'd write <code>CREATE UNIQUE INDEX CONCURRENTLY</code> outside a transaction instead.</p>
+<details><summary>Hint</summary><p>Rank rows within each <code>lower(email)</code> with <code>row_number() OVER (PARTITION BY lower(email) ORDER BY id)</code>; delete everything with <code>rn &gt; 1</code> using <code>DELETE ... USING</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-sql">BEGIN;
+WITH ranked AS (
+    SELECT id, row_number() OVER (PARTITION BY lower(email) ORDER BY id) AS rn
+    FROM customer
+)
+DELETE FROM customer c
+USING ranked r
+WHERE c.id = r.id AND r.rn &gt; 1
+RETURNING c.id, c.email;
+
+CREATE UNIQUE INDEX customer_email_lower_unique ON customer (lower(email));
+
+INSERT INTO customer (name, email, password, gender, age)
+VALUES ('Ada Again', 'ADA@amigoscode.com', 'x', 'FEMALE', 36);
+ROLLBACK;
+</code></pre>
+<pre><code class="language-text">BEGIN
+  id   |       email
+-------+--------------------
+ 20002 | ada@amigoscode.com
+ 20003 | Ada@AmigosCode.com
+(2 rows)
+
+DELETE 2
+CREATE INDEX
+ERROR:  duplicate key value violates unique constraint "customer_email_lower_unique"
+DETAIL:  Key (lower(email))=(ada@amigoscode.com) already exists.
+ROLLBACK
+</code></pre>
+<p><strong>Why lower()</strong>: email addresses are, in practice, case-insensitive; people type them however they like, and a plain unique index would let <code>Ada@</code> and <code>ada@</code> both register. <strong>Java side</strong>: keep the friendly pre-check, and also catch <code>DataIntegrityViolationException</code> on insert and map it to the same 409, because the pre-check can lose a race. Then make the DAO's lookup use <code>lower(email)</code> too, or the expression index won't serve it. <strong>CONCURRENTLY</strong>: a normal <code>CREATE INDEX</code> blocks writes to the table while it builds; <code>CONCURRENTLY</code> builds without blocking writes (slower, and it can't run inside a transaction block, so Flyway needs that migration to be non-transactional). On 20,000 rows nobody would notice; on 200 million, the lock is an outage.</p>
+<p>As said earlier: this index is not in the repo's migrations. If you add it to your own copy, it would be a new migration after the ones the later chapters add, never an edit of V1. Flyway checksums applied migrations and refuses to start when one changes.</p>
+</details></div>
+
+<h2 id="cleanup">Cool down</h2>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker rm -f sql-gym      # tmpfs: the data is gone with the container
+</code></pre></figure>
+<p>That's it. No volume to delete, nothing left on disk. Keep your SQL files, though: <code>gym.sql</code> next to your notes is a nice cheat sheet to come back to in Chapters 11 and 17.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>PostgreSQL descends from POSTGRES, a research project led by Michael Stonebraker at UC Berkeley from 1986, which was itself the successor to Ingres ("post-Ingres"). It spoke a query language called PostQUEL until SQL support was added in 1995 (as Postgres95), and the project was renamed PostgreSQL in 1996. Stonebraker received the Turing Award in 2014.</p></div>
+<div class="callout human"><p class="t">How I think about it</p><p>When something's slow, I don't start in Java. I find the query (the logs, or <code>pg_stat_statements</code> in real life), run it under <code>EXPLAIN (ANALYZE, BUFFERS)</code>, and look for three things: a sequential scan on a big table with a selective filter, an estimate that's off by 10x or more, and a node with a huge "Rows Removed by Filter". One of those is the answer surprisingly often.</p></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>You ran a throwaway Postgres 19 on tmpfs and loaded your <em>real</em> migrations into it, so the gym can't drift from the app.</li>
+  <li>You seeded realistic, reproducible data with <code>generate_series</code>, <code>setseed</code> and a <code>LATERAL</code> trick.</li>
+  <li>NULL is "unknown": <code>= NULL</code> matches nothing, <code>NOT IN</code> with a NULL matches nothing; use <code>IS NULL</code> and <code>NOT EXISTS</code>.</li>
+  <li>You found a real gap: the entity declares a unique email constraint that no migration creates. Invariants belong in the database.</li>
+  <li>Window functions keep rows while aggregating: top-N per group, ranks with ties, running totals, <code>LAG</code>.</li>
+  <li>Upserts are atomic, but need a unique index; JSONB doesn't keep key order; GIN indexes are big.</li>
+  <li>Indexes: B-tree for equality and ranges, expression indexes for functions, <code>INCLUDE</code> for index-only scans, partial indexes for "the few rows I care about". Index foreign keys.</li>
+  <li>Plans are trees read bottom-up; good estimates make good plans; an index helps only when it saves pages, not just rows.</li>
+  <li>MVCC: new row versions, snapshots, writers block writers. READ COMMITTED re-reads after a wait; REPEATABLE READ errors; app-side read-modify-write loses updates. <code>SKIP LOCKED</code> makes a queue.</li>
+</ul>
+<p>Next, we leave the laptop's database and build a cloud one. <a href="08-terraform-foundations.html">Chapter 8: Terraform part 1</a> describes a VPC and an RDS Postgres as code, runs it on LocalStack, and points the API at it.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

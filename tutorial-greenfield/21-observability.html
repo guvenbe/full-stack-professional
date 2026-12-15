@@ -1,0 +1,1567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 21: Observability · Full Stack Greenfield</title>
+<meta name="claude:search" content="Make both Spring Boot services observable with OpenTelemetry: metrics, logs and traces over OTLP behind one OBSERVABILITY_ENABLED switch, a traceparent carried through the outbox so one sign-up is one trace across Kafka, custom outbox and notification metrics, Grafana otel-lgtm with provisioned dashboards, alert rules, contact points and policies, plus PromQL, LogQL and TraceQL tutorials, a k6 load test and chaos drills that found two real bugs.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part E · Operate and extend</p>
+    <p class="kicker">Chapter 21</p>
+    <h1>See inside the running system</h1>
+    <p class="lede">By the end of this chapter one sign-up is one trace, from the HTTP request through the outbox table and Kafka to the welcome email in another JVM. You'll have dashboards and alerts as code, you'll speak a little PromQL, LogQL and TraceQL, and you'll have broken the system on purpose and watched it tell on itself.</p>
+    <div class="meta"><span>~2 h</span><span>OpenTelemetry · OTLP</span><span>Micrometer</span><span>grafana/otel-lgtm 0.43</span><span>PromQL · LogQL · TraceQL</span><span>k6 · chaos</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Both services export metrics, logs and traces over OTLP to an OpenTelemetry collector inside the otel-lgtm container, which stores them in Prometheus, Loki and Tempo; Grafana queries all three and links them by trace id.">
+      <defs>
+        <marker id="g21a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g21b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="30" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="10" y="130" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="20" width="320" height="290" rx="14" stroke-dasharray="6 4"/>
+        <rect x="205" y="120" width="100" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="350" y="40" width="140" height="50" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="350" y="140" width="140" height="50" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="350" y="240" width="140" height="50" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M150 65C180 65 180 150 201 155" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g21b)"/>
+        <path d="M150 165H201" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g21b)"/>
+        <path d="M305 150C330 150 330 65 346 65" marker-end="url(#g21a)"/>
+        <path d="M305 165H346" marker-end="url(#g21a)"/>
+        <path d="M305 180C330 180 330 265 346 265" marker-end="url(#g21a)"/>
+        <path d="M420 90V136M420 190V236" stroke-dasharray="3 4"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="14" font-weight="600" text-anchor="middle">
+        <text x="80" y="62">amigoscode-api</text><text x="80" y="82" font-size="11" font-weight="400" font-family="Inter,sans-serif">Micrometer + OTel SDK</text>
+        <text x="80" y="162">notification</text><text x="80" y="182" font-size="11" font-weight="400" font-family="Inter,sans-serif">Micrometer + OTel SDK</text>
+        <text x="255" y="160">Collector</text><text x="255" y="180" font-size="11" font-weight="400" font-family="Inter,sans-serif">OTLP :4318</text>
+        <text x="420" y="70">Prometheus</text>
+        <text x="420" y="170">Loki</text>
+        <text x="420" y="270">Tempo</text>
+        <text x="350" y="14" font-size="12">grafana/otel-lgtm 0.43 · Grafana on :3001</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="11">
+        <text x="160" y="230">metrics · logs · traces</text>
+        <text x="436" y="118">trace_id</text>
+        <text x="436" y="218">trace_id</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">"It's slow" is not a bug report</h2>
+<p>Picture a Friday afternoon. Someone pings you: "sign-ups feel slow, and I never got my welcome email." You open the API's logs: nothing scary. You open the notification service's logs: a wall of Kafka consumer chatter. Is it the database? Kafka? The outbox relay? The listener? You're one step away from sprinkling <code>System.out.println</code> into production code, and we both know where that ends.</p>
+<p>Our system is small, but it already has the property that makes debugging hard: one user action crosses process boundaries. A registration is an HTTP request in <code>amigoscode-api</code>, a row in <code>outbox_event</code>, a scheduled relay half a second later on a different thread, a Kafka record, and finally a listener in a different JVM that writes a notification. Each step can be slow or broken, and none of them knows about the others.</p>
+<p>The E2E suite from <a href="20-e2e.html">Chapter 20</a> tells us the chain works on a test run. This chapter makes the chain <em>visible</em> while it runs: every service emits metrics, logs and traces through OpenTelemetry, a Grafana stack stores and links them, and we learn to ask it questions. Then we break things on purpose. That part is genuinely fun, and it found two real bugs.</p>
+
+<h2 id="designing">What we're designing: telemetry you can ask questions of</h2>
+<h3>Monitoring vs observability</h3>
+<p><strong>Monitoring</strong> answers questions you knew to ask in advance: "is the error rate above 5%?" You write the check once and it pages you when the answer changes. <strong>Observability</strong> is a property of the system: can you understand <em>any</em> state it gets into, including ones nobody predicted, from the outside, without shipping new code? "Why are only registrations from 10:42 slow, and only in the notification service?" You need both: alerts wake you up, rich telemetry lets you find the cause once you're awake.</p>
+
+<h3>The three pillars, and why the links matter more than the pillars</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Signal</th><th>What it is</th><th>Great for</th><th>Our store</th></tr></thead>
+<tbody>
+<tr><td>Metrics</td><td>Numbers aggregated over time: counters, gauges, histograms. Cheap to store and query.</td><td>Trends, dashboards, alerts. "5xx per second?"</td><td>Prometheus (PromQL)</td></tr>
+<tr><td>Logs</td><td>Timestamped, ideally structured, records of individual events.</td><td>The details. "What exactly did the parser choke on?"</td><td>Loki (LogQL)</td></tr>
+<tr><td>Traces</td><td>A tree of timed spans following one request across services.</td><td>Latency and causality. "Where did these 700 ms go?"</td><td>Tempo (TraceQL)</td></tr>
+<tr><td>Profiles</td><td>Where CPU and memory go, per function, continuously.</td><td>"Which method burns the CPU?"</td><td>Pyroscope (bundled, not used here)</td></tr>
+</tbody></table></div>
+<p>Each pillar alone is useful. The magic is <strong>correlation</strong>: a latency spike on a metric graph points at an example trace; the trace has a button that shows its logs; every log line carries the <code>trace_id</code> that jumps back to the trace. Without correlation, an incident is three browser tabs and a lot of squinting at timestamps. With it, it's three clicks. The single field that makes it possible is the trace id, so most of the engineering in this chapter is about making sure the right trace id is in scope at the right moment, including across the one hop no library handles for us: the outbox table.</p>
+
+<h3>What to measure: RED, USE and the golden signals</h3>
+<ul>
+<li><strong>RED</strong> (Tom Wilkie), for request-driven services: <em>Rate</em>, <em>Errors</em>, <em>Duration</em>. Both our REST APIs.</li>
+<li><strong>USE</strong> (Brendan Gregg), for resources: <em>Utilisation</em>, <em>Saturation</em>, <em>Errors</em>. The JVM (CPU, heap, GC, threads), the connection pool, and nicely, our outbox: rows waiting to be relayed is a saturation metric.</li>
+<li><strong>The four golden signals</strong> (Google's SRE book): latency, traffic, errors, saturation. RED plus saturation, with one extra piece of wisdom: measure the latency of successful and failed requests separately, because a fast 500 makes your p95 look healthy.</li>
+</ul>
+<p>Our dashboard is literally laid out this way: a RED row, an outbox (saturation) row, a notifications row, a JVM (USE) row, and a logs-and-traces row.</p>
+
+<h3>SLIs, SLOs and error budgets, with arithmetic</h3>
+<p>An <strong>SLI</strong> (service level indicator) is a ratio of good events to all events, from the user's point of view: "share of registrations answered without a 5xx, in under 500 ms". An <strong>SLO</strong> is the target over a window: "99% over 30 days". The <strong>error budget</strong> is what's left over: 1% of 30 days is 7.2 hours' worth of bad requests. That turns reliability into a budget you spend. Plenty left? Ship the risky feature. Budget burnt? Freeze features and fix stability. No arguments, just arithmetic. Our k6 test encodes a tiny SLO as thresholds, and the mission at the end builds a burn-rate alert on it.</p>
+
+<h3>The OpenTelemetry model</h3>
+<p>OpenTelemetry (OTel) is the vendor-neutral standard for producing telemetry: an API, SDKs for every language, a wire protocol and a collector. You instrument once and can send the data to Grafana, Datadog, Honeycomb or anything else that speaks OTLP.</p>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="The OpenTelemetry pipeline. Inside each app: instrumentation through Micrometer meters and Observations and SLF4J logging feeds the OpenTelemetry SDK, which batches and exports over OTLP. OTLP over HTTP on port 4318 reaches the collector, which receives, processes and exports per signal to Prometheus, Loki and Tempo. Grafana queries each store in its own language.">
+  <defs>
+    <marker id="g21c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g21d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="10" y="20" width="250" height="230" rx="12"/>
+  <text class="ttl" x="24" y="44">Spring Boot app (×2)</text>
+  <rect class="box sky" x="24" y="58" width="222" height="44" rx="8"/>
+  <text class="lbl" x="135" y="78" text-anchor="middle">Micrometer: meters + Observations</text>
+  <text class="sm" x="135" y="94" text-anchor="middle">Counter, Gauge, Timer, Observation</text>
+  <rect class="box sky" x="24" y="110" width="222" height="36" rx="8"/>
+  <text class="lbl" x="135" y="133" text-anchor="middle">SLF4J → Logback → OTel appender</text>
+  <rect class="box hl" x="24" y="160" width="222" height="76" rx="8"/>
+  <text class="lbl" x="135" y="182" text-anchor="middle">OpenTelemetry SDK</text>
+  <text class="sm" x="135" y="200" text-anchor="middle">resource: service.name, namespace, env</text>
+  <text class="sm" x="135" y="216" text-anchor="middle">batch + export · W3C propagation</text>
+  <line class="ln" x1="135" y1="102" x2="135" y2="108"/>
+  <line class="ln" x1="135" y1="146" x2="135" y2="157" marker-end="url(#g21c)"/>
+  <line class="ln acc" x1="246" y1="198" x2="318" y2="138" marker-end="url(#g21d)"/>
+  <text class="lbl acc" x="252" y="160">OTLP</text>
+  <text class="sm" x="262" y="176">HTTP :4318</text>
+  <rect class="box" x="322" y="90" width="150" height="100" rx="12"/>
+  <text class="ttl" x="397" y="118" text-anchor="middle">Collector</text>
+  <text class="sm" x="397" y="138" text-anchor="middle">receive</text>
+  <text class="sm" x="397" y="154" text-anchor="middle">process (batch, enrich)</text>
+  <text class="sm" x="397" y="170" text-anchor="middle">export per signal</text>
+  <rect class="box sky" x="510" y="30" width="110" height="40" rx="8"/>
+  <text class="lbl" x="565" y="55" text-anchor="middle">Prometheus</text>
+  <rect class="box sky" x="510" y="120" width="110" height="40" rx="8"/>
+  <text class="lbl" x="565" y="145" text-anchor="middle">Loki</text>
+  <rect class="box sky" x="510" y="210" width="110" height="40" rx="8"/>
+  <text class="lbl" x="565" y="235" text-anchor="middle">Tempo</text>
+  <line class="ln" x1="472" y1="120" x2="506" y2="55" marker-end="url(#g21c)"/>
+  <line class="ln" x1="472" y1="140" x2="506" y2="140" marker-end="url(#g21c)"/>
+  <line class="ln" x1="472" y1="160" x2="506" y2="230" marker-end="url(#g21c)"/>
+  <rect class="box hl" x="650" y="110" width="100" height="60" rx="10"/>
+  <text class="ttl" x="700" y="138" text-anchor="middle">Grafana</text>
+  <text class="sm" x="700" y="156" text-anchor="middle">:3001</text>
+  <line class="ln dash" x1="620" y1="50" x2="646" y2="125" marker-end="url(#g21c)"/>
+  <line class="ln dash" x1="620" y1="140" x2="646" y2="140" marker-end="url(#g21c)"/>
+  <line class="ln dash" x1="620" y1="230" x2="646" y2="158" marker-end="url(#g21c)"/>
+  <text class="sm" x="565" y="90" text-anchor="middle">PromQL</text>
+  <text class="sm" x="565" y="180" text-anchor="middle">LogQL</text>
+  <text class="sm" x="565" y="266" text-anchor="middle">TraceQL</text>
+</svg>
+<figcaption>Apps only know one address: the collector. The collector knows where each signal goes. In <code>grafana/otel-lgtm</code> everything right of the OTLP arrow is a single container.</figcaption>
+</figure>
+<p>The vocabulary you need:</p>
+<ul>
+<li><strong>Span</strong>: one timed operation with a name, a start and end, a kind (SERVER, CLIENT, PRODUCER, CONSUMER, INTERNAL), attributes and a status. Spans form a tree via parent ids.</li>
+<li><strong>Trace</strong>: all spans sharing one 128-bit trace id. One user action, one trace, however many services it touches.</li>
+<li><strong>Context propagation</strong>: inside a process the current span lives in a thread-local context; between processes it travels in a header, the W3C <code>traceparent</code>: <code>00-&lt;trace-id&gt;-&lt;parent-span-id&gt;-&lt;flags&gt;</code>. The receiver extracts it and starts a child span.</li>
+<li><strong>Resource</strong>: who's talking. <code>service.name</code>, <code>service.namespace</code>, <code>deployment.environment.name</code> are attached to every signal and become the labels you filter on.</li>
+<li><strong>OTLP</strong>: the OpenTelemetry Protocol, protobuf over gRPC (4317) or HTTP (4318, paths <code>/v1/metrics</code>, <code>/v1/traces</code>, <code>/v1/logs</code>).</li>
+<li><strong>Collector</strong>: receives OTLP, processes it (batching, filtering, adding attributes) and exports to the backends.</li>
+</ul>
+<p>In Spring you rarely touch the OTel API. You use <strong>Micrometer</strong>: <code>MeterRegistry</code> for metrics, and the <strong>Observation API</strong> for "time this thing and trace it": one Observation produces a timer metric <em>and</em> a span. Micrometer's tracing bridge hands spans to the OTel SDK. That's why our code imports <code>io.micrometer.*</code> and almost never <code>io.opentelemetry.*</code>.</p>
+<div class="callout warn"><p class="t">Gotcha: cardinality will eat your Prometheus</p><p>Every unique combination of label values is a separate time series. <code>notifications_sent_total{type="WELCOME"}</code> has three possible <code>type</code> values: fine. Add a <code>customer_id</code> label and you get one series per customer, forever, each with its own index entry and memory. That's how monitoring systems fall over. Labels are for small, bounded sets (status code, event type, service). Unbounded things (ids, emails, raw URLs, error messages) belong in logs and span attributes. You'll see this rule in our code as <code>lowCardinalityKeyValue</code> vs <code>highCardinalityKeyValue</code>.</p></div>
+<div class="quiz" data-answer="c">
+<p class="q">You want "customers registered per hour" on a dashboard, and also to find which customer's registration failed at 10:42. Where does <code>customer_id</code> go?</p>
+<div class="opts">
+<button data-k="a" type="button">As a label on <code>customers_registered_total</code>, so one metric answers both questions</button>
+<button data-k="b" type="button">Nowhere: ids are personal data, never record them</button>
+<button data-k="c" type="button">An unlabelled counter for "how many"; the id in the log line and as a span attribute for "which one"</button>
+</div>
+<p class="explain">An id label creates one time series per customer: a cardinality explosion. Counters answer "how many"; logs and traces carry the high-cardinality detail. That's exactly our split: <code>customers.registered</code> has no tags, while <code>event.id</code> is a <code>highCardinalityKeyValue</code> (span only).</p>
+</div>
+
+<div class="callout theory"><p class="t">Mini ADR: how we instrument</p><ul>
+<li><strong>Boot's <code>spring-boot-starter-opentelemetry</code></strong> over the OTel Java agent. The agent auto-instruments more libraries with zero code, but it's a bytecode-rewriting <code>-javaagent</code> you have to ship and version separately, and it duplicates what Micrometer already does in Spring. The starter is a normal dependency, configured in <code>application.yml</code>, tested like everything else.</li>
+<li><strong>OTLP push to a collector</strong> over Prometheus scraping. One protocol for all three signals, one address per app. The trade-off: no scrape-based <code>up</code> metric, which changes how we write the ServiceDown alert.</li>
+<li><strong><code>grafana/otel-lgtm</code></strong> for development: collector, Prometheus, Loki, Tempo and Grafana pre-wired in one image (version 0.43.0 bundles Grafana 13.3.2, Prometheus 3.16.0, Loki 3.7.11, Tempo 3.1.1, Collector contrib 0.166.0, Pyroscope 2.5.1). In production you'd run those as separate, persistent services, or use a hosted backend. The app code doesn't change: that's the point of OTel.</li>
+<li><strong>Off by default.</strong> One switch, <code>OBSERVABILITY_ENABLED</code>, so tests, CI and a plain <code>mvn spring-boot:run</code> never try to reach a collector that isn't there.</li>
+</ul></div>
+
+<h3>The plan</h3>
+<ul>
+<li>Both services: the starter, the Logback bridge, one switch in <code>application.yml</code>.</li>
+<li>Custom metrics: outbox counters and backlog gauges (<code>outbox.pending</code>, <code>outbox.retrying</code>, <code>outbox.oldest.age</code>), <code>customers.registered</code>, notification metrics, a <code>notification.process</code> Observation, all unit-tested.</li>
+<li>Trace propagation through the outbox: the V6 column from Chapter 17 put to work, <code>OutboxTracing</code>, a <code>ReceiverContext</code> in the relay.</li>
+<li><code>docker-compose.observability.yml</code>, a provisioned dashboard, alert rules, a contact point and a notification policy, and how to click the same things in the UI.</li>
+<li>Query tutorials (PromQL, LogQL, TraceQL), a k6 load test, two chaos drills.</li>
+</ul>
+<p><strong>Done means:</strong> the backend and notification-service suites are green (101 and 43 tests), the apps really export all three signals over OTLP, and one trace id appears in the HTTP request, the outbox row, the Kafka header and the notification service's logs.</p>
+<div class="callout warn"><p class="t">Honest status before we start</p><p>The Grafana stack itself could not be started on the machine this course was built on: Docker Desktop's virtual disk was full (<code>docker run --rm alpine df -h /</code> shows <code>100%</code>, 0 bytes available), so the ~880 MB <code>grafana/otel-lgtm</code> image couldn't be pulled, and running Grafana, Loki or Tempo natively wasn't an option either. <strong>Verified:</strong> the unit and integration tests; the apps exporting metrics, logs and traces over OTLP (captured by a small receiver on port 4318); one trace id across HTTP, outbox, Kafka and the consumer; the k6 run; the chaos and poison-pill drills (read via actuator and logs); the YAML and JSON parsing. <strong>Not verified live:</strong> Grafana loading the provisioning, the exact Prometheus names after OTLP translation, Loki's label names, the Tempo waterfall and alerts reaching the webhook. Every output below says which kind it is.</p></div>
+
+<h2 id="instrument">Build it: teach the apps to speak OTLP</h2>
+<ol class="steps">
+<li><h4>Two dependencies, in both services</h4>
+<figure class="code"><figcaption>backend/pom.xml (the notification-service pom has the same two)</figcaption>
+<pre><code class="language-xml">        &lt;!-- ===== Observability (Chapter 16) ===== --&gt;
+        &lt;dependency&gt;
+            &lt;!-- Boot 4's OpenTelemetry starter: OTel SDK + Micrometer tracing bridge (traces),
+                 micrometer-registry-otlp (metrics) and the OTLP exporters (traces + logs) --&gt;
+            &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+            &lt;artifactId&gt;spring-boot-starter-opentelemetry&lt;/artifactId&gt;
+        &lt;/dependency&gt;
+        &lt;dependency&gt;
+            &lt;!-- bridges Logback events into the OTel SDK so logs are exported via OTLP (-&gt; Loki) --&gt;
+            &lt;groupId&gt;io.opentelemetry.instrumentation&lt;/groupId&gt;
+            &lt;artifactId&gt;opentelemetry-logback-appender-1.0&lt;/artifactId&gt;
+            &lt;version&gt;${opentelemetry-logback-appender.version}&lt;/version&gt;
+        &lt;/dependency&gt;</code></pre></figure>
+<p>The starter pulls in the OTel SDK (1.68.0), <code>micrometer-tracing-bridge-otel</code> (Observations become spans, W3C propagation), the OTLP exporters for spans and logs, and <code>micrometer-registry-otlp</code> (every meter pushed over OTLP). Logs need one extra piece: Boot creates the OTel log exporter, but something must turn Logback events into OTel log records. That's the <code>opentelemetry-logback-appender-1.0</code> bridge, version <code>2.34.0-alpha</code> in a property, because it must match the SDK version Boot manages. Both poms also get <code>micrometer-observation-test</code> in test scope.</p>
+</li>
+<li><h4>One switch, off by default</h4>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (the management block, and the name)</figcaption>
+<pre><code class="language-yaml">management:
+  endpoints:
+    web:
+      exposure:
+        include: "health,info"
+  # ---- Observability (Chapter 16) -------------------------------------------------
+  # Everything is exported via OTLP to an OpenTelemetry Collector (grafana/otel-lgtm).
+  # Export is OFF unless OBSERVABILITY_ENABLED=true, so tests and a plain
+  # `mvn spring-boot:run` never try to reach a collector that isn't there.
+  opentelemetry:
+    otlp:
+      # base URL; Boot appends /v1/traces and /v1/logs for the HTTP transport
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+    resource-attributes:
+      service.namespace: full-stack-professional
+      deployment.environment.name: ${DEPLOYMENT_ENVIRONMENT:local}
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}   # 100% is fine on a laptop, not in prod
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  logging:
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  otlp:
+    metrics:
+      export:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+        url: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}/v1/metrics
+        step: 10s                  # push every 10s (default 1m) -&gt; snappier dashboards
+        base-time-unit: seconds    # Prometheus convention: *_seconds, not *_milliseconds
+  metrics:
+    distribution:
+      # publish histogram buckets so PromQL histogram_quantile() can compute p95/p99
+      percentiles-histogram:
+        http.server.requests: true
+  observations:
+    enable:
+      # the outbox relay runs every 500ms: one trace per run would drown Tempo in noise
+      tasks.scheduled: false
+      # ~10 tiny spans per request for the security filter chain; off keeps waterfalls readable
+      spring.security: false
+
+spring:
+  application:
+    name: amigoscode-api   # becomes the OpenTelemetry service.name (Loki/Tempo/Prometheus label)</code></pre></figure>
+<p>A sentence each on the lines that matter:</p>
+<ul>
+<li><code>spring.application.name</code> becomes the OTel <code>service.name</code>. Without it every signal says <code>unknown_service:java</code>, which makes for a sad dashboard. The backend didn't have one until now.</li>
+<li><code>management.opentelemetry.otlp.endpoint</code> is the base URL for traces and logs (Boot appends <code>/v1/traces</code>, <code>/v1/logs</code>). Metrics go through Micrometer's OTLP registry, which wants the full URL. We reuse the standard env var name <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> so anyone who knows OTel knows how to point it somewhere else.</li>
+<li><code>step: 10s</code> pushes metrics every 10 seconds instead of every minute: snappier dashboards in development. <code>base-time-unit: seconds</code> follows the Prometheus convention (<code>*_seconds</code>).</li>
+<li><code>percentiles-histogram</code> publishes histogram buckets, so PromQL can compute correct p95/p99 across instances. Never average percentiles.</li>
+<li><code>tasks.scheduled: false</code>: the relay runs every 500 ms, and one trace per idle run would drown Tempo. <code>spring.security: false</code> removes about ten tiny spans per request from the filter chain.</li>
+<li>Sampling at 100% is right on a laptop. In production you'd sample at the head (1–10%) or keep everything and let the collector do tail sampling (keep errors and slow traces, drop the boring ones).</li>
+</ul>
+<p>Further down, <code>spring.kafka.template.observation-enabled: true</code> wraps every send in a PRODUCER span and writes a <code>traceparent</code> header on the record. The notification service sets <code>spring.kafka.listener.observation-enabled: true</code>, so its listener starts a CONSUMER span that continues that trace.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>OBSERVABILITY_ENABLED</code> to see every place the switch is read, in both services</li>
+<li><kbd>K</kbd> on a key like <code>percentiles-histogram</code> shows Boot's metadata docs (with the <code>lang.yaml</code> extra and Spring tooling in jdtls)</li>
+<li><kbd>]</kbd><kbd>d</kbd> jumps to the next YAML diagnostic: mis-indented keys are the classic mistake here</li>
+</ul></div>
+</li>
+<li><h4>Ship the logs: attach the OpenTelemetry appender in code</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/observability/OpenTelemetryLogAppenderConfig.java</figcaption>
+<pre><code class="language-java">/**
+ * Ships our logs to Loki via OTLP.
+ * &lt;p&gt;
+ * Boot 4 auto-configures the OpenTelemetry SDK, including an OTLP log exporter, but it
+ * does not know about Logback. The {@link OpenTelemetryAppender} is the bridge: every
+ * Logback event becomes an OTel LogRecord - with the current trace_id/span_id attached,
+ * which is what lets Grafana jump from a log line to its trace.
+ * &lt;p&gt;
+ * The Boot docs add the appender in logback-spring.xml; we attach it programmatically
+ * instead, so Boot's default console logging (and {@code logging.structured.*}) stays
+ * untouched and there is no XML to maintain. Only active when OTLP log export is enabled.
+ */
+@Component
+@ConditionalOnBooleanProperty(name = "management.logging.export.otlp.enabled", matchIfMissing = true)
+class OpenTelemetryLogAppenderConfig implements InitializingBean {
+
+    private final OpenTelemetry openTelemetry;
+
+    OpenTelemetryLogAppenderConfig(OpenTelemetry openTelemetry) {
+        this.openTelemetry = openTelemetry;
+    }
+
+    @Override
+    public void afterPropertiesSet() {
+        LoggerContext context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        OpenTelemetryAppender appender = new OpenTelemetryAppender();
+        appender.setContext(context);
+        appender.setName("OTEL");
+        appender.setOpenTelemetry(openTelemetry);
+        // SLF4J 2 key/values (log.atInfo().addKeyValue("event.type", ...)) become log attributes,
+        // which Loki stores as structured metadata you can filter on in LogQL
+        appender.setCaptureKeyValuePairAttributes(true);
+        appender.setCaptureExperimentalAttributes(true);   // thread.name / thread.id
+        appender.start();
+        context.getLogger(Logger.ROOT_LOGGER_NAME).addAppender(appender);
+    }
+}</code></pre></figure>
+<p>The Boot docs add the appender in <code>logback-spring.xml</code>. That works, but writing your own Logback XML means losing Boot's default console setup (including <code>logging.structured.format.console</code>) unless you re-include it carefully. Attaching in code, after Boot has configured Logback, keeps everything else untouched. The appender reads the current OTel context for every event, so each log record carries <code>trace_id</code> and <code>span_id</code>: the glue between logs and traces. <code>setCaptureKeyValuePairAttributes(true)</code> turns SLF4J 2 key/values (<code>log.atInfo().addKeyValue("event.type", …)</code>) into log attributes, which Loki stores as structured metadata you can filter on.</p>
+<div class="callout senior"><p class="t">Senior's note: human logs or JSON logs?</p><p>My rule: human-readable on your laptop, JSON in containers. You read local logs with your eyes, and Boot already adds <code>[traceId-spanId]</code> to the default pattern when tracing is on. In containers the overlay sets <code>LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs</code>, so <code>docker logs</code> is machine-parseable too. Loki doesn't care either way: it gets the logs via OTLP, already structured.</p></div>
+</li>
+</ol>
+
+<h2 id="metrics">Build it: business metrics with Micrometer</h2>
+<p>Framework metrics (HTTP, JVM, Kafka clients) come for free. Business metrics you write yourself, and you pick the right meter type:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Meter</th><th>Semantics</th><th>Ours</th></tr></thead>
+<tbody>
+<tr><td>Counter</td><td>Only goes up (resets on restart). You query its rate.</td><td><code>outbox.published</code>, <code>outbox.publish.failures</code>, <code>customers.registered</code>, <code>notifications.sent</code>, <code>notifications.duplicates</code>, <code>notifications.dlt</code></td></tr>
+<tr><td>Gauge</td><td>A sampled current value that goes up and down.</td><td><code>outbox.pending</code>, <code>outbox.retrying</code>, <code>outbox.oldest.age</code></td></tr>
+<tr><td>Timer / Observation</td><td>Count, total time and a histogram of durations (plus a span, for Observations).</td><td><code>outbox.relay</code>, <code>notification.process</code></td></tr>
+</tbody></table></div>
+<ol class="steps">
+<li><h4>Counters in the relay, around every send</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRelay.java (the send path)</figcaption>
+<pre><code class="language-java">    private boolean send(OutboxMessage message) {
+        try {
+            // Synchronous send: we only mark the row as published once the broker acked it.
+            // Holding the row lock during this network call is the price of simplicity;
+            // keep batch-size and send-timeout small.
+            // The KafkaTemplate observation (spring.kafka.template.observation-enabled) creates a
+            // PRODUCER span as a child of the outbox.relay span and writes its traceparent header.
+            kafkaTemplate.send(topic, message.aggregateId(), message.payload())
+                    .get(properties.sendTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            outboxRepository.markPublished(message.id());
+            counter("outbox.published", "Outbox rows relayed to Kafka", message).increment();
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            scheduleRetry(message);
+            return false;
+        } catch (Exception e) {
+            Duration delay = scheduleRetry(message);
+            log.error("Failed to relay outbox event {} ({}) to Kafka, attempt {}, will retry in {} ms",
+                    message.id(), message.eventType(), message.attempts() + 1, delay.toMillis(), e);
+            return false;
+        }
+    }
+
+    /** Count the failure and hold the row back until its backoff has run out (never for good). */
+    private Duration scheduleRetry(OutboxMessage message) {
+        Duration delay = backoff.delayAfter(message.attempts() + 1);
+        outboxRepository.scheduleRetry(message.id(), delay);
+        counter("outbox.publish.failures", "Failed outbox relay attempts", message).increment();
+        return delay;
+    }
+
+    /** Micrometer caches meters by name + tags, so "building" one per call is cheap. */
+    private Counter counter(String name, String description, OutboxMessage message) {
+        return Counter.builder(name)
+                .description(description)
+                .tag("event.type", message.eventType())
+                .register(meterRegistry);
+    }</code></pre></figure>
+<p><code>event.type</code> is a tag with three possible values: fine. Micrometer caches meters by name and tags, so <code>Counter.builder(…).register(…)</code> on every call is cheap after the first. Note that a failure increments <code>outbox.publish.failures</code> and schedules a retry with backoff. That "never give up" behaviour is newer than you'd think: the chaos drill later in this chapter is the story of why.</p>
+</li>
+<li><h4>Backlog gauges, without SQL in the callback</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxMetrics.java</figcaption>
+<pre><code class="language-java">/**
+ * Backlog gauges for the outbox: {@code outbox.pending} (rows not yet relayed),
+ * {@code outbox.retrying} (those of them that already failed at least once and now wait out
+ * their backoff) and {@code outbox.oldest.age.seconds} (how long the oldest row has been waiting).
+ * &lt;p&gt;
+ * The relay never gives up on a row, so "stuck" shows up here, not as a silently skipped row:
+ * {@code retrying &gt; 0} for a long time plus a growing oldest age means Kafka is still away,
+ * or one row keeps failing for a reason of its own (look for its id in the error logs).
+ * &lt;p&gt;
+ * A gauge is a &lt;i&gt;sampled&lt;/i&gt; value: Micrometer calls the gauge function whenever it exports
+ * (every 10s here). We deliberately do NOT run SQL inside that callback - it runs on the
+ * exporter thread, and a slow or failing DB would stall every other metric. Instead a small
+ * scheduled job refreshes a snapshot and the gauges just read it.
+ */
+@Component
+@ConditionalOnBooleanProperty(name = "app.outbox.relay.enabled", matchIfMissing = true)
+public class OutboxMetrics {
+
+    private static final Logger log = LoggerFactory.getLogger(OutboxMetrics.class);
+
+    private final OutboxRepository outboxRepository;
+    private final AtomicReference&lt;OutboxRepository.Backlog&gt; snapshot =
+            new AtomicReference&lt;&gt;(new OutboxRepository.Backlog(0, 0, 0));
+
+    public OutboxMetrics(OutboxRepository outboxRepository, MeterRegistry registry) {
+        this.outboxRepository = outboxRepository;
+        Gauge.builder("outbox.pending", snapshot, s -&gt; s.get().pending())
+                .description("Outbox rows waiting to be relayed to Kafka")
+                .register(registry);
+        Gauge.builder("outbox.retrying", snapshot, s -&gt; s.get().retrying())
+                .description("Unpublished outbox rows that failed at least once and wait for their next attempt")
+                .register(registry);
+        Gauge.builder("outbox.oldest.age", snapshot, s -&gt; s.get().oldestAgeSeconds())
+                .description("Age of the oldest unpublished outbox row")
+                .baseUnit("seconds")      // exported as outbox_oldest_age_seconds
+                .register(registry);
+    }
+
+    @Scheduled(fixedDelayString = "${app.outbox.metrics-refresh:5s}")
+    public void refresh() {
+        try {
+            snapshot.set(outboxRepository.backlog());
+        } catch (DataAccessException e) {
+            // keep the last value; the DB being down is visible elsewhere (health, error logs)
+            log.warn("Could not refresh outbox backlog metrics: {}", e.getMessage());
+        }
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRepository.java (the backlog query)</figcaption>
+<pre><code class="language-java">    /**
+     * Snapshot for the backlog gauges: how many rows wait, how many of those already failed at
+     * least once (and so sit in backoff), and how long the oldest has waited.
+     */
+    public record Backlog(long pending, long retrying, double oldestAgeSeconds) {
+    }
+
+    /**
+     * One cheap query for all gauges: the partial index {@code outbox_event_unpublished_idx}
+     * covers exactly the unpublished rows, so this stays fast even with millions of published rows.
+     */
+    public Backlog backlog() {
+        return jdbcTemplate.queryForObject("""
+                        SELECT count(*) AS pending,
+                               count(*) FILTER (WHERE attempts &gt; 0) AS retrying,
+                               coalesce(extract(epoch FROM clock_timestamp() - min(created_at)), 0) AS oldest_age
+                        FROM outbox_event
+                        WHERE published_at IS NULL
+                        """,
+                (rs, rowNum) -&gt; new Backlog(
+                        rs.getLong("pending"), rs.getLong("retrying"), rs.getDouble("oldest_age")));
+    }</code></pre></figure>
+<p>A gauge is sampled whenever the registry exports, on the exporter's thread. If you run SQL inside the gauge function, a slow database stalls <em>every other metric</em>. So a scheduled job refreshes a snapshot every 5 seconds and the gauges just read an <code>AtomicReference</code>. One query feeds all three, and the partial index on unpublished rows keeps it cheap even with millions of published rows. <code>clock_timestamp()</code> (not <code>now()</code>) gives the real current time, not the transaction start.</p>
+<p>Three gauges, three questions: <strong>pending</strong> ("how much is waiting?"), <strong>retrying</strong> ("how many of those already failed and sit in backoff?") and <strong>oldest age</strong> ("how long has the oldest waited?"). Pending alone lies: 50 rows that are two seconds old is a busy minute; one row that's ten minutes old is an incident.</p>
+</li>
+<li><h4>Count registrations only after COMMIT</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/event/CustomerEventOutbox.java (trimmed: fields and constructor omitted)</figcaption>
+<pre><code class="language-java">    public void append(CustomerEvent event) {
+        outboxRepository.insert(new OutboxMessage(
+                event.eventId(),
+                AGGREGATE_TYPE,
+                String.valueOf(event.customerId()),   // becomes the Kafka record key
+                event.type().name(),
+                jsonMapper.writeValueAsString(event), // Jackson 3: unchecked JacksonException
+                outboxTracing.currentTraceParent()    // null if no trace is active
+        ));
+        if (event.type() == CustomerEventType.CUSTOMER_REGISTERED) {
+            countAfterCommit();
+        }
+    }
+
+    private void countAfterCommit() {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    customersRegistered.increment();
+                }
+            });
+        } else {
+            customersRegistered.increment();   // no transaction (unit tests)
+        }
+    }</code></pre></figure>
+<p>If you increment a counter inside a transaction that later rolls back, the dashboard lies forever: the counter can't go down. A <code>TransactionSynchronization</code> with <code>afterCommit()</code> counts only registrations that really happened. The same method also stores <code>outboxTracing.currentTraceParent()</code> with the row; we'll get to that in a minute.</p>
+</li>
+<li><h4>Notification metrics in one class, and an Observation around processing</h4>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationMetrics.java</figcaption>
+<pre><code class="language-java">/**
+ * Business metrics of the notification-service, in one place (so names and tags stay
+ * consistent, and tests can hand in a {@code SimpleMeterRegistry}).
+ * &lt;ul&gt;
+ *   &lt;li&gt;{@code notifications.sent{type}}: one per notification actually sent&lt;/li&gt;
+ *   &lt;li&gt;{@code notifications.duplicates}: redeliveries skipped by the idempotent consumer&lt;/li&gt;
+ *   &lt;li&gt;{@code notifications.dlt}: records given up on and published to the dead letter topic&lt;/li&gt;
+ * &lt;/ul&gt;
+ * Tags must have a small, bounded set of values: {@code type} has 3. Never tag with a
+ * customer id or email - every distinct value creates a new time series (cardinality!).
+ */
+@Component
+public class NotificationMetrics {
+
+    private final MeterRegistry registry;
+    private final Counter duplicates;
+    private final Counter deadLettered;
+
+    public NotificationMetrics(MeterRegistry registry) {
+        this.registry = registry;
+        this.duplicates = Counter.builder("notifications.duplicates")
+                .description("Duplicate events skipped by the idempotent consumer")
+                .register(registry);
+        this.deadLettered = Counter.builder("notifications.dlt")
+                .description("Records published to the dead letter topic")
+                .register(registry);
+    }
+
+    public void sent(NotificationType type) {
+        Counter.builder("notifications.sent")
+                .description("Notifications sent, by type")
+                .tag("type", type == null ? "UNKNOWN" : type.name())
+                .register(registry)   // cached by name+tags: cheap after the first call
+                .increment();
+    }
+
+    public void duplicate() {
+        duplicates.increment();
+    }
+
+    public void deadLettered() {
+        deadLettered.increment();
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/CustomerEventListener.java (the listener method)</figcaption>
+<pre><code class="language-java">    @Transactional
+    @KafkaListener(
+            id = "customer-events-listener",
+            topics = "${app.kafka.topic.customer-events}",
+            groupId = "notification-service"
+    )
+    public void onCustomerEvent(@Payload CustomerEvent event,
+                                @Header(KafkaHeaders.RECEIVED_KEY) String key) {
+        // SLF4J 2 fluent API: the key/values become OTel log attributes -&gt; Loki structured metadata
+        log.atInfo()
+                .addKeyValue("event.type", event.type().name())
+                .addKeyValue("event.id", event.eventId().toString())
+                .log("Received {} for customer {} (key={}, eventId={})",
+                        event.type(), event.customerId(), key, event.eventId());
+        Observation.createNotStarted("notification.process", observationRegistry)
+                .contextualName("process " + event.type())
+                .lowCardinalityKeyValue("event.type", event.type().name())
+                .highCardinalityKeyValue("event.id", event.eventId().toString())
+                .observe(() -&gt; notificationService.handle(event));
+    }</code></pre></figure>
+<p>One class owns the names and tags, so they can't drift between call sites, and tests can hand in an in-memory registry. In the listener, the SLF4J fluent API puts <code>event.type</code> and <code>event.id</code> on the log record as attributes, and one Observation gives us both the <code>notification_process_seconds</code> timer (tagged with the low-cardinality <code>event.type</code>) and a span (with the high-cardinality <code>event.id</code> as an attribute only). Micrometer enforces the cardinality rule for you, as long as you pick the right method. The service's "processed" log line is written as logfmt (<code>processed event_id=… event_type=… notification_type=… notification_id=…</code>) so LogQL can parse it later.</p>
+</li>
+<li><h4>Test the metrics like any other code</h4>
+<p><strong>Test type:</strong> unit tests. Metrics are code, and code you don't test breaks quietly: you find out during an incident, when the graph you need is flat. You don't need a collector: Micrometer ships in-memory implementations for exactly this.</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationServiceTest.java (one test)</figcaption>
+<pre><code class="language-java">    @Test
+    void sentNotificationIsCountedByType() {
+        CustomerEvent event = event(CustomerEventType.CUSTOMER_REGISTERED);
+        Notification notification = mock(Notification.class);
+        given(notification.getType()).willReturn(NotificationType.WELCOME);
+        given(factory.create(any())).willReturn(notification);
+        given(notifications.save(notification)).willReturn(notification);
+
+        underTest.handle(event);
+        underTest.handle(event(CustomerEventType.CUSTOMER_REGISTERED)); // a second, different event
+
+        assertThat(meterRegistry.get("notifications.sent").tag("type", "WELCOME").counter().count())
+                .isEqualTo(2.0);
+        // nothing was skipped, so the duplicate counter exists but is still 0
+        assertThat(meterRegistry.get("notifications.duplicates").counter().count()).isZero();
+    }</code></pre></figure>
+<p>A real <code>SimpleMeterRegistry</code>, not a mock: assert on the meters. <code>get(…)</code> throws if the meter is missing; <code>find(…)</code> returns null, which is how the failure test asserts a failed send is never counted as sent.</p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/kafka/CustomerEventListenerTest.java (one test)</figcaption>
+<pre><code class="language-java">    private final TestObservationRegistry registry = TestObservationRegistry.create();
+
+    @Test
+    void processingIsWrappedInANotificationProcessObservation() {
+        CustomerEventListener underTest = new CustomerEventListener(notificationService, registry);
+        CustomerEvent event = event(CustomerEventType.CUSTOMER_REGISTERED);
+
+        underTest.onCustomerEvent(event, "1");
+
+        verify(notificationService).handle(event);
+        assertThat(registry)
+                .hasObservationWithNameEqualTo("notification.process")
+                .that()
+                .hasContextualNameEqualTo("process CUSTOMER_REGISTERED")
+                .hasLowCardinalityKeyValue("event.type", "CUSTOMER_REGISTERED")
+                .hasHighCardinalityKeyValue("event.id", event.eventId().toString())
+                .hasBeenStarted()
+                .hasBeenStopped();
+    }</code></pre></figure>
+<p><code>TestObservationRegistry</code> records every Observation, and its AssertJ assertions check the name, contextual name, both kinds of key-values, and that it was started and stopped. The second test in the class checks that a failure is recorded on the Observation <em>and</em> still propagates, because the Kafka error handler needs to see it.</p>
+</li>
+</ol>
+<div class="checkpoint"><p class="t">Checkpoint: the numbers add up (real output)</p><p>After a k6 run (610 journeys, you'll meet it below) plus one manual registration, the two actuators reported this (reformatted):</p>
+<figure class="code"><figcaption>curl localhost:8088/actuator/metrics/… and localhost:8081/actuator/metrics/… (with a JWT)</figcaption>
+<pre><code class="language-bash">customers.registered        COUNT=611.0
+outbox.published            COUNT=1221.0   tags event.type=[CUSTOMER_UPDATED, CUSTOMER_REGISTERED]
+outbox.pending              VALUE=0.0
+outbox.relay                COUNT=1221.0  TOTAL_TIME=15.62s  MAX=0.013s
+notifications.sent          type=WELCOME 611.0   type=PROFILE_UPDATED 610.0
+notification.process        COUNT=1221.0  TOTAL_TIME=8.67s</code></pre></figure>
+<p>611 registrations plus 610 updates = 1221 events, published 1221 times, processed 1221 times. When numbers agree across two services, you can trust them. When they don't, you've found a bug.</p></div>
+
+<h2 id="trace-outbox">Build it: one trace across the outbox and Kafka</h2>
+<p>Here's the problem in one sentence: <strong>the outbox breaks the trace</strong>. Instrumentation propagates context in-process through a thread-local, and between processes through headers. The outbox uses neither. The HTTP thread writes a row and returns; half a second later the relay picks it up on a <code>scheduling-1</code> thread with no span in scope. Without help, the Kafka send starts a brand-new trace, and your waterfall stops at <code>INSERT INTO outbox_event</code>.</p>
+<p>The fix is to do by hand exactly what Kafka and HTTP instrumentation do on the wire: <strong>inject</strong> the context into a carrier when writing, <strong>extract</strong> it when reading. Our carrier is a database column.</p>
+<ol class="steps">
+<li><h4>A column for the traceparent: V6 (from Chapter 17)</h4>
+<p>You already created this migration in <a href="17-kafka-outbox.html">Chapter 17</a>, so the version numbers stayed in the repo's order; the column has been sitting there <code>NULL</code> ever since. No new migration in this chapter, so no Flyway surprises. Here it is again, because now we fill it:</p>
+<figure class="code"><figcaption>backend/src/main/resources/db/migration/V6__Add_Outbox_Trace_Parent.sql</figcaption>
+<pre><code class="language-sql">-- Observability (Chapter 16): the W3C traceparent of the request that wrote the row,
+-- e.g. '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'.
+-- The relay publishes the row later, on another thread, so the trace context would
+-- otherwise be lost; OutboxRelay restores it as the parent of the Kafka send.
+-- NULL = the row was written outside any trace (e.g. the startup seeder).
+ALTER TABLE outbox_event ADD COLUMN trace_parent TEXT;</code></pre></figure>
+<p>Nullable on purpose: rows written before V6, or outside any request (the startup seeder), simply start a fresh trace. <code>OutboxMessage</code> gets a <code>traceParent</code> component and <code>OutboxRepository.insert</code> writes it.</p>
+</li>
+<li><h4>Inject: capture the current traceparent</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxTracing.java</figcaption>
+<pre><code class="language-java">/**
+ * Carries the trace context ACROSS the outbox table.
+ * &lt;p&gt;
+ * Normally the trace context travels in-process (a ThreadLocal) and over the wire (the
+ * {@code traceparent} header Kafka/HTTP instrumentation injects). The outbox breaks that
+ * chain: the HTTP request only writes a row, and the relay sends it later, on a scheduler
+ * thread, with no trace in scope. So we do by hand what instrumentation does on the wire:
+ * &lt;b&gt;inject&lt;/b&gt; the current context into a carrier (here: a String column) at write time,
+ * and {@code OutboxRelay} &lt;b&gt;extracts&lt;/b&gt; it again at send time.
+ * &lt;p&gt;
+ * Uses the vendor-neutral Micrometer Tracing API; the OTel bridge does the real work.
+ * {@link ObjectProvider}: tests may run without tracing auto-configured -&gt; no-op.
+ */
+@Component
+public class OutboxTracing {
+
+    static final String TRACEPARENT = "traceparent";
+
+    private final Tracer tracer;
+    private final Propagator propagator;
+
+    @Autowired   // two constructors: tell Spring which one to use (the other is for unit tests)
+    public OutboxTracing(ObjectProvider&lt;Tracer&gt; tracer, ObjectProvider&lt;Propagator&gt; propagator) {
+        this(tracer.getIfAvailable(() -&gt; Tracer.NOOP), propagator.getIfAvailable(() -&gt; Propagator.NOOP));
+    }
+
+    OutboxTracing(Tracer tracer, Propagator propagator) {
+        this.tracer = tracer;
+        this.propagator = propagator;
+    }
+
+    /**
+     * @return the current span's W3C traceparent ({@code 00-&lt;traceId&gt;-&lt;spanId&gt;-&lt;flags&gt;}),
+     * or {@code null} if no span is in scope
+     */
+    public String currentTraceParent() {
+        Span span = tracer.currentSpan();
+        if (span == null || span.isNoop()) {
+            return null;
+        }
+        Map&lt;String, String&gt; carrier = new HashMap&lt;&gt;();
+        propagator.inject(span.context(), carrier, Map::put);   // same code path as a Kafka/HTTP header
+        return carrier.get(TRACEPARENT);
+    }
+}</code></pre></figure>
+<p>We use Micrometer's vendor-neutral <code>Tracer</code> and <code>Propagator</code>, and let the propagator produce the string instead of formatting it ourselves: whatever propagation format is configured, the column gets it. The <code>ObjectProvider</code> fallback to <code>NOOP</code> means a context without tracing still starts.</p>
+<div class="callout warn"><p class="t">Gotcha: two constructors need a tie-breaker</p><p>The first version had a public constructor for Spring and a package-private one for tests, and no annotation. Unit tests passed; the real jar died at startup with "No default constructor found". Spring only picks a constructor automatically when there's exactly one. It was the E2E suite booting the real jar that caught it. A green unit-test suite doesn't prove the context starts.</p></div>
+</li>
+<li><h4>Extract: restore it in the relay</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRelay.java (publish)</figcaption>
+<pre><code class="language-java">    private boolean publish(OutboxMessage message) {
+        // A ReceiverContext makes the tracing handler EXTRACT the parent from a carrier,
+        // exactly like a Kafka consumer does with record headers. Our carrier is the row.
+        ReceiverContext&lt;OutboxMessage&gt; context = new ReceiverContext&lt;&gt;(
+                (row, key) -&gt; OutboxTracing.TRACEPARENT.equals(key) ? row.traceParent() : null);
+        context.setCarrier(message);
+        context.setRemoteServiceName("outbox_event");
+        return Observation.createNotStarted("outbox.relay", () -&gt; context, observationRegistry)
+                .contextualName("outbox relay " + message.eventType())
+                .lowCardinalityKeyValue("event.type", message.eventType())     // 3 values: OK as a label
+                .highCardinalityKeyValue("event.id", message.id().toString())  // unique: span attribute only
+                .observe(() -&gt; send(message));
+    }</code></pre></figure>
+<p>Micrometer's <code>ReceiverContext</code> is what Kafka consumer instrumentation uses: "here's a carrier, extract the parent from it". Our carrier is the outbox row. Inside <code>send()</code>, the KafkaTemplate observation creates a PRODUCER span as a child of our <code>outbox.relay</code> span and writes <em>its</em> traceparent into the record headers; the notification service's listener observation continues from there. Bonus: the observation also gives us the <code>outbox.relay</code> timer for free.</p>
+<div class="callout theory"><p class="t">Theory: parent or link?</p><p>OTel can relate spans as parent/child ("this is part of that") or with span links ("this was caused by that, but has its own lifecycle"). Messaging conventions lean towards links for batch consumers, where one span handles records from many traces. Our relay sends one row at a time, and the user really does wait for that email, so a parent gives the most useful picture: one waterfall from click to email. The gap in the waterfall while the row sat in the table is information too: it's your outbox latency.</p></div>
+</li>
+</ol>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="One trace for one registration across four threads and two JVMs, positioned by real log timestamps: the HTTP request in amigoscode-api at 34.48 seconds writes the customer and outbox rows including the traceparent; the relay on the scheduling-1 thread picks the row up at 34.71 and sends to Kafka with a new span id but the same trace id; the notification-service listener receives it at 34.94 and sends the welcome notification at 35.17.">
+  <defs>
+    <marker id="g21e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g21f" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="sm" x="10" y="20">trace d64aae48fd0f633bae1ab43a0f0f5266</text>
+  <line class="ln dash" x1="150" y1="30" x2="150" y2="270"/>
+  <line class="ln dash" x1="390" y1="30" x2="390" y2="270"/>
+  <line class="ln dash" x1="560" y1="30" x2="560" y2="270"/>
+  <line class="ln dash" x1="720" y1="30" x2="720" y2="270"/>
+  <text class="sm" x="150" y="290" text-anchor="middle">34.48 s</text>
+  <text class="sm" x="390" y="290" text-anchor="middle">34.71 s</text>
+  <text class="sm" x="560" y="290" text-anchor="middle">34.94 s</text>
+  <text class="sm" x="720" y="290" text-anchor="middle">35.17 s</text>
+  <text class="lbl" x="10" y="58">api · http-nio</text>
+  <rect class="box sky" x="150" y="44" width="150" height="22" rx="4"/>
+  <text class="sm" x="225" y="59" text-anchor="middle">POST /api/v1/customers</text>
+  <text class="lbl" x="10" y="98">outbox_event</text>
+  <rect class="box hl" x="290" y="84" width="100" height="22" rx="4"/>
+  <text class="sm" x="340" y="99" text-anchor="middle">trace_parent</text>
+  <line class="ln acc" x1="295" y1="66" x2="305" y2="82" marker-end="url(#g21f)"/>
+  <text class="lbl" x="10" y="138">api · scheduling-1</text>
+  <rect class="box" x="390" y="124" width="110" height="22" rx="4"/>
+  <text class="sm" x="445" y="139" text-anchor="middle">outbox relay</text>
+  <rect class="box" x="410" y="152" width="90" height="20" rx="4"/>
+  <text class="sm" x="455" y="166" text-anchor="middle">Kafka send</text>
+  <line class="ln acc" x1="390" y1="106" x2="400" y2="122" marker-end="url(#g21f)"/>
+  <text class="sm" x="300" y="128" text-anchor="end">extract</text>
+  <text class="lbl" x="10" y="208">notification · listener</text>
+  <rect class="box" x="560" y="194" width="170" height="22" rx="4"/>
+  <text class="sm" x="645" y="209" text-anchor="middle">process CUSTOMER_REGISTERED</text>
+  <rect class="box" x="700" y="222" width="40" height="20" rx="4"/>
+  <text class="sm" x="680" y="258" text-anchor="middle">Sending WELCOME</text>
+  <line class="ln acc" x1="500" y1="172" x2="560" y2="194" marker-end="url(#g21f)"/>
+  <text class="sm" x="535" y="170">traceparent header</text>
+</svg>
+<figcaption>The waterfall Tempo would draw for one registration. Positions come from the real log timestamps in the checkpoint below; bar widths are approximate, and the Tempo view itself wasn't captured on this machine. Orange arrows are the two hops where context is carried by hand (the column) or by Kafka instrumentation (the header).</figcaption>
+</figure>
+<div class="checkpoint"><p class="t">Checkpoint: one trace id, three threads, two JVMs (real output)</p>
+<figure class="code"><figcaption>Terminal (trimmed)</figcaption>
+<pre><code class="language-bash">$ docker exec postgres psql -U amigoscode -d customer -c \
+    "select event_type, aggregate_id, trace_parent, published_at is not null as published from outbox_event"
+     event_type      | aggregate_id |                      trace_parent                       | published
+---------------------+--------------+---------------------------------------------------------+-----------
+ CUSTOMER_REGISTERED | 2            | 00-d64aae48fd0f633bae1ab43a0f0f5266-254dbd8de3ab10e8-03 | t
+
+$ kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic customer.events \
+    --from-beginning --max-messages 1 --property print.headers=true --property print.key=true
+traceparent:00-d64aae48fd0f633bae1ab43a0f0f5266-251330cb9a590408-03	2	{"name": "Trace Me", "type": "CUSTOMER_REGISTERED", ...}
+
+$ grep d64aae48fd0f633bae1ab43a0f0f5266 api.log notification.log
+00:27:34.708 [amigoscode-api]       [   scheduling-1] [d64aae48fd0f633bae1ab43a0f0f5266-251330cb9a590408] o.a.k.clients.producer.KafkaProducer : Instantiated an idempotent producer.
+00:27:34.936 [notification-service] [-listener-0-C-1] [d64aae48fd0f633bae1ab43a0f0f5266-c68e2f4cd519209b] CustomerEventListener : Received CUSTOMER_REGISTERED for customer 2 (key=2, eventId=8ebdbfeb-...)
+00:27:35.166 [notification-service] [-listener-0-C-1] [d64aae48fd0f633bae1ab43a0f0f5266-3f0912388cec056f] LoggingNotificationSender : Sending WELCOME notification to Trace Me &lt;trace.me@amigoscode.com&gt; ...
+00:27:35.167 [notification-service] [-listener-0-C-1] [d64aae48fd0f633bae1ab43a0f0f5266-3f0912388cec056f] NotificationService : processed event_id=8ebdbfeb-... event_type=CUSTOMER_REGISTERED notification_type=WELCOME notification_id=1</code></pre></figure>
+<p>The HTTP thread stored <code>d64aae48…</code> in the row; the relay on <code>scheduling-1</code> sent the record with the same trace id and a new span id in the header; the listener in the other JVM logged under the same trace id. One trace, end to end.</p></div>
+<div class="callout fact"><p class="t">Fun fact: why the flags say 03, not 01</p><p>The last field of a <code>traceparent</code> is a bit field. <code>01</code> means "sampled". OTel SDK 1.68 also sets <code>02</code>, the "random trace id" flag from W3C Trace Context Level 2, telling downstream samplers the id is random enough to sample on. 01 + 02 = 03. The first unit test expected <code>-01</code> and failed; the fixed test checks the sampled bit instead of the whole byte.</p></div>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxTracingTest.java (imports omitted)</figcaption>
+<pre><code class="language-java">class OutboxTracingTest {
+
+    private final SdkTracerProvider tracerProvider = SdkTracerProvider.builder()
+            .addSpanProcessor(new DiscardingSpanProcessor())
+            .build();
+    private final io.opentelemetry.api.trace.Tracer otelTracer = tracerProvider.get("test");
+    private final Tracer tracer = new OtelTracer(otelTracer, new OtelCurrentTraceContext(), event -&gt; { });
+    private final OutboxTracing underTest = new OutboxTracing(tracer,
+            new OtelPropagator(ContextPropagators.create(W3CTraceContextPropagator.getInstance()), otelTracer));
+
+    @AfterEach
+    void tearDown() {
+        tracerProvider.close();
+    }
+
+    @Test
+    void capturesTheW3cTraceparentOfTheCurrentSpan() {
+        Span span = tracer.nextSpan().name("POST /api/v1/customers").start();
+        try (Tracer.SpanInScope ignored = tracer.withSpan(span)) {
+
+            String traceParent = underTest.currentTraceParent();
+
+            // version - trace-id (32 hex) - parent span-id (16 hex) - flags.
+            // flags is a bit field: 01 = sampled, 02 = "trace-id is random" (W3C Trace Context
+            // level 2, set by OTel SDK 1.68), so we typically see 03.
+            assertThat(traceParent)
+                    .matches("00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}")
+                    .startsWith("00-%s-%s-".formatted(span.context().traceId(), span.context().spanId()));
+            assertThat(Integer.parseInt(traceParent.substring(53), 16) &amp; 0x01)
+                    .as("sampled flag").isEqualTo(1);
+        } finally {
+            span.end();
+        }
+    }
+
+    @Test
+    void returnsNullWhenNoSpanIsInScope() {
+        assertThat(underTest.currentTraceParent()).isNull();
+    }
+
+    private static final class DiscardingSpanProcessor implements SpanProcessor {
+        @Override public void onStart(Context parentContext, ReadWriteSpan span) { }
+        @Override public boolean isStartRequired() { return false; }
+        @Override public void onEnd(ReadableSpan span) { }
+        @Override public boolean isEndRequired() { return false; }
+    }
+}</code></pre></figure>
+<p><strong>Test type:</strong> unit test, but against a <em>real</em> OTel SDK (no exporter, nothing leaves the JVM). Mocking the tracer would only prove we call the mock; a real SDK proves the string is a valid W3C traceparent of the span in scope.</p>
+<div class="callout warn"><p class="t">Gotcha: an SDK with no span processor is a no-op</p><p><code>SdkTracerProvider.builder().build()</code> hands out spans with all-zero, invalid ids, because there's no processor to record them (why record spans nobody will ever see?), and <code>currentTraceParent()</code> returned null. The four-method <code>DiscardingSpanProcessor</code> fixes it. Twenty minutes of head-scratching, saved for you.</p></div>
+<div class="callout tip"><p class="t">And one integration test noticed</p><p>The <code>CustomerOutboxKafkaIT</code> from Chapter 17 asserted "plain JSON, no headers at all". After this chapter every record carries a <code>traceparent</code> header, and the test went red: the wire contract changed, and the test did its job. It now allows exactly that one header. Notice what that tells you: in Boot 4, tracing is active inside <code>@SpringBootTest</code> (only the export is off), so trace ids show up in test logs too.</p></div>
+<div class="quiz" data-answer="b">
+<p class="q">You remove the <code>trace_parent</code> column and the <code>ReceiverContext</code>, but keep Kafka observation on in both apps. What does Tempo show for a registration?</p>
+<div class="opts">
+<button data-k="a" type="button">One trace, just without the outbox relay span</button>
+<button data-k="b" type="button">Two traces: the HTTP request alone, and a separate one that starts at the relay's send and continues into the notification service</button>
+<button data-k="c" type="button">Three unrelated traces, because Kafka strips headers</button>
+</div>
+<p class="explain">Kafka instrumentation still propagates producer to consumer through the record header, so send and consume stay together. What's lost is the hop from the HTTP thread to the scheduler thread: nothing carries the context across the table. That hop is the whole reason for the column.</p>
+</div>
+<div class="checkpoint"><p class="t">Checkpoint: the apps really export (real output)</p><p>With no Grafana available, both jars were pointed at a twenty-line Python script listening on port 4318 that records every OTLP POST. During one registration and a few metric pushes it received:</p>
+<figure class="code"><figcaption>Terminal (summarised)</figcaption>
+<pre><code class="language-bash">$ OBSERVABILITY_ENABLED=true OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+    java -jar backend/target/amigoscode-api-1.0-SNAPSHOT.jar --server.port=8088
+# (same for notification-service on 8082)
+POST counts: {'/v1/metrics': 14, '/v1/logs': 9, '/v1/traces': 8}
+/v1/metrics contains: customers.registered, outbox.pending, outbox.oldest.age, outbox.published,
+                      outbox.relay, notifications.sent, notifications.duplicates, notifications.dlt,
+                      notification.process, http.server.requests, service.name, service.namespace,
+                      deployment.environment.name, ...
+/v1/traces contains:  "outbox relay CUSTOMER_REGISTERED", "customer.events send",
+                      "customer.events process", "process CUSTOMER_REGISTERED", outbox_event, ...
+/v1/logs contains:    "Sending WELCOME notification to Trace Me &lt;trace.me@amigoscode.com&gt;: ...",
+                      "Started Main in 8.626 seconds (process running for 9.047)", event.type, ...</code></pre></figure>
+<p>That capture predates <code>outbox.retrying</code>, which arrived with the relay fix later in this chapter; it's registered next to the other two gauges. And the test suites after all of this chapter's changes: backend <code>mvn verify</code> 87 unit/slice + 14 integration tests, notification-service 43, all green.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>You don't need Grafana to check that an app exports. Any HTTP server that logs request paths on port 4318 will do (a few lines of Python's <code>http.server</code>, or the <code>mendhak/http-https-echo</code> container we use as an alert webhook). Seeing <code>POST /v1/traces</code> arrive answers "is it my app or my backend?" in ten seconds.</p></div>
+
+<h2 id="stack">Run the stack: one overlay file</h2>
+<p>We don't touch <code>docker-compose.yml</code>. A second file is merged on top: it adds the <code>lgtm</code> container and a webhook receiver for alerts, and adds environment variables to the two apps. Compose merges <code>environment</code> maps key by key, so the base settings stay.</p>
+<figure class="code"><figcaption>docker-compose.observability.yml</figcaption>
+<pre><code class="language-yaml"># Observability overlay (Chapter 16): Grafana + Loki + Tempo + Prometheus + OTel Collector.
+#
+#   docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml up -d
+#
+# Grafana:  http://localhost:3001  (anonymous admin: a dev-only setting baked into otel-lgtm)
+# Webhook receiver (see alert notifications arrive):  docker compose -p fsp-obs logs -f alert-webhook
+#
+# The base file stays untouched: this overlay only ADDS two services and some env vars
+# to the two Spring Boot apps (Compose merges `environment` maps key by key).
+services:
+  lgtm:
+    container_name: lgtm
+    # one container, five processes: OTel Collector, Prometheus, Loki, Tempo, Grafana (+ Pyroscope)
+    image: grafana/otel-lgtm:0.43.0
+    ports:
+      - "3001:3000"   # Grafana UI (host 3000 is taken by the React app)
+      - "4317:4317"   # OTLP gRPC  -&gt; collector
+      - "4318:4318"   # OTLP HTTP  -&gt; collector (what our apps use)
+      - "9090:9090"   # Prometheus UI/API (handy for PromQL experiments)
+      - "3100:3100"   # Loki API   (LogQL from curl / logcli)
+      - "3200:3200"   # Tempo API
+    volumes:
+      # our dashboard + alerting provisioning, next to the datasources otel-lgtm already provisions
+      - ./observability/grafana/provisioning/dashboards/full-stack-professional.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/full-stack-professional.yaml:ro
+      - ./observability/grafana/dashboards:/otel-lgtm/fsp-dashboards:ro
+      - ./observability/grafana/provisioning/alerting:/otel-lgtm/grafana/conf/provisioning/alerting:ro
+    tmpfs:
+      # all telemetry lives in RAM: nothing to clean up, nothing filling your disk
+      - /data:size=1g
+    networks:
+      - backend
+    restart: unless-stopped
+
+  alert-webhook:
+    container_name: alert-webhook
+    # echoes every HTTP request it receives to stdout: our "pager" for Grafana alerts
+    image: mendhak/http-https-echo:39
+    environment:
+      HTTP_PORT: 8080
+      LOG_IGNORE_PATH: /ping
+    ports:
+      - "8091:8080"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  amigoscode-api:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      # JSON logs on stdout (docker logs); Loki gets the logs via OTLP either way
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    depends_on:
+      lgtm:
+        condition: service_started
+
+  notification-service:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    # !override replaces the base "8081:8081" (Compose &gt;= 2.24). Set NOTIFICATION_HOST_PORT
+    # if 8081 is busy on your machine, e.g. NOTIFICATION_HOST_PORT=18081 (not 8082: assistant-service uses it).
+    ports: !override
+      - "${NOTIFICATION_HOST_PORT:-8081}:8081"
+    depends_on:
+      lgtm:
+        condition: service_started</code></pre></figure>
+<p>Two details worth stealing. The provisioning files are mounted <em>next to</em> otel-lgtm's own (Grafana reads every YAML file in a provisioning folder), so we add without replacing; otel-lgtm already provisions the Prometheus, Loki and Tempo datasources with uids <code>prometheus</code>, <code>loki</code> and <code>tempo</code>, including trace-to-logs links. And <code>ports: !override</code> (Compose 2.24+) replaces the base file's port list instead of appending to it, which is handy when 8081 is taken on your laptop.</p>
+<figure class="code"><figcaption>Terminal (from the repo root)</figcaption>
+<pre><code class="language-bash"># build the app images first (Jib, straight into the local Docker daemon)
+(cd backend &amp;&amp; mvn -B -ntp -DskipTests jib:dockerBuild -Ddocker.image.tag=latest)
+(cd notification-service &amp;&amp; mvn -B -ntp -DskipTests jib:dockerBuild)
+
+docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml up -d
+open http://localhost:3001      # Grafana, anonymous admin (a dev-only otel-lgtm default)</code></pre></figure>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>alias fspo='docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml'</code>, then <code>fspo up -d</code>, <code>fspo logs -f alert-webhook</code>, <code>fspo stop kafka</code>. The <code>-p fsp-obs</code> project name keeps this stack from colliding with anything else you run.</p></div>
+<div class="checkpoint"><p class="t">Checkpoint: the overlay merges (real output)</p><p>Even without pulling anything, Compose can merge and validate both files. Run on this machine while writing this chapter:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml config --services
+db
+event-analytics
+kafka
+alert-webhook
+lgtm
+amigoscode-api
+assistant-service
+notification-service
+amigoscode-react
+event-gateway
+kafka-ui</code></pre></figure>
+<p>(The assistant and the two Rust services come from Chapters 22 and 23; in build order you'd see them appear later. <code>up</code> itself didn't happen here: the Docker disk was full.)</p></div>
+
+<h2 id="dashboards">Dashboards: by hand once, then as code</h2>
+<p>Click through it once by hand. You learn the UI, and afterwards you understand every field in the JSON. Generate traffic first (the k6 section below), then:</p>
+<ol class="steps">
+<li><h4>Start in Explore, not in a dashboard</h4>
+<p>Explore (compass icon) → datasource <strong>Prometheus</strong> → switch the editor from Builder to <strong>Code</strong> and run:</p>
+<figure class="code"><figcaption>PromQL</figcaption>
+<pre><code class="language-plaintext">sum by (service_name) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m]))</code></pre></figure>
+<p>One line per service: requests per second. The <strong>Metrics browser</strong> button lists what's really in Prometheus, which beats guessing how names were translated.</p>
+<div class="callout theory"><p class="t">How Micrometer names become Prometheus names</p><p>Micrometer → OTLP → Prometheus, and the translation adds suffixes: dots become underscores, the unit is appended, counters get <code>_total</code>. So <code>http.server.requests</code> (a timer in seconds) becomes <code>http_server_requests_seconds_count</code>, <code>_sum</code> and <code>_bucket</code>; <code>outbox.published</code> becomes <code>outbox_published_total</code>; <code>outbox.oldest.age</code> with base unit seconds becomes <code>outbox_oldest_age_seconds</code>; the tag <code>event.type</code> becomes the label <code>event_type</code>; <code>service.name</code> becomes <code>service_name</code>. The unit strings our apps send were verified; the final names follow Prometheus' documented translation rules but weren't seen live, so check the metrics browser.</p></div>
+</li>
+<li><h4>Add it to a dashboard and make it readable</h4>
+<p><em>Add → Add to dashboard → New dashboard</em>. Press <kbd>e</kbd> on the panel to edit: title "Request rate", a description (it becomes an <em>i</em> tooltip, a gift to your future on-call self), legend <code>{{service_name}}</code> in table mode with Last and Max, unit "requests/sec (rps)".</p>
+</li>
+<li><h4>A latency panel with a threshold line, and a stat panel</h4>
+<figure class="code"><figcaption>PromQL</figcaption>
+<pre><code class="language-plaintext">histogram_quantile(0.95,
+  sum by (le, service_name) (rate(http_server_requests_seconds_bucket{uri!~"/actuator.*"}[$__rate_interval])))</code></pre></figure>
+<p>Unit seconds, a red threshold step at 0.5, "Show thresholds: as lines". <code>$__rate_interval</code> picks a safe <code>rate()</code> window for the push interval and zoom level; use it instead of a hard-coded <code>[1m]</code> on dashboards. Then a <strong>Stat</strong> panel with <code>sum(outbox_pending)</code>, thresholds green / orange at 10 / red at 50, colour mode Background. A big number that turns red is the most-read panel on any dashboard.</p>
+</li>
+<li><h4>Save, and look at the JSON</h4>
+<p>Save, then <em>Edit → Settings → JSON Model</em>. Every click is in there: <code>targets[].expr</code>, <code>fieldConfig.defaults.unit</code>, <code>thresholds.steps</code>. That JSON is what we keep in git, with a provider file that tells Grafana where to find it:</p>
+<figure class="code"><figcaption>observability/grafana/provisioning/dashboards/full-stack-professional.yaml</figcaption>
+<pre><code class="language-yaml"># Dashboard provider (Chapter 16): Grafana loads every JSON file in `path` at startup and
+# re-reads it every 30s. Mounted next to otel-lgtm's own providers (RED + JVM dashboards).
+apiVersion: 1
+
+providers:
+  - name: "Full Stack Professional"
+    folder: "Full Stack Professional"
+    type: file
+    disableDeletion: true        # it's code: change the JSON in git, not in the UI
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /otel-lgtm/fsp-dashboards
+      foldersFromFilesStructure: false</code></pre></figure>
+<p>The provisioned dashboard <code>observability/grafana/dashboards/full-stack-professional.json</code> has 28 panels in five rows: <strong>Golden signals</strong> (request rate, 5xx ratio, p50/p95/p99, slowest endpoints, responses by status), <strong>Transactional outbox</strong> (pending, oldest unpublished row, registrations, published/failed per second, backlog over time), <strong>Notifications</strong> (sent per type, processing p95/p99, Kafka consumer lag, dead-lettered, duplicates, heap, threads), <strong>JVM</strong> (CPU, GC pause, heap after GC) and <strong>Logs and traces</strong> (a Loki logs panel driven by a <code>$search</code> textbox, log lines per level, a Tempo search panel). A <code>$service</code> dropdown filters everything. Without the overlay you can import it by hand: <em>Dashboards → New → Import</em>, upload the file; the datasource uids match otel-lgtm's.</p>
+</li>
+</ol>
+<div class="callout senior"><p class="t">Senior's note</p><p><code>disableDeletion: true</code> and <code>allowUiUpdates: false</code> make the provisioned dashboard read-only in the UI. People grumble the first week. Then someone's "quick tweak" at 2 a.m. doesn't silently become the new production dashboard that nobody can explain, and they stop grumbling. Edit in the UI, export the JSON, open a PR.</p></div>
+
+<h2 id="alerts">Alerts: rules, contact points, policies</h2>
+<p>Grafana's alerting has a few moving parts. In the order an alert flows through them:</p>
+<ul>
+<li><strong>Alert rule</strong>: queries, expressions and a condition, evaluated on a schedule.</li>
+<li><strong>Evaluation group</strong>: rules in a folder sharing an interval (ours: 30 s).</li>
+<li><strong>Pending period</strong> (<code>for</code>): how long the condition must hold before firing. Normal → Pending → Firing → (Normal, with a "resolved" message).</li>
+<li><strong>Labels</strong>: <code>severity=critical</code>; policies route on them.</li>
+<li><strong>Contact point</strong>: where to send (Slack, e-mail, PagerDuty, a webhook).</li>
+<li><strong>Notification policy</strong>: the routing tree, grouping and repeat intervals.</li>
+<li><strong>Silence</strong>: mute matching alerts for a window.</li>
+</ul>
+<h3>Create one by hand: HighErrorRate</h3>
+<ol class="steps">
+<li><h4>Rule</h4><p><em>Alerting → Alert rules → New alert rule</em>, name <code>HighErrorRate</code>. Query A (Prometheus, Code mode): the 5xx share per service below. Then expressions: <strong>B = Reduce</strong> (input A, Last) and <strong>C = Threshold</strong> (input B, is above 0.05); set C as the alert condition. <em>Preview</em> shows one row per service, because we grouped <code>by (service_name)</code>: one rule, one alert instance per service.</p>
+<figure class="code"><figcaption>PromQL (query A)</figcaption>
+<pre><code class="language-plaintext">sum by (service_name) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[1m]))
+/
+sum by (service_name) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m]))</code></pre></figure>
+</li>
+<li><h4>Folder, labels, evaluation</h4><p>Folder "Full Stack Professional", labels <code>severity=critical</code>, <code>team=backend</code>. New evaluation group <code>full-stack-professional</code>, interval 30s, pending period 2m. No data → <strong>Normal</strong>: no traffic isn't an error-rate problem (a separate rule catches dead services).</p></li>
+<li><h4>Annotations</h4><p>Summary <code>{{ $labels.service_name }}: {{ humanizePercentage $values.B.Value }} of requests fail with 5xx</code>, a description telling the on-call person what to look at first, and a runbook URL. Save.</p></li>
+<li><h4>Contact point, and test it</h4><p><em>Alerting → Contact points → Add</em>: name <code>local-webhook</code>, integration Webhook, URL <code>http://alert-webhook:8080/grafana-alerts</code>. Click <strong>Test</strong> and watch <code>docker compose -p fsp-obs logs -f alert-webhook</code>: you'll see Grafana's JSON payload (status, <code>alerts[]</code> with labels, annotations, <code>startsAt</code>, a link back to the rule).</p></li>
+<li><h4>Notification policy and a silence</h4><p><em>Notification policies</em>: default contact point <code>local-webhook</code>, group by <code>alertname</code> and <code>service_name</code>, group wait 10s, interval 1m, repeat 1h; a child policy for <code>severity = critical</code> with group wait 0s and repeat 15m. Grouping matters: when Kafka dies you want one message, not one per row. Before a chaos drill, <em>Silences → New</em>: <code>alertname = OutboxBacklog</code>, 30 minutes, comment "chaos drill". Silenced alerts still evaluate and show as firing; they just don't notify.</p></li>
+</ol>
+<h3>The same, as code</h3>
+<figure class="code"><figcaption>observability/grafana/provisioning/alerting/alert-rules.yaml (the first two of four rules)</figcaption>
+<pre><code class="language-yaml"># Alert rules as code (Chapter 16). Each rule = queries (A) -&gt; reduce (B) -&gt; threshold (C).
+# Grafana evaluates the group every `interval`; a rule must breach for `for` before it fires
+# (Normal -&gt; Pending -&gt; Firing). Check what got loaded:
+#   curl -s -u admin:admin http://localhost:3001/api/v1/provisioning/alert-rules | jq '.[].title'
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: full-stack-professional
+    folder: Full Stack Professional
+    interval: 30s
+    rules:
+      # ---------------------------------------------------------------- golden signal: errors
+      - uid: fsp-high-error-rate
+        title: HighErrorRate
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              # share of 5xx responses per service over the last minute (actuator excluded)
+              expr: &gt;-
+                sum by (service_name) (rate(http_server_requests_seconds_count{status=~"5..", uri!~"/actuator.*"}[1m]))
+                /
+                sum by (service_name) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m]))
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [0.05] }
+        for: 2m
+        noDataState: OK          # no traffic at all is not an error-rate problem
+        execErrState: Error
+        labels: { severity: critical, team: backend }
+        annotations:
+          summary: "{{ $labels.service_name }}: {{ humanizePercentage $values.B.Value }} of requests fail with 5xx"
+          description: "More than 5% of HTTP requests answered 5xx for 2 minutes. Check the 'Responses by status' panel and the logs: {service_name=\"{{ $labels.service_name }}\"} | detected_level=\"error\""
+          runbook_url: http://localhost:3001/d/full-stack-professional
+
+      # ------------------------------------------------------------- outbox: saturation/lag
+      - uid: fsp-outbox-backlog
+        title: OutboxBacklog
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { refId: A, instant: true, expr: "max by (service_name) (outbox_pending)" }
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { refId: B, instant: true, expr: "max by (service_name) (outbox_oldest_age_seconds)" }
+          - refId: C
+            datasourceUid: __expr__
+            # a Grafana "math" expression combines two queries: non-zero result = breached
+            model: { refId: C, type: math, expression: "$A &gt; 50 || $B &gt; 60" }
+        for: 1m
+        noDataState: NoData
+        execErrState: Error
+        labels: { severity: warning, team: backend }
+        annotations:
+          summary: "Outbox is not draining: events are not reaching Kafka"
+          description: "outbox_pending &gt; 50 or outbox_oldest_age_seconds &gt; 60 for 1 minute. Is Kafka up? Look for 'Failed to relay outbox event' in Loki. Failed rows are retried with capped backoff (at least once per app.outbox.relay.max-backoff, 60s) and never dropped, so this resolves by itself within about a minute of Kafka coming back. If it keeps firing while Kafka is healthy, one row is failing for its own reasons: outbox_retrying shows how many rows are in backoff, the error log names the event id."</code></pre></figure>
+<p>It maps one to one onto the UI: <code>data[]</code> are the query and expression boxes, <code>condition</code> is the "set as alert condition" radio button, <code>for</code> is the pending period. The other two rules:</p>
+<ul>
+<li><strong>DeadLetterMessages</strong>: <code>sum(increase(notifications_dlt_total[5m])) or vector(0)</code> above 0, <code>for: 0s</code>. Every dead letter deserves a human. The <code>or vector(0)</code> turns "series doesn't exist yet" into 0 instead of No Data.</li>
+<li><strong>ServiceDown</strong>: our apps <em>push</em> metrics, so Prometheus has no scrape-based <code>up</code> series. Instead, <code>absent_over_time(process_uptime_seconds{service_name="amigoscode-api"}[1m])</code> and the same for the notification service. <code>absent_over_time</code> keeps the labels of equality matchers, so the alert knows which service went quiet.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: <code>or</code> in PromQL is not boolean OR</p><p>The first OutboxBacklog query was <code>(outbox_pending &gt; bool 50) or (outbox_oldest_age_seconds &gt; bool 60)</code>. Looks right, is wrong. PromQL's <code>or</code> is a set union by label set: when both sides have a series with the same labels, it returns the left one and drops the right. Both gauges come from the same process with identical labels, so the age condition was silently ignored. Two queries plus a Grafana math expression, <code>$A &gt; 50 || $B &gt; 60</code>, says exactly what we mean.</p></div>
+<figure class="code"><figcaption>observability/grafana/provisioning/alerting/contact-points.yaml</figcaption>
+<pre><code class="language-yaml"># Contact point (Chapter 16): where notifications go. A local echo server stands in for
+# Slack/PagerDuty/e-mail so you can SEE the payload Grafana sends:
+#   docker compose -p fsp-obs logs -f alert-webhook
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: local-webhook
+    receivers:
+      - uid: fsp-local-webhook
+        type: webhook
+        settings:
+          url: http://alert-webhook:8080/grafana-alerts
+          httpMethod: POST
+        disableResolveMessage: false   # also tell us when the alert recovers</code></pre></figure>
+<figure class="code"><figcaption>observability/grafana/provisioning/alerting/notification-policies.yaml</figcaption>
+<pre><code class="language-yaml"># Notification policy tree (Chapter 16): WHICH alerts go WHERE, grouped how, how often.
+# Note: provisioning a policy tree replaces the whole tree for the org.
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: local-webhook             # default for everything
+    group_by: ["grafana_folder", "alertname", "service_name"]
+    group_wait: 10s                     # wait a bit to batch alerts that fire together
+    group_interval: 1m                  # then send updates for the group at most every minute
+    repeat_interval: 1h                 # remind us if it is still firing
+    routes:
+      - receiver: local-webhook
+        object_matchers:
+          - ["severity", "=", "critical"]
+        group_wait: 0s                  # critical: don't wait
+        repeat_interval: 15m</code></pre></figure>
+<p>Note: provisioning a policy tree replaces the whole tree for the org.</p>
+<div class="callout senior"><p class="t">Senior's note: alert fatigue is a reliability bug</p><p>Four rules is deliberately few. Every alert must be something a human should act on <em>now</em>, with a description that says what to look at first. The moment a team gets paged for things that fix themselves, people start muting the channel, and the one real page gets missed. That's why HighErrorRate ignores 4xx, uses <code>for: 2m</code>, and treats "no traffic" as OK. When you're tempted to add an alert, ask: what would I do at 3 a.m. if this fired? If the answer is "look at it tomorrow", it's a dashboard panel, not an alert.</p></div>
+<div class="callout senior"><p class="t">Senior's note: why the YAML is worth it</p><p>I've seen a team lose every alert rule because someone "cleaned up" a Grafana instance. With files in git you get review ("why is the threshold 50?" becomes a PR comment), history, identical alerts in every environment and disaster recovery for free. Build in the UI, use Grafana's Export on the rule, commit the file.</p></div>
+<div class="checkpoint"><p class="t">Checkpoint: did Grafana load our provisioning?</p>
+<figure class="code"><figcaption>Terminal (expected results; not captured here)</figcaption>
+<pre><code class="language-bash">docker logs lgtm 2&gt;&amp;1 | grep -iE "provisioning|alerting" | tail
+curl -s -u admin:admin http://localhost:3001/api/v1/provisioning/alert-rules | jq -r '.[].title'
+curl -s -u admin:admin http://localhost:3001/api/v1/provisioning/contact-points | jq -r '.[].name'
+curl -s -u admin:admin 'http://localhost:3001/api/search?query=Full%20Stack' | jq -r '.[].title'</code></pre></figure>
+<p>Expected: HighErrorRate, OutboxBacklog, DeadLetterMessages, ServiceDown; <code>local-webhook</code>; the "Full Stack Professional" dashboard. What <em>was</em> checked here, with a YAML parser: all four provisioning files parse, the rule titles are exactly those four, and the dashboard JSON has uid <code>full-stack-professional</code> and 28 panels.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>alert-rules.yaml</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the rules so you can jump between them</li>
+<li><kbd>V</kbd>, extend with <kbd>j</kbd>, then <kbd>&gt;</kbd> / <kbd>&lt;</kbd> to fix indentation after pasting a rule exported from Grafana</li>
+<li><kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> inside <code>"critical"</code> in the policy file to change a matcher value in one go</li>
+<li>In the dashboard JSON, <kbd>/</kbd><code>outbox_pending</code> then <kbd>n</kbd> cycles through every panel that uses it; <kbd>%</kbd> on a <code>{</code> jumps to the end of that panel object</li>
+</ul></div>
+
+<h2 id="queries">Ask questions: PromQL, LogQL and TraceQL in twenty minutes</h2>
+<h3>PromQL</h3>
+<p>Prometheus stores time series: a metric name plus labels, a value every few seconds. Queries return an <strong>instant vector</strong> (one value per series, "now") or a <strong>range vector</strong> (<code>[5m]</code>: every sample in the last five minutes per series). A handful of patterns get you through 90% of dashboards:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>You want</th><th>PromQL</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Events per second</td><td><code>rate(outbox_published_total[5m])</code></td><td>Counters only go up and reset on restart; <code>rate()</code> gives the per-second slope and handles resets. Always rate first, then sum.</td></tr>
+<tr><td>How many in a window</td><td><code>increase(notifications_dlt_total[1h])</code></td><td>rate × seconds. Can be fractional (extrapolation); that's normal.</td></tr>
+<tr><td>Aggregate</td><td><code>sum by (event_type) (rate(outbox_published_total[5m]))</code></td><td><code>by</code> keeps the listed labels; <code>without</code> is the inverse.</td></tr>
+<tr><td>Percentile</td><td><code>histogram_quantile(0.99, sum by (le) (rate(notification_process_seconds_bucket[5m])))</code></td><td>Buckets are counters with an <code>le</code> label: rate, sum keeping <code>le</code>, interpolate.</td></tr>
+<tr><td>Top offenders</td><td><code>topk(5, sum by (uri) (rate(http_server_requests_seconds_count[5m])))</code></td><td>The five busiest endpoints.</td></tr>
+<tr><td>Ratio (an SLI)</td><td><code>sum(rate(…{status=~"5.."}[5m])) / sum(rate(…[5m]))</code></td><td>Both sides must aggregate to matching labels.</td></tr>
+</tbody></table></div>
+<div class="callout theory"><p class="t">Theory: percentiles, not averages</p><p>99 requests take 20 ms and one takes 5 s. The average is 70 ms: looks fine, describes nobody. The p99 is 5 s: one in a hundred users waits five seconds, and a page making ten API calls hits that far more often than 1% of the time. Averages hide the tail. Buckets are additive across instances, which is why we publish histograms and let Prometheus compute fleet-wide percentiles.</p></div>
+<div class="exercise"><p class="t">PromQL: notification processing p99 by event type</p><p>Write the query for a panel "Notification processing p99", one line per event type, and say which unit and legend you'd set.</p>
+<details><summary>Hint</summary><p>The <code>notification.process</code> Observation's timer carries <code>event.type</code> as a tag (it was a low-cardinality key-value), so keep it in the <code>sum by</code> next to <code>le</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-plaintext">histogram_quantile(0.99,
+  sum by (le, event_type) (rate(notification_process_seconds_bucket[$__rate_interval])))</code></pre>
+<p>Unit: seconds. Legend: <code>{{event_type}}</code>. If you dropped <code>le</code> from the <code>by</code>, <code>histogram_quantile</code> would have no buckets to interpolate and return nothing; if you dropped <code>event_type</code>, you'd get one line for all types.</p></details></div>
+
+<h3>Loki and LogQL</h3>
+<p>Loki is "Prometheus for logs": it indexes only a few labels per stream and stores the lines compressed. A query first picks streams by label (cheap, uses the index), then greps through the lines (brute force, parallel). So: <strong>narrow with labels first, then filter</strong>.</p>
+<p>When logs arrive via OTLP, Loki turns a few resource attributes into index labels (<code>service_name</code>, <code>service_namespace</code>, the deployment environment). Everything else becomes <strong>structured metadata</strong>: per-line key/values you can filter on without indexing, such as <code>trace_id</code>, <code>span_id</code>, <code>severity_text</code>, the logger, the thread, and our SLF4J key/values with dots turned into underscores (<code>event.type</code> → <code>event_type</code>). Loki also adds <code>detected_level</code>. Open any line's details in Explore to see the exact names your Loki version uses: the queries below were written against our real log lines but not run against a live Loki.</p>
+<p>Explore → Loki → Code mode, and work through these in order:</p>
+<figure class="code"><figcaption>LogQL: 1. stream selectors (at least one label matcher is required)</figcaption>
+<pre><code class="language-plaintext">{service_name="amigoscode-api"}
+{service_name=~"amigoscode-api|notification-service"}
+{service_namespace="full-stack-professional", service_name!="amigoscode-api"}</code></pre></figure>
+<figure class="code"><figcaption>LogQL: 2. line filters, the cheapest thing after the selector</figcaption>
+<pre><code class="language-plaintext">{service_name="amigoscode-api"} |= "Failed to relay outbox event"
+{service_name="notification-service"} |= "DLT" != "Delivery attempt"
+{service_name="notification-service"} |~ "Sending (WELCOME|GOODBYE) notification"</code></pre></figure>
+<p><code>|=</code> contains, <code>!=</code> doesn't contain, <code>|~</code> regex, <code>!~</code> not regex. Chain them, most selective first, and always before any parser.</p>
+<figure class="code"><figcaption>LogQL: 3. label filters on structured metadata</figcaption>
+<pre><code class="language-plaintext">{service_name="notification-service"} | event_type="CUSTOMER_DELETED"
+{service_name="amigoscode-api"} | detected_level="error"
+{service_name=~".+"} | trace_id="d64aae48fd0f633bae1ab43a0f0f5266"</code></pre></figure>
+<p>The last one is "every log line of one request, in every service": the logs-side view of the trace from the outbox section.</p>
+<figure class="code"><figcaption>LogQL: 4. parsers: logfmt and json</figcaption>
+<pre><code class="language-plaintext">{service_name="notification-service"} |= "processed event_id" | logfmt | notification_type="GOODBYE"
+{container="notification-service"} | json | event_type="CUSTOMER_REGISTERED"</code></pre></figure>
+<p>Our "processed" line is logfmt on purpose, so <code>| logfmt</code> turns <code>event_id</code>, <code>event_type</code>, <code>notification_type</code> into fields. <code>| json</code> does the same for JSON lines; with OTLP the line is just the message, so you'd mainly need it if you shipped container stdout (the ECS JSON) to Loki instead. Nested keys flatten with underscores (<code>log.level</code> → <code>log_level</code>).</p>
+<figure class="code"><figcaption>LogQL: 5. line_format: rewrite what you see</figcaption>
+<pre><code class="language-plaintext">{service_name="notification-service"} |= "processed event_id" | logfmt
+  | line_format "{{.notification_type | printf \"%-16s\"}} event={{.event_id}} trace={{.trace_id}}"</code></pre></figure>
+<figure class="code"><figcaption>LogQL: 6. metric queries: logs become numbers</figcaption>
+<pre><code class="language-plaintext"># log lines per second per service
+sum by (service_name) (rate({service_namespace="full-stack-professional"} [1m]))
+# errors per service in 5-minute buckets
+sum by (service_name) (count_over_time({service_namespace="full-stack-professional"} | detected_level="error" [5m]))
+# which notification types were sent most in the last hour
+topk(2, sum by (notification_type) (count_over_time({service_name="notification-service"} |= "processed event_id" | logfmt [1h])))
+# relay failures by event type, from the logs alone (regexp parser with a named group)
+sum by (event_type) (count_over_time({service_name="amigoscode-api"} |= "Failed to relay" | regexp "\\((?P&lt;event_type&gt;[A-Z_]+)\\) to Kafka" [10m]))</code></pre></figure>
+<p>Wrap a log query in a <code>[range]</code> and a function and Loki returns a time series you can graph or alert on. If a field holds a number, <code>| unwrap took_ms</code> makes it the sample value (e.g. <code>quantile_over_time(0.95, … | logfmt | unwrap took_ms [5m])</code>), but if you find yourself unwrapping the same field every day, make it a real metric: metrics are far cheaper to query than logs.</p>
+<p><strong>From a log line to its trace:</strong> run <code>{service_name="notification-service"} |= "Sending GOODBYE"</code>, expand a line, and next to <code>trace_id</code> there's a Tempo link (otel-lgtm configures it). Click it and Explore splits to show the full waterfall. In the other direction, every span in Tempo has a "Logs for this span" button.</p>
+<div class="callout senior"><p class="t">Senior's note: the shape of a cheap LogQL query</p><p>Compare <code>{service_name=~".+"} | json | trace_id="abc" |= "DLT"</code> with <code>{service_name="notification-service"} |= "DLT" | trace_id="abc"</code>. Same answer; the first scans every stream and runs a JSON parser on every line, the second uses the index to pick one service, throws away most lines with a substring match, and only then checks metadata. On a busy Loki that's the difference between two seconds and a timeout. Selector, line filter, parser, label filter: in that order, every time.</p></div>
+<div class="exercise"><p class="t">LogQL: duplicates skipped per hour</p><p>The idempotent consumer logs <code>Skipping duplicate event … (TYPE)</code> when Kafka redelivers. Write a query for "duplicates per hour", then one split by type, then the PromQL that should agree with it.</p>
+<details><summary>Hint</summary><p>A line filter plus <code>count_over_time(…[1h])</code>. The <code>regexp</code> parser with a named group can pull the type out of the parentheses at the end of the line.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-plaintext">sum(count_over_time({service_name="notification-service"} |= "Skipping duplicate event" [1h]))
+
+sum by (type) (count_over_time({service_name="notification-service"} |= "Skipping duplicate event"
+  | regexp "\\((?P&lt;type&gt;[A-Z_]+)\\)$" [1h]))
+
+# cross-check against the metric (PromQL)
+sum(increase(notifications_duplicates_total[1h]))</code></pre>
+<p>To produce some duplicates, reset the consumer group's offsets (Chapter 18) and watch both numbers move together. If they disagree, either a log line or a counter call is missing: a bug either way.</p></details></div>
+
+<h3>TraceQL</h3>
+<p>TraceQL selects <em>spans</em> with conditions in braces, and returns the traces they belong to. Attributes are scoped: <code>resource.</code> for who emitted it, <code>span.</code> for the span's own attributes, plus intrinsics like <code>name</code>, <code>status</code>, <code>kind</code> and <code>duration</code>. In Explore → Tempo → TraceQL (written against our span names; not run live here):</p>
+<figure class="code"><figcaption>TraceQL</figcaption>
+<pre><code class="language-plaintext">{ resource.service.name = "amigoscode-api" &amp;&amp; kind = server } | select(span.http.route)
+{ resource.service.namespace = "full-stack-professional" &amp;&amp; duration &gt; 500ms }
+{ name = "outbox relay CUSTOMER_REGISTERED" &amp;&amp; status = error }
+{ resource.service.name = "notification-service" &amp;&amp; span.event.type = "CUSTOMER_DELETED" }
+{ resource.service.name = "amigoscode-api" } &gt;&gt; { resource.service.name = "notification-service" &amp;&amp; status = error }
+{ resource.service.name = "amigoscode-api" &amp;&amp; kind = server } | avg(duration) &gt; 200ms</code></pre></figure>
+<p>Line by line: server spans with their route shown; anything slower than 500 ms; failed relay sends; consumer spans for one event type (our <code>event.type</code> key-value becomes a span attribute); the structural operator <code>&gt;&gt;</code> ("has a descendant") finds API requests whose downstream notification processing failed, which is exactly the question you can only ask with traces; and an aggregate over the spans of each trace.</p>
+<div class="exercise"><p class="t">TraceQL: slow registrations only</p><p>Find traces where a registration request (<code>POST</code> on <code>/api/v1/customers</code>) took over 300 ms in the API. Then narrow to the ones where the notification side took part.</p>
+<details><summary>Hint</summary><p>Use <code>span.http.request.method</code> and <code>span.http.route</code> on the server span (check a real span's attributes in Tempo: semantic-convention names can differ between versions), then the descendant operator.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-plaintext">{ resource.service.name = "amigoscode-api" &amp;&amp; kind = server
+  &amp;&amp; span.http.request.method = "POST" &amp;&amp; span.http.route = "/api/v1/customers" &amp;&amp; duration &gt; 300ms }
+
+{ resource.service.name = "amigoscode-api" &amp;&amp; kind = server &amp;&amp; span.http.route = "/api/v1/customers" &amp;&amp; duration &gt; 300ms }
+  &gt;&gt; { resource.service.name = "notification-service" }</code></pre>
+<p>The second query only matches traces where the context really made it across the outbox and Kafka. Before V6 and <code>OutboxTracing</code> it would return nothing, which is a neat way to test propagation in production.</p></details></div>
+
+<h2 id="break-it">Break things on purpose</h2>
+<p>Dashboards are only trustworthy once you've seen them react to a real failure. Let's cause some.</p>
+<h3>Load test with k6</h3>
+<p>k6 runs JavaScript scenarios with many virtual users and checks <strong>thresholds</strong>, so a load test passes or fails like a unit test. Our journey: register → log in → list → get → update, ramping to 10 virtual users.</p>
+<figure class="code"><figcaption>observability/k6/load-test.js (trimmed: login, list/get and update groups follow the same shape)</figcaption>
+<pre><code class="language-javascript">
+const scenarios = {
+  journey: {
+    executor: 'ramping-vus',
+    startVUs: 0,
+    stages: [
+      { duration: '30s', target: 10 },  // warm up
+      { duration: '1m', target: 10 },   // steady
+      { duration: '15s', target: 0 },   // cool down
+    ],
+    exec: 'journey',
+  },
+  errors: {
+    // ~20 requests/s, about half of them 5xx -&gt; 5xx ratio far above the 5% alert threshold
+    executor: 'constant-arrival-rate',
+    rate: 20,
+    timeUnit: '1s',
+    duration: '4m',
+    preAllocatedVUs: 10,
+    exec: 'errors',
+  },
+};
+
+export const options = {
+  scenarios: { [SCENARIO]: scenarios[SCENARIO] },
+  thresholds:
+    SCENARIO === 'journey'
+      ? {
+          http_req_duration: ['p(95)&lt;500'], // latency SLO
+          http_req_failed: ['rate&lt;0.01'],   // error-rate SLO
+          checks: ['rate&gt;0.99'],
+        }
+      : {}, // the error scenario is SUPPOSED to fail
+};
+  // …
+export function journey() {
+  // unique email per iteration: registration must not collide
+  const email = `k6-${__VU}-${__ITER}-${Date.now()}@amigoscode.com`;
+  const password = 'password';
+  let token;
+  let id;
+
+  group('register', () =&gt; {
+    const res = http.post(
+      `${BASE_URL}/api/v1/customers`,
+      JSON.stringify({ name: `K6 User ${__VU}`, email, password, age: 20 + (__ITER % 50), gender: 'MALE' }),
+      { headers: JSON_HEADERS, tags: { name: 'POST /api/v1/customers' } },
+    );
+    check(res, { 'registered (200)': (r) =&gt; r.status === 200 });
+    registrations.add(1);
+  });</code></pre></figure>
+<p>The thresholds are a tiny SLO in code: p95 under 500 ms, under 1% failures. The <code>tags: { name: … }</code> groups URLs with ids into one series in k6's output: the same cardinality lesson as Prometheus, in a different tool.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash"># against the compose stack, k6 in a container on the same network
+docker run --rm -i --network fsp-obs_backend -e BASE_URL=http://amigoscode-api:8080 \
+  grafana/k6:latest run - &lt; observability/k6/load-test.js
+# or with k6 installed locally (what was run here, apps on the host)
+k6 run -e BASE_URL=http://localhost:8088 observability/k6/load-test.js</code></pre></figure>
+<div class="checkpoint"><p class="t">Checkpoint: thresholds pass (real output)</p>
+<figure class="code"><figcaption>k6 v2.1.0 summary (trimmed)</figcaption>
+<pre><code class="language-bash">  █ THRESHOLDS
+    checks
+    ✓ 'rate&gt;0.99' rate=100.00%
+    http_req_duration
+    ✓ 'p(95)&lt;500' p(95)=234.75ms
+    http_req_failed
+    ✓ 'rate&lt;0.01' rate=0.00%
+  █ TOTAL RESULTS
+    checks_succeeded...: 100.00% 3050 out of 3050
+    registrations......: 610    5.763409/s
+    http_req_duration..: avg=69.97ms min=2.41ms med=20.79ms max=776.58ms p(90)=171.6ms p(95)=234.75ms
+    http_req_failed....: 0.00%  0 out of 3050
+    http_reqs..........: 3050   28.817046/s</code></pre></figure>
+<p>3,050 requests, p95 235 ms, zero errors. Now look at the gap between the median (21 ms) and the max (777 ms). That's why we graph p95 and p99, and it's exactly the kind of outlier the "find the slowest trace" workflow below is for.</p></div>
+<p>To trip the error alert: <code>-e SCENARIO=errors</code> fires 20 requests/s for four minutes, half of them malformed JSON. The 5xx ratio panel crosses the red line, HighErrorRate goes Pending, then Firing after two minutes, and the webhook prints the notification.</p>
+<div class="callout warn"><p class="t">Observability found a real bug</p><p>Malformed JSON should be a 400. It's a 500: <code>{"message":"JSON parse error: Unrecognized token 'broken'…","statusCode":500}</code>. The culprit is <code>DefaultExceptionHandler</code>'s catch-all <code>@ExceptionHandler(Exception.class)</code>, which turns Spring's <code>HttpMessageNotReadableException</code> into a server error. A client sending garbage now pages you at night. The error scenario relies on this today; fixing it is the next exercise.</p></div>
+<div class="exercise"><p class="t">Make bad requests 4xx again</p><p>Add a handler so malformed JSON returns 400, prove it with a slice test, and predict what happens to the 5xx panel and HighErrorRate when you re-run the error scenario.</p>
+<details><summary>Hint</summary><p>Add a more specific <code>@ExceptionHandler(HttpMessageNotReadableException.class)</code>: Spring picks the closest match before the catch-all. Use the same <code>ApiError</code> record the other handlers return.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-java">@ExceptionHandler(HttpMessageNotReadableException.class)
+public ResponseEntity&lt;ApiError&gt; handleUnreadable(HttpMessageNotReadableException e,
+                                                 HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            "Malformed JSON request body",
+            HttpStatus.BAD_REQUEST.value(),
+            LocalDateTime.now());
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.BAD_REQUEST);
+}
+
+// CustomerControllerTest (@WebMvcTest with MockMvcTester)
+@Test
+void malformedJsonIsABadRequestNotAServerError() {
+    assertThat(mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{\"name\": broken"))
+            .hasStatus(HttpStatus.BAD_REQUEST);
+}</code></pre>
+<p>After the fix the error scenario only produces 4xx (403s and 400s), the 5xx ratio drops to about zero and HighErrorRate stays Normal, while "Responses by status" shows the 4xx. That's correct: alert on what hurts users (5xx, latency), keep 4xx on a dashboard, not a pager. It also means the error scenario needs a new way to cause 5xx, which is a good problem to have.</p></details></div>
+
+<h3>Chaos drill: Kafka goes away</h3>
+<p>The outbox's promise is "the API keeps working when Kafka doesn't". Let's prove it, and prove the alert notices. <code>observability/chaos/kafka-outage.sh</code> stops Kafka, registers a customer every 10 seconds while printing the backlog from Prometheus, starts Kafka again, and watches the drain:</p>
+<figure class="code"><figcaption>observability/chaos/kafka-outage.sh (core)</figcaption>
+<pre><code class="language-bash">echo "== T0: stopping Kafka"
+"${COMPOSE[@]}" stop kafka
+
+echo "== registering customers while Kafka is down (the API keeps answering 200: that's the outbox at work)"
+end=$((SECONDS + OUTAGE_SECONDS)); i=0
+while ((SECONDS &lt; end)); do
+  i=$((i + 1)); echo "register #$i -&gt; HTTP $(register "$i")"; backlog; sleep 10
+done
+
+echo "== T0+${OUTAGE_SECONDS}s: starting Kafka again"
+"${COMPOSE[@]}" start kafka
+
+echo "== watching the backlog drain"
+for _ in $(seq 1 9); do backlog; sleep 10; done</code></pre></figure>
+<p>Here's the real run. It used <code>docker pause</code> on the Kafka container instead of <code>stop</code> (that Kafka ran on tmpfs, where a stop would wipe its data) and read the gauges from the actuator instead of Prometheus. Same metrics, same story:</p>
+<figure class="code"><figcaption>Terminal (real)</figcaption>
+<pre><code class="language-bash">00:31:31 pausing kafka
+00:31:41 pending=0.0 oldest_age_s=0.0 failures=1.0
+00:31:52 pending=2.0 oldest_age_s=21.4 failures=3.0
+00:32:08 pending=3.0 oldest_age_s=43.5 failures=7.0
+00:32:31 pending=4.0 oldest_age_s=54.6 failures=10.0
+00:32:41 pending=5.0 oldest_age_s=65.6 failures=12.0
+00:32:53 pending=6.0 oldest_age_s=82.2 failures=14.0
+00:32:53 unpausing kafka
+00:33:02 pending=1.0 oldest_age_s=87.2 failures=14.0
+00:33:10 pending=1.0 oldest_age_s=97.2 failures=14.0
+00:33:28 pending=1.0 oldest_age_s=117.2 failures=14.0</code></pre></figure>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Chart of the real chaos drill before the fix: Kafka paused at 0 seconds and unpaused at 82 seconds. Outbox pending climbs from 0 to 6, then drops to 1 after recovery. The oldest row's age climbs past the 60-second alert threshold at about 67 seconds and keeps climbing to 117 seconds after recovery, because one row was parked.">
+  <defs>
+    <marker id="g21g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <line class="ln" x1="70" y1="250" x2="740" y2="250" marker-end="url(#g21g)"/>
+  <line class="ln" x1="70" y1="250" x2="70" y2="20" marker-end="url(#g21g)"/>
+  <text class="sm" x="740" y="270" text-anchor="end">seconds since Kafka was paused</text>
+  <text class="sm" x="70" y="270" text-anchor="middle">0</text>
+  <text class="sm" x="230" y="270" text-anchor="middle">40</text>
+  <text class="sm" x="390" y="270" text-anchor="middle">80</text>
+  <text class="sm" x="550" y="270" text-anchor="middle">120</text>
+  <text class="sm" x="62" y="254" text-anchor="end">0</text>
+  <text class="sm" x="62" y="194" text-anchor="end">30 s</text>
+  <text class="sm" x="62" y="134" text-anchor="end">60 s</text>
+  <text class="sm" x="62" y="74" text-anchor="end">90 s</text>
+  <line class="ln dash" x1="70" y1="130" x2="720" y2="130"/>
+  <text class="lbl acc" x="720" y="124" text-anchor="end">OutboxBacklog threshold: oldest age 60 s</text>
+  <rect class="box sky" x="70" y="30" width="328" height="220" rx="0" opacity="0.5"/>
+  <text class="sm" x="80" y="46">Kafka paused (82 s)</text>
+  <polyline points="110,250 152,207 216,163 308,141 348,119 398,86 434,76 466,56 538,16" fill="none" stroke="#ff7a1a" stroke-width="2.4"/>
+  <text class="lbl acc" x="470" y="40">oldest age (s)</text>
+  <polyline points="110,250 152,226 216,214 308,202 348,190 398,178 434,238 466,238 538,238" fill="none" stroke="currentColor" stroke-width="2"/>
+  <text class="lbl" x="440" y="230">pending (×12 px per row)</text>
+  <text class="sm" x="560" y="200">1 row left: parked at</text>
+  <text class="sm" x="560" y="216">max-attempts = 10</text>
+</svg>
+<figcaption>The drill, plotted from the real numbers above, against the relay as it was then. Every registration got HTTP 200 during the outage: the outbox did its job. The backlog crossed the alert threshold. Then five of six rows drained in seconds, and one didn't: its age kept climbing.</figcaption>
+</figure>
+<p>The database told the story:</p>
+<figure class="code"><figcaption>psql (real, then)</figcaption>
+<pre><code class="language-sql"> event_type          | attempts | created_at                    | published_at
+---------------------+----------+-------------------------------+-------------------------------
+ CUSTOMER_REGISTERED |       10 | 2026-12-14 05:31:31.302789+00 |
+ CUSTOMER_REGISTERED |        4 | 2026-12-14 05:31:42.203129+00 | 2026-12-14 05:32:55.011803+00</code></pre></figure>
+<p>Back then the relay stopped at the first failure to keep per-key ordering, so only the oldest row's <code>attempts</code> grew. With a 5-second send timeout and a 500 ms poll it reached <code>max-attempts=10</code> in about a minute, and from then on the claim query skipped it forever (<code>WHERE attempts &lt; ?</code>). It had been designed that way on purpose ("left for a human to inspect"), and OutboxBacklog was the human's pager: it kept firing because the parked row's age kept growing. The fix during the incident was a hand-written <code>UPDATE outbox_event SET attempts = 0 WHERE published_at IS NULL AND attempts &gt;= 10</code>, and seven seconds later pending was back to 0.</p>
+<p>But think about what that means for a real user: an 80-second Kafka blip, not even a proper outage, and their welcome email would never have arrived without someone running SQL by hand. That breaks the one promise the outbox exists to keep.</p>
+
+<h3>We found it, so we fixed it: retry by time, never give up</h3>
+<p>This is my favourite kind of bug: the code did exactly what it was designed to do, and the design was wrong. "Give up after N attempts" counts the wrong thing. Ten attempts is ten seconds of outage when attempts come every second, and ten days when they come once a day. What we care about is time, and the answer to "how long should we keep trying to tell the notification service someone signed up?" is "until it works". (In this course's build order, <a href="17-kafka-outbox.html">Chapter 17</a> already built the fixed relay; this is the story of why it looks the way it does.)</p>
+<figure class="code"><figcaption>backend/src/main/resources/db/migration/V7__Add_Outbox_Backoff.sql</figcaption>
+<pre><code class="language-sql">-- Retry with backoff instead of "give up after N attempts" (Chapter 16 found the bug:
+-- a Kafka outage of ~80s pushed the oldest row past max-attempts and parked it forever).
+--
+-- next_attempt_at: the relay only claims a row once this moment has passed. After a
+-- failed send OutboxRelay pushes it into the future with capped exponential backoff,
+-- so a row is retried less and less often during a long outage, but never abandoned.
+-- New rows are due immediately (now() = the inserting transaction's start time).
+ALTER TABLE outbox_event
+    ADD COLUMN next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
+-- The claim query only takes the OLDEST unpublished row of each aggregate (a NOT EXISTS
+-- on earlier unpublished rows of the same aggregate_id, see OutboxRepository). This
+-- partial index makes that "is there an earlier one?" probe an index lookup.
+-- The V3 index on (created_at) WHERE published_at IS NULL stays as it is.
+CREATE INDEX outbox_event_unpublished_aggregate_idx
+    ON outbox_event (aggregate_id, created_at)
+    WHERE published_at IS NULL;</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/RetryBackoff.java</figcaption>
+<pre><code class="language-java">/**
+ * Capped exponential backoff with jitter: how long the relay waits before it retries a row
+ * whose send just failed for the {@code failures}-th time.
+ * &lt;pre&gt;
+ *   base  = min(max, initial * 2^(failures - 1))     0.5s, 1s, 2s, 4s ... 32s, 60s, 60s ...
+ *   delay = base * (0.5 + random / 2)                "equal jitter": between base/2 and base
+ * &lt;/pre&gt;
+ * Why each part:
+ * &lt;ul&gt;
+ *   &lt;li&gt;&lt;b&gt;exponential&lt;/b&gt;: a blip is retried almost at once, a real outage is not hammered
+ *       every 500ms for an hour;&lt;/li&gt;
+ *   &lt;li&gt;&lt;b&gt;capped&lt;/b&gt;: without a cap, failure 20 would wait ~3 days. With it, a row is still
+ *       tried about once a minute, so recovery is noticed within {@code max};&lt;/li&gt;
+ *   &lt;li&gt;&lt;b&gt;jitter&lt;/b&gt;: rows that failed together would otherwise all retry in the same instant
+ *       (a "thundering herd"), the moment the broker comes back.&lt;/li&gt;
+ * &lt;/ul&gt;
+ * A pure function (the random number is a parameter), so it is trivial to unit test.
+ */
+record RetryBackoff(Duration initial, Duration max) {
+
+    static RetryBackoff from(OutboxProperties.Relay relay) {
+        return new RetryBackoff(relay.initialBackoff(), relay.maxBackoff());
+    }
+
+    Duration delayAfter(int failures) {
+        return delayAfter(failures, ThreadLocalRandom.current().nextDouble());
+    }
+
+    /** @param random a number in [0, 1) */
+    Duration delayAfter(int failures, double random) {
+        // min(..., 30): no point computing 2^1000 after a week-long outage, the cap wins anyway
+        double base = Math.min(max.toMillis(),
+                initial.toMillis() * Math.pow(2, Math.min(Math.max(failures - 1, 0), 30)));
+        return Duration.ofMillis(Math.round(base * (0.5 + random / 2)));
+    }
+}</code></pre></figure>
+<ul>
+<li><strong>Backoff instead of a limit.</strong> A failed row gets a <code>next_attempt_at</code> of now + ~0.5 s, then ~1 s, 2 s, 4 s … capped at 60 s, with jitter. No max-attempts. During a long outage each waiting row is tried about once a minute; it's never skipped.</li>
+<li><strong>Ordering moved into the claim query.</strong> "Stop at the first failure" used to keep customer 7's UPDATED behind their REGISTERED. With rows sitting in backoff that's not enough (the waiting row isn't even in the batch), so the query only claims the oldest unpublished row of each customer, via a <code>NOT EXISTS</code>. That also holds with several relay instances.</li>
+<li><strong>A gauge for it.</strong> <code>outbox.retrying</code> counts rows in backoff, next to pending and oldest age.</li>
+<li><strong>The alert now resolves on its own.</strong> Same PromQL, new meaning: after recovery, rows that never failed go at once, rows in backoff go when their wait runs out, at most one <code>max-backoff</code> (60 s) later. If it keeps firing while Kafka is healthy, one row is failing for its own reasons: it's retried every minute, the error log names its event id, and only that customer's later events wait behind it. Stuck and loud beats skipped and silent.</li>
+</ul>
+<div class="checkpoint"><p class="t">Checkpoint: the long outage, as a test (real output)</p><p>The live drill wasn't re-run after the fix; it was turned into tests instead, so it can never regress. <code>OutboxRelayTest.longOutageNeverParksTheRowAndBackoffIsCapped</code> fails the send 15 times (the old relay gave up at 10), then lets it succeed, and checks the waits grew but never passed 60 s. <code>OutboxRelayPostgresTest</code> does the same against real Postgres, with two customers, and checks the per-customer order survives.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java</figcaption>
+<pre><code class="language-java">    @Test
+    void longOutageNeverParksTheRowAndBackoffIsCapped() {
+        int outageRuns = 15;   // more than the old max-attempts of 10
+        when(kafkaTemplate.send(TOPIC, "1", first.payload()))
+                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
+
+        ArgumentCaptor&lt;Duration&gt; delays = ArgumentCaptor.forClass(Duration.class);
+        for (int failedSoFar = 0; failedSoFar &lt; outageRuns; failedSoFar++) {
+            when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(withAttempts(first, failedSoFar)));
+            underTest.relay();
+        }
+        verify(outboxRepository, times(outageRuns)).scheduleRetry(eq(first.id()), delays.capture());
+
+        // Kafka is back
+        when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(ack(first));
+        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(withAttempts(first, outageRuns)));
+        underTest.relay();
+
+        verify(outboxRepository).markPublished(first.id());
+        assertThat(meterRegistry.get("outbox.publish.failures").counter().count()).isEqualTo(outageRuns);
+        assertThat(meterRegistry.get("outbox.published").counter().count()).isEqualTo(1.0);
+        // the waits grew (failure 1 waits at most 0.5s, failure 8 at least 30s)...
+        assertThat(delays.getAllValues().getFirst()).isLessThanOrEqualTo(Duration.ofMillis(500));
+        assertThat(delays.getAllValues().get(7)).isGreaterThanOrEqualTo(Duration.ofSeconds(30));
+        // ...but never past max-backoff, so recovery is noticed within a minute
+        assertThat(delays.getAllValues()).allSatisfy(d -&gt; assertThat(d).isLessThanOrEqualTo(Duration.ofSeconds(60)));
+    }</code></pre></figure>
+<figure class="code"><figcaption>Terminal: cd backend &amp;&amp; mvn -B -ntp test -Dtest='OutboxRelay*Test,RetryBackoffTest' (trimmed)</figcaption>
+<pre><code class="language-bash">ERROR com.amigoscode.outbox.OutboxRelay -- Failed to relay outbox event 4de5ec7e-… (CUSTOMER_REGISTERED) to Kafka, attempt 11, will retry in 33 ms
+ERROR com.amigoscode.outbox.OutboxRelay -- Failed to relay outbox event 4de5ec7e-… (CUSTOMER_REGISTERED) to Kafka, attempt 12, will retry in 39 ms
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.002 s -- in com.amigoscode.outbox.RetryBackoffTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.814 s -- in com.amigoscode.outbox.OutboxRelayTest
+[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 6.220 s -- in com.amigoscode.outbox.OutboxRelayPostgresTest</code></pre></figure>
+<p>(The Postgres test shrinks the backoff to 10–50 ms, so twelve failures take seconds instead of minutes. Attempts 11 and 12: past the old limit, still going.)</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><kbd>Space</kbd><kbd>-</kbd> for a horizontal split, <code>:term</code> in the lower half to run <code>./observability/chaos/kafka-outage.sh</code> while <code>OutboxRelay.java</code> stays open above</li>
+<li>In <code>OutboxRelay</code>, <kbd>g</kbd><kbd>d</kbd> on <code>lockUnpublishedBatch</code> shows the <code>next_attempt_at</code> and <code>NOT EXISTS</code> clauses; <kbd>Ctrl</kbd>+<kbd>o</kbd> to jump back</li>
+<li>Cursor inside <code>longOutageNeverParksTheRowAndBackoffIsCapped</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd>; <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the "attempt 12, will retry" lines</li>
+<li>With the <code>lang.sql</code> extra, <kbd>Space</kbd><kbd>D</kbd> opens the DB UI: during a drill, <code>SELECT attempts, next_attempt_at FROM outbox_event WHERE published_at IS NULL</code> shows the backoff growing</li>
+</ul></div>
+
+<h3>Poison pill: fire the dead-letter alert</h3>
+<figure class="code"><figcaption>observability/chaos/poison-pill.sh (core)</figcaption>
+<pre><code class="language-bash">for i in $(seq 1 "$COUNT"); do
+  # key:value, the value is deliberately NOT valid JSON
+  echo "poison-$i:{\"eventId\": not-json-at-all $i"
+done | docker exec -i "$KAFKA_CONTAINER" /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:9092 --topic "$TOPIC" \
+  --property parse.key=true --property key.separator=:
+
+echo "Sent $COUNT poison pill(s) to $TOPIC."</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real; KAFKA_CONTAINER points at the Kafka container)</figcaption>
+<pre><code class="language-bash">$ KAFKA_CONTAINER=fsp-obs-kafka COUNT=2 ./observability/chaos/poison-pill.sh
+Sent 2 poison pill(s) to customer.events.
+# notification-service log (trimmed)
+WARN  [7bfe5391ef224f36e9c0c0f1afd8f2f2-36cbb56e4c52ac85] KafkaConfig : Delivery attempt 1 failed for key=poison-1 offset=394: Unrecognized token 'not': was expecting (JSON String, Number, Array, Object or token 'null', ...
+ERROR [7bfe5391ef224f36e9c0c0f1afd8f2f2-36cbb56e4c52ac85] KafkaConfig : Sending record key=poison-1 offset=394 to customer.events.DLT because: Unrecognized token 'not': ...
+# actuator
+notifications.dlt 2.0
+# the DLT record's headers say why (trimmed)
+kafka_dlt-exception-fqcn:org.springframework.kafka.support.serializer.DeserializationException,
+kafka_dlt-exception-message:failed to deserialize, kafka_dlt-original-topic:customer.events, ...</code></pre></figure>
+<p>No retries (a <code>DeserializationException</code> is non-retryable, Chapter 18), straight to the DLT, counter +1. In Grafana the "Dead-lettered" stat turns red and DeadLetterMessages fires on its next evaluation (<code>for: 0s</code>). In Loki, <code>{service_name="notification-service"} |= "customer.events.DLT"</code> shows the reason, and the line's trace id leads to the consumer span marked as an error.</p>
+<div class="quiz" data-answer="b">
+<p class="q">With the fixed relay, Kafka is down for ten minutes while three different customers sign up. What do you see?</p>
+<div class="opts">
+<button data-k="a" type="button">The first row reaches max-attempts and is parked; the other two are published when Kafka returns</button>
+<button data-k="b" type="button"><code>outbox_retrying</code> climbs to 3, OutboxBacklog fires, and within about a minute of Kafka returning all three are published and the alert resolves</button>
+<button data-k="c" type="button">All three are published the instant Kafka returns, because the relay polls every 500 ms</button>
+</div>
+<p class="explain">There's no max-attempts any more, so (a) is the old bug. Each row fails, backs off and settles at a retry roughly every 30–60 s; they're different customers, so none blocks the others. When Kafka is back each goes on its next due attempt, which is why it isn't instant: you trade up to one max-backoff of recovery time for not hammering a broken broker.</p>
+</div>
+
+<h3>Find the slowest request and its trace</h3>
+<ol>
+<li>On the dashboard, the latency panel shows a p99 spike. If exemplars are enabled, hover the spike: each little diamond is a real request with its trace id. Click one.</li>
+<li>Or go the other way: Tempo → TraceQL <code>{ resource.service.namespace = "full-stack-professional" &amp;&amp; duration &gt; 500ms }</code>, sort by duration.</li>
+<li>Read the waterfall top to bottom: which span is wide? The HTTP span with nothing under it means the time went somewhere uninstrumented (add an Observation there). A wide gap before <code>outbox relay</code> is outbox latency. A wide <code>process CUSTOMER_REGISTERED</code> means look at its logs via "Logs for this span".</li>
+</ol>
+<p>In the k6 run the slowest request took 777 ms against a 21 ms median: precisely the outlier this workflow is for. (The Tempo view itself couldn't be captured here; these are the clicks you'd make.)</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>OpenTelemetry was born in 2019 from a merger of two competing projects, OpenTracing and OpenCensus (the latter grew out of Google's internal Census library). Rather than fight a standards war, the two communities agreed to combine into one CNCF project.</p></div>
+
+<h2 id="mission">Mission</h2>
+<div class="mission"><p class="t">An SLO burn-rate alert</p>
+<p>Define an SLO: "99% of amigoscode-api requests succeed (non-5xx) over 30 days", an error budget of 1%. Write a Grafana alert that fires when you're burning the budget 14.4 times faster than allowed, measured over both 1 hour and 5 minutes (the classic fast-burn alert: at that pace a 30-day budget is gone in about two days). Provision it in <code>alert-rules.yaml</code>, then create it once by hand in the UI too and compare with Grafana's Export.</p>
+<details><summary>Hint</summary><p>Burn rate = observed error ratio / allowed error ratio (0.01). Two queries, one with <code>[1h]</code> and one with <code>[5m]</code>, and a math expression that requires both above 14.4. The long window stops it firing on a blip; the short window makes it resolve quickly once the problem is fixed.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">      - uid: fsp-slo-fast-burn
+        title: SloFastBurn
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 3600, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: &gt;-
+                (sum(rate(http_server_requests_seconds_count{service_name="amigoscode-api", status=~"5..", uri!~"/actuator.*"}[1h]))
+                 / sum(rate(http_server_requests_seconds_count{service_name="amigoscode-api", uri!~"/actuator.*"}[1h]))) / 0.01
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: B
+              instant: true
+              expr: &gt;-
+                (sum(rate(http_server_requests_seconds_count{service_name="amigoscode-api", status=~"5..", uri!~"/actuator.*"}[5m]))
+                 / sum(rate(http_server_requests_seconds_count{service_name="amigoscode-api", uri!~"/actuator.*"}[5m]))) / 0.01
+          - refId: C
+            datasourceUid: __expr__
+            model: { refId: C, type: math, expression: "$A &gt; 14.4 &amp;&amp; $B &gt; 14.4" }
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels: { severity: critical, team: backend, slo: api-availability }
+        annotations:
+          summary: "amigoscode-api is burning its 30-day error budget 14.4x too fast"</code></pre>
+<p>Why 14.4? Burning at 14.4× for one hour spends 14.4 / 720 = 2% of a 30-day budget. That's the "page someone now" level in Google's SRE workbook, which pairs it with a slower companion (6× over 6 hours, also a page) and a 1× over 3 days rule that opens a ticket instead. Run the k6 error scenario on an otherwise quiet stack: with the malformed-JSON bug still in, about half the requests are 5xx, a burn rate around 50, so both windows cross 14.4 and the alert fires once the 2-minute pending period has passed.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+<div class="tiles">
+<div class="tile"><b>3</b><span>signals over OTLP</span></div>
+<div class="tile"><b>28</b><span>dashboard panels</span></div>
+<div class="tile"><b>4</b><span>alert rules as code</span></div>
+<div class="tile"><b>2</b><span>real bugs found by breaking things</span></div>
+</div>
+<p>Both services now export metrics, logs and traces through one switch. One trace follows a registration from the HTTP request through the outbox table, Kafka and the notification service, because we carried the traceparent across the one hop no library could. You built a panel, an alert, a contact point and a policy by hand, and have the same as code under <code>observability/</code>. You can ask Prometheus, Loki and Tempo real questions. And you broke the system three ways and watched it tell you, which turned up malformed JSON returning 500 (the exercise) and outbox rows parked forever after an outage (fixed: backoff by time, never give up, guarded by tests).</p>
+<p>Honest summary of what ran: tests, OTLP export, trace propagation, k6 and both drills ran for real; the Grafana stack (dashboards, alert firing, the Tempo waterfall, Loki label names) is configured and parsed but wasn't seen live because Docker's disk was full. When you run it on your machine, the checkpoints above tell you exactly what to expect.</p>
+<p>Everything here is the development setup. In production you'd run the collector, Loki, Tempo and Prometheus (or Mimir) as separate, persistent, replicated services, or use a hosted backend, sample traces, set retention, and lock Grafana down. The instrumentation in the apps stays exactly the same. Next, <a href="22-ai-assistant.html">Chapter 22</a> gives the system a brain: an AI assistant built on pgvector and Claude. You'll want these dashboards when you start measuring its latency and cost per request.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

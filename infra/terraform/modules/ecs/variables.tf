@@ -50,9 +50,14 @@ variable "services" {
       health_path    : HTTP health check path
       cpu / memory   : Fargate size (256/512 = 0.25 vCPU / 0.5 GB ...)
       desired_count  : number of tasks
-      task_role_arn  : IAM role the application runs as
+      task_role_arn  : IAM role the application runs as (null = no task role:
+                       the app makes no AWS calls itself)
       environment    : plain env vars
       secrets        : env var => Secrets Manager ARN (optionally ARN:json-key::)
+      internal_ports : extra container ports, NOT routed by the ALB (e.g. gRPC)
+      discoverable   : register in Cloud Map as <key>.<name>.internal
+      health_check_grace_period_seconds : how long ECS ignores failing ALB
+                       health checks after a task starts
   EOT
   type = map(object({
     repository    = string
@@ -64,9 +69,13 @@ variable "services" {
     cpu           = optional(number, 512)
     memory        = optional(number, 1024)
     desired_count = optional(number, 1)
-    task_role_arn = string
+    task_role_arn = optional(string)
     environment   = optional(map(string), {})
     secrets       = optional(map(string), {})
+
+    internal_ports                    = optional(list(number), [])
+    discoverable                      = optional(bool, false)
+    health_check_grace_period_seconds = optional(number, 120)
   }))
 }
 
@@ -86,4 +95,10 @@ variable "tags" {
   description = "Extra tags."
   type        = map(string)
   default     = {}
+}
+
+variable "alb_idle_timeout" {
+  description = "ALB idle timeout in seconds. null = provider/AWS default (60). Raise it for streams that may stay silent longer."
+  type        = number
+  default     = null
 }

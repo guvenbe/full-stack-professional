@@ -51,3 +51,22 @@ variable "enable_frontend" {
   type        = bool
   default     = true
 }
+
+# ---- Optional services (off by default: the default plan is unchanged) ------
+variable "enable_assistant" {
+  description = "Deploy assistant-service (database \"assistant\" + pgvector, ECS service, Anthropic key secret). E.g. TF_VAR_enable_assistant=true."
+  type        = bool
+  default     = false
+}
+
+variable "enable_pgvector_extension" {
+  description = "With enable_assistant: CREATE EXTENSION vector via Terraform. Set false if the Postgres server has no pgvector."
+  type        = bool
+  default     = true
+}
+
+variable "enable_realtime" {
+  description = "Deploy event-gateway + event-analytics (Rust). E.g. TF_VAR_enable_realtime=true."
+  type        = bool
+  default     = false
+}

@@ -17,3 +17,8 @@ output "jdbc_urls" {
   description = "service => plain JDBC URL (password comes from the secret)"
   value       = { for k, v in var.services : k => "jdbc:postgresql://${var.db_host}:${var.db_port}/${v.database}" }
 }
+
+output "extensions" {
+  description = "\"service/extension\" => database it was created in"
+  value       = { for k, e in postgresql_extension.this : k => e.database }
+}

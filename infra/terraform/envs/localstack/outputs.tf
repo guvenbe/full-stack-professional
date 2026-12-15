@@ -88,3 +88,18 @@ output "frontend_website_endpoint" {
   description = "S3 website endpoint."
   value       = module.stack.frontend_website_endpoint
 }
+
+output "anthropic_api_key_secret_name" {
+  description = "Set the real key with put-secret-value (null unless enable_assistant)."
+  value       = module.stack.anthropic_api_key_secret_name
+}
+
+output "db_extensions" {
+  description = "Postgres extensions created by Terraform."
+  value       = module.stack.db_extensions
+}
+
+output "service_discovery_namespace" {
+  description = "Cloud Map namespace (null unless enable_realtime)."
+  value       = module.stack.service_discovery_namespace
+}

@@ -1,0 +1,1264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 12: Containers and ECS · Full Stack Greenfield</title>
+<meta name="claude:search" content="Package the API as a container image with Jib (layers, reproducible builds, base image choices like eclipse-temurin, JRE and distroless), run API and Postgres together with Docker Compose and health checks, then describe the AWS side in Terraform: ECR repositories, an ECS Fargate cluster, task definitions with secrets injected from Secrets Manager, a service behind an Application Load Balancer with path routing, CloudWatch log groups, and least-privilege IAM task and execution roles. Push the image to LocalStack ECR, run smoke.sh, and learn why ECS tasks could not start on a machine with a full Docker disk.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 12</p>
+    <h1>Containers and ECS: ship the API as an image</h1>
+    <p class="lede">We turn the API into a reproducible container image without writing a Dockerfile, run it next to Postgres with Compose, and then describe where it runs in the cloud: a registry, a Fargate cluster, a load balancer, logs, and two IAM roles that each do exactly one job.</p>
+    <div class="meta"><span>~2 h</span><span>Jib 3.5</span><span>Docker Compose</span><span>ECR · ECS Fargate · ALB</span><span>IAM</span><span>LocalStack</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A container image built by Jib as a stack of layers. At the bottom, base layers from eclipse-temurin:25 (Ubuntu and the JDK, about 149 MB compressed). Above them Jib's own layers ordered by how often they change: dependencies 126.6 MB, resources 5 kB, classes 47 kB, and JVM argument files 2 kB. A code change only rebuilds and pushes the small top layers, highlighted.">
+      <defs>
+        <marker id="g12h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="40" y="250" width="300" height="56" rx="10" fill="rgb(255 255 255 / .25)"/>
+        <rect x="40" y="186" width="300" height="56" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="40" y="140" width="300" height="38" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="40" y="94" width="300" height="38" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="40" y="48" width="300" height="38" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <path d="M452 70V250" stroke="#ff7a1a" stroke-width="2.4" marker-start="url(#g12h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,Inter,sans-serif">
+        <text x="190" y="274" font-size="14" font-weight="600" text-anchor="middle">eclipse-temurin:25 base</text>
+        <text x="190" y="294" font-size="12" text-anchor="middle">Ubuntu + JDK 25.0.5 · ~149 MB</text>
+        <text x="190" y="210" font-size="14" font-weight="600" text-anchor="middle">dependencies</text>
+        <text x="190" y="230" font-size="12" text-anchor="middle">202 jars · 126.6 MB</text>
+        <text x="190" y="164" font-size="13" text-anchor="middle">resources · 5 kB</text>
+        <text x="190" y="118" font-size="13" font-weight="600" text-anchor="middle">classes · 47 kB</text>
+        <text x="190" y="72" font-size="13" text-anchor="middle">jvm arg files · 2 kB</text>
+        <text x="350" y="112" font-size="12">← a commit</text>
+        <text x="350" y="128" font-size="12">changes this</text>
+        <text x="462" y="80" font-size="12">often</text>
+        <text x="462" y="244" font-size="12">rarely</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: one artefact, many places to run it</h2>
+<p>Right now the API runs as <code>mvn spring-boot:run</code> on your machine, and in Chapter 8 we pointed that same process at RDS. That works for you. It doesn't work for a server, a colleague's laptop, CI, or AWS, because each of them would need the right JDK, the right environment, and a way to start and restart the process. "It works on my machine" is the oldest bug in the industry.</p>
+<p>A <strong>container image</strong> fixes that by shipping the process together with everything it needs to run: a minimal OS userland, the JDK, our dependencies and our classes, plus metadata saying how to start it. The same image (identified by a hash) runs in Docker Compose on your laptop, in Testcontainers in CI, and on <strong>ECS Fargate</strong> on AWS. The only thing that changes between those places is configuration, passed as environment variables. That's the "one artefact, many environments" principle (factor III of the Twelve-Factor App, if you like names).</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 380" role="img" aria-label="Where this chapter sits in the final architecture. Highlighted: ECR repository for the api image, the ECS Fargate cluster with the api service and task, the Application Load Balancer in the public subnets with a path rule to the api target group, CloudWatch log group, and the IAM task and execution roles. Already built in earlier chapters: VPC and security groups (Ch 8), RDS (Ch 8), Secrets Manager JWT secret (Ch 9), S3 bucket (Ch 10). Later: notification service (Ch 18).">
+  <defs>
+    <marker id="g12d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g12d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="620" height="340" rx="16"/>
+  <text class="ttl" x="40" y="46">VPC (Ch 8)</text>
+  <rect class="box" x="40" y="62" width="250" height="130" rx="10"/>
+  <text class="lbl" x="56" y="84">public subnets</text>
+  <rect class="box hl" x="60" y="98" width="210" height="76" rx="8"/>
+  <text class="ttl" x="165" y="126" text-anchor="middle">ALB :80</text>
+  <text class="sm" x="165" y="146" text-anchor="middle">/api/v1/customers*, /api/v1/auth*</text>
+  <text class="sm" x="165" y="162" text-anchor="middle">everything else → 404</text>
+  <rect class="box" x="320" y="62" width="300" height="280" rx="10"/>
+  <text class="lbl" x="336" y="84">private subnets</text>
+  <rect class="box hl" x="340" y="98" width="260" height="96" rx="8"/>
+  <text class="ttl" x="470" y="124" text-anchor="middle">ECS Fargate: service "api"</text>
+  <text class="sm" x="470" y="146" text-anchor="middle">task: amigoscode-api :8080</text>
+  <text class="sm" x="470" y="164" text-anchor="middle">task role · logs to /ecs/fsp-localstack/api</text>
+  <text class="sm" x="470" y="182" text-anchor="middle">(lab: public subnets + public IP, no NAT)</text>
+  <rect class="box sky" x="340" y="250" width="260" height="76" rx="8"/>
+  <text class="ttl" x="470" y="280" text-anchor="middle">RDS Postgres 18 (Ch 8)</text>
+  <text class="sm" x="470" y="300" text-anchor="middle">master user, for now (Ch 18)</text>
+  <path class="ln acc" d="M270 136H336" marker-end="url(#g12d1-b)"/>
+  <path class="ln" d="M470 194V246" marker-end="url(#g12d1-a)"/><text class="sm" x="478" y="226">5432</text>
+  <rect class="box hl" x="670" y="20" width="210" height="64" rx="10"/><text class="ttl" x="775" y="46" text-anchor="middle">ECR</text><text class="sm" x="775" y="66" text-anchor="middle">amigoscode/amigoscode-api</text>
+  <rect class="box hl" x="670" y="100" width="210" height="64" rx="10"/><text class="ttl" x="775" y="126" text-anchor="middle">IAM roles</text><text class="sm" x="775" y="146" text-anchor="middle">execution + api task</text>
+  <rect class="box hl" x="670" y="180" width="210" height="50" rx="10"/><text class="ttl" x="775" y="210" text-anchor="middle">CloudWatch Logs</text>
+  <rect class="box sky" x="670" y="246" width="210" height="50" rx="10"/><text class="lbl" x="775" y="276" text-anchor="middle">Secrets Manager (Ch 8, 9)</text>
+  <rect class="box sky" x="670" y="310" width="210" height="50" rx="10"/><text class="lbl" x="775" y="340" text-anchor="middle">S3 bucket (Ch 10)</text>
+  <path class="ln dash" d="M666 52C630 60 620 90 604 110" marker-end="url(#g12d1-a)"/><text class="sm" x="640" y="104">pull</text>
+</svg>
+<figcaption>Orange: what this chapter adds. Blue: built earlier and now consumed by the task.</figcaption>
+</figure>
+
+<h3>Decisions</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Question</th><th>Options</th><th>We pick</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>How to build the image</td><td>Dockerfile (+ layered jar), Cloud Native Buildpacks (<code>spring-boot:build-image</code>), Jib</td><td>Jib</td><td>No Dockerfile to maintain, no Docker daemon needed (it can push straight to a registry), sensible layers by default, reproducible output, multi-arch from the pom. Buildpacks are a fine choice too; they need a daemon and produce bigger images.</td></tr>
+<tr><td>Where it runs on AWS</td><td>Elastic Beanstalk, EC2 + Docker, EKS (Kubernetes), ECS on EC2, ECS on Fargate, App Runner</td><td>ECS Fargate</td><td>No servers to patch, a task is "one container group with its own IP", integrates natively with ALB, IAM, Secrets Manager and CloudWatch. Kubernetes is more powerful and much more to operate; for two Spring Boot services it's not worth it.</td></tr>
+<tr><td>How traffic gets in</td><td>One load balancer per service, API Gateway, one ALB with path rules</td><td>One ALB, path rules</td><td>One origin for both APIs later (no CORS between them), one DNS name, cheaper. Path rules are evaluated by priority.</td></tr>
+</tbody></table></div>
+
+<h2 id="container-theory">Containers in ten minutes</h2>
+<div class="callout theory"><p class="t">Theory: what an image really is</p><p>An image is not a VM disk. It's three kinds of files: a list of <strong>layers</strong> (each a tarball of files added or changed), a <strong>config</strong> (environment variables, entrypoint, user, architecture), and a <strong>manifest</strong> tying them together by their SHA-256 digests. Everything is <strong>content-addressed</strong>: a layer's name is the hash of its bytes, so two images that share a base layer share the bytes on disk and over the network. At runtime the container engine stacks the layers with a union filesystem (overlayfs) and adds a thin writable layer on top. A <strong>container</strong> is then just a normal Linux process with its own view of the filesystem, network and process table (namespaces) and resource limits (cgroups). No guest kernel, which is why it starts in milliseconds.</p></div>
+<p>Two practical consequences:</p>
+<ul>
+  <li><strong>Layer order is a caching strategy.</strong> When a layer changes, every layer above it must be rebuilt and re-pushed. So you put things that rarely change (OS, JDK, dependencies) at the bottom and things that change every commit (your classes) at the top.</li>
+  <li><strong>Tags lie, digests don't.</strong> <code>amigoscode/amigoscode-api:latest</code> is a movable pointer; <code>@sha256:...</code> is the exact bytes. Production deployments should pin digests or unique tags, which is why our ECR repo is <code>MUTABLE</code> only because we're in a lab.</li>
+</ul>
+
+<h3>Why Jib, concretely</h3>
+<p>A classic Dockerfile for Spring Boot copies one fat jar: 130 MB of dependencies and 47 kB of your code in one layer. Change one line, push 130 MB. Jib doesn't build a fat jar at all. It reads Maven's model and puts the pieces into separate layers. I built the image for this chapter with <code>jib:buildTar</code> and opened it up; here are the real layers, bottom to top:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>Contents</th><th>Size (compressed)</th><th>Changes when</th></tr></thead>
+<tbody>
+<tr><td>base (6 layers)</td><td><code>eclipse-temurin:25</code>: Ubuntu userland, CA certificates, the JDK (<code>JAVA_VERSION=jdk-25.0.5.1+2</code>)</td><td>~149 MB</td><td>you bump the base image</td></tr>
+<tr><td>dependencies</td><td><code>/app/libs/*.jar</code>, 202 jars</td><td>126.6 MB</td><td>you change the pom</td></tr>
+<tr><td>resources</td><td><code>/app/resources</code> (application.yml, migrations)</td><td>4,951 bytes</td><td>config or SQL changes</td></tr>
+<tr><td>classes</td><td><code>/app/classes</code>, 55 class files</td><td>46,663 bytes</td><td>every commit</td></tr>
+<tr><td>jvm arg files</td><td><code>jib-classpath-file</code>, <code>jib-main-class-file</code></td><td>1,916 bytes</td><td>rarely</td></tr>
+</tbody></table></div>
+<p>(Measured on the repo's final backend; at this point in the course you have fewer dependencies, since Kafka and OpenTelemetry haven't arrived yet.) A typical commit re-pushes 47 kB. The entrypoint Jib generated is <code>java -cp @/app/jib-classpath-file com.amigoscode.Main</code>: a plain classpath launch, no Spring Boot launcher, no unpacking at startup.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>Look at a Jib image's metadata and it claims it was created on <code>1970-01-01T00:00:00Z</code>, and every file inside is dated at the Unix epoch. That's deliberate: real timestamps would make every build produce different bytes. I built the image twice in a row and got identical layer digests and an identical config hash. Same inputs, same image, which means caches hit and a digest really identifies the code.</p></div>
+
+<h3>Choosing a base image</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Base</th><th>What's in it</th><th>Trade-off</th></tr></thead>
+<tbody>
+<tr><td><code>eclipse-temurin:25</code> (ours)</td><td>Ubuntu + full JDK (javac, jcmd, jfr...)</td><td>Biggest of the three, but you can <code>jcmd</code> a thread dump or record a JFR inside a live container. Has <code>bash</code>, no <code>curl</code>.</td></tr>
+<tr><td><code>eclipse-temurin:25-jre</code></td><td>Ubuntu + JRE only</td><td>Smaller and less attack surface; lose the diagnostic tools.</td></tr>
+<tr><td>distroless Java (Google)</td><td>A JRE and almost nothing else: no shell, no package manager, runs as non-root by default</td><td>Smallest attack surface. But no shell means no <code>docker exec ... bash</code> and no shell-based health checks.</td></tr>
+</tbody></table></div>
+<p>We keep <code>eclipse-temurin:25</code>, and you'll see in a minute that the "has bash but no curl" detail shapes how our health checks are written. One more thing the image config told me: there's no <code>User</code> set, so the app runs as root inside the container. On Fargate the blast radius is one task, but it's still worth fixing; that's in the senior's note further down.</p>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Read the Jib configuration in <code>backend/pom.xml</code>, build the image into your local Docker, and understand multi-arch.</li>
+  <li>Grow <code>docker-compose.yml</code> from "just Postgres" (Chapter 6) to Postgres + API, with a health check and an ordered startup.</li>
+  <li>Terraform: an <code>iam</code> module (the api's task role) and an <code>ecs</code> module (ECR, cluster, task definition, service, ALB, logs), wired into the stack.</li>
+  <li>Test: the IAM unit test with the <em>real</em> provider in plan mode, and an ECS unit test you'll write yourself.</li>
+  <li>Push the image to LocalStack's ECR with Jib, run <code>smoke.sh</code>, and look honestly at why ECS tasks didn't start on the course machine.</li>
+</ul>
+<p><strong>Done</strong> means: <code>docker compose up</code> gives you a healthy database and a running API on port 8088; <code>terraform validate</code> passes with the new modules; the IAM test is green; and on LocalStack the ECR repository holds your image and the ALB answers 404 for unknown paths.</p>
+
+<h2 id="jib">Build the image with Jib</h2>
+<ol class="steps">
+<li><h4>The plugin configuration</h4>
+<figure class="code"><figcaption>backend/pom.xml (excerpt: properties and the Jib plugin; this matches the repo)</figcaption>
+<pre><code class="language-xml">&lt;properties&gt;
+    &lt;java.version&gt;25&lt;/java.version&gt;
+    &lt;docker.username&gt;amigoscode&lt;/docker.username&gt;
+    &lt;docker.image.name&gt;amigoscode-api&lt;/docker.image.name&gt;
+    &lt;docker.image.tag/&gt;
+    ...
+    &lt;jib.version&gt;3.5.4&lt;/jib.version&gt;
+&lt;/properties&gt;
+...
+&lt;plugin&gt;
+    &lt;groupId&gt;com.google.cloud.tools&lt;/groupId&gt;
+    &lt;artifactId&gt;jib-maven-plugin&lt;/artifactId&gt;
+    &lt;version&gt;${jib.version}&lt;/version&gt;
+    &lt;configuration&gt;
+        &lt;from&gt;
+            &lt;image&gt;eclipse-temurin:25&lt;/image&gt;
+            &lt;platforms&gt;
+                &lt;platform&gt;
+                    &lt;architecture&gt;arm64&lt;/architecture&gt;
+                    &lt;os&gt;linux&lt;/os&gt;
+                &lt;/platform&gt;
+                &lt;platform&gt;
+                    &lt;architecture&gt;amd64&lt;/architecture&gt;
+                    &lt;os&gt;linux&lt;/os&gt;
+                &lt;/platform&gt;
+            &lt;/platforms&gt;
+        &lt;/from&gt;
+        &lt;to&gt;
+            &lt;image&gt;docker.io/${docker.username}/${docker.image.name}:${docker.image.tag}&lt;/image&gt;
+            &lt;tags&gt;
+                &lt;tag&gt;latest&lt;/tag&gt;
+            &lt;/tags&gt;
+        &lt;/to&gt;
+    &lt;/configuration&gt;
+&lt;/plugin&gt;
+</code></pre></figure>
+<p>Read it as three decisions. <strong>From</strong>: the base image, for two architectures, so the same tag runs on an Apple Silicon laptop, a Graviton (ARM) server and an Intel CI runner; a registry stores this as a manifest <em>list</em> and each machine pulls its own variant. <strong>To</strong>: where to push; the tag is empty on purpose, so CI must pass one (<code>-Ddocker.image.tag=${{ github.sha }}</code> in Chapter 24) and every build gets a unique, traceable tag, plus <code>latest</code> as a convenience. <strong>Nothing else</strong>: no main class (Jib finds <code>com.amigoscode.Main</code>), no ports, no JVM flags. Defaults are good.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>backend/pom</code>, Enter; then <kbd>/</kbd><code>jib-maven</code> jumps to the plugin</li>
+  <li><kbd>%</kbd> on <code>&lt;configuration&gt;</code> jumps to its closing tag; <kbd>z</kbd><kbd>a</kbd> folds the block away once you've read it</li>
+  <li><kbd>*</kbd> on <code>docker.image.tag</code> finds every use of the property (the declaration and the <code>&lt;to&gt;</code> image)</li>
+</ul></div>
+</li>
+<li><h4>Build into your local Docker</h4>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+# Apple Silicon: linux/arm64 · Intel/AMD: linux/amd64
+mvn -B -ntp compile jib:dockerBuild \
+  -Ddocker.image.tag=latest \
+  -Djib.from.platforms=linux/arm64
+docker images | grep amigoscode-api
+</code></pre></figure>
+<p>Three goals, three destinations: <code>jib:dockerBuild</code> loads the image into your local Docker daemon, <code>jib:build</code> pushes straight to a registry without any daemon, and <code>jib:buildTar</code> writes an OCI tarball to disk (that's what I used to inspect the layers above). <code>compile</code> is enough before Jib, because Jib packages classes, not a jar; no <code>package</code>, no tests. The <code>-Djib.from.platforms</code> override is needed for <code>dockerBuild</code> because a local Docker daemon loads one architecture at a time; a registry push can carry both.</p>
+<figure class="code"><figcaption>Output of jib:buildTar on the course machine (trimmed; dockerBuild prints the same steps)</figcaption>
+<pre><code class="language-text">[INFO] --- jib:3.5.4:buildTar (default-cli) @ amigoscode-api ---
+[INFO] Containerizing application to file at '.../api.tar'...
+[WARNING] Base image 'eclipse-temurin:25' does not use a specific image digest - build may not be reproducible
+[INFO] Getting manifest for base image eclipse-temurin:25...
+[INFO] Building dependencies layer...
+[INFO] Building resources layer...
+[INFO] Building classes layer...
+[INFO] Building jvm arg files layer...
+[INFO] Using base image with digest: sha256:a3004be8af9de358fb952d3535a3c3475d16d32430b9dff29f91a6fb8f9c8677
+[INFO] Container entrypoint set to [java, -cp, @/app/jib-classpath-file, com.amigoscode.Main]
+[INFO] Built image tarball at .../api.tar
+[INFO] BUILD SUCCESS
+[INFO] Total time:  8.949 s
+</code></pre></figure>
+<p>Read that warning: Jib is honest that <code>eclipse-temurin:25</code> is a tag, so next month's build may get a different base. Our layers are reproducible; the base is not, unless you pin it as <code>eclipse-temurin:25@sha256:...</code>. Teams that need bit-for-bit rebuilds pin the digest and let a bot (Dependabot, Renovate) bump it.</p>
+<div class="callout warn"><p class="t">Gotcha: a full Docker disk</p><p>On the course machine Docker Desktop's virtual disk is nearly full. <code>jib:buildTar</code> and <code>jib:build</code> never touch the Docker VM (Jib caches layers in your home directory), so they work; <code>jib:dockerBuild</code> has to write ~275 MB into the VM, and <code>docker pull</code> of big images fails with <code>no space left on device</code>. If you hit that: <code>docker system df</code> shows what's using space, and Docker Desktop's settings let you grow the disk. Keep this in mind; it comes back at the end of the chapter.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Add <code>-q</code> and pipe through <code>grep -v keychain</code> if the Docker credential helper spams "credentials not found in native keychain" for public images (harmless: Jib asks the helper, gets nothing, and pulls anonymously). And <code>mvn jib:dockerBuild -Djib.to.image=my/test</code> overrides the target name without touching the pom.</p></div>
+</li>
+</ol>
+
+<h2 id="compose">Compose: API and database, started in the right order</h2>
+<p>In Chapter 6 our <code>docker-compose.yml</code> had one service: Postgres. Now the API joins it. This is an <strong>interim</strong> version; Kafka, the notification service, the assistant, the Rust services and the React app join in later chapters, and the final file is shown in Chapter 25.</p>
+<figure class="code"><figcaption>docker-compose.yml (for now: db + api; grows in Ch 14, 17, 18, 22 and 23)</figcaption>
+<pre><code class="language-yaml">services:
+  db:
+    container_name: postgres
+    image: postgres:19.0-alpine
+    environment:
+      POSTGRES_USER: amigoscode
+      POSTGRES_PASSWORD: password
+    volumes:
+      # Postgres 18+ images keep data in /var/lib/postgresql/&lt;major&gt;/docker (no PGDATA override) -&gt; mount the parent dir
+      - db:/var/lib/postgresql
+      # creates the "customer" database on first start
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5332:5432"
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amigoscode -d customer"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  amigoscode-api:
+    container_name: amigoscode-api
+    image: amigoscode/amigoscode-api
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/customer
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+    ports:
+      - "8088:8080"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  db:
+</code></pre></figure>
+<p>Line by line, the parts that matter:</p>
+<ul>
+  <li><strong><code>jdbc:postgresql://db:5432/customer</code></strong>: inside the Compose network, containers reach each other by <em>service name</em> on the <em>container</em> port. <code>localhost:5332</code> is only for your Mac. Mixing these up is the number one Compose question on Stack Overflow.</li>
+  <li><strong>Username and password aren't set</strong> for the API: <code>application.yml</code> already defaults to <code>amigoscode</code>/<code>password</code>, which matches the database container. Only what differs from the defaults goes into the environment.</li>
+  <li><strong><code>JWT_SECRET: ${JWT_SECRET:-...}</code></strong>: Compose interpolation, "use the shell's value, else this dev default". In Chapter 18 the notification service gets the same line, because it must verify the tokens the API signs.</li>
+  <li><strong><code>"8088:8080"</code></strong>: the app listens on 8080 inside the container; on the host we publish 8088 because 8080 is often taken (it is on the course machine).</li>
+  <li><strong><code>depends_on: condition: service_healthy</code></strong>: don't start the API until the database's health check passes. Without the condition, Compose only waits for the container to <em>start</em>, and Postgres takes a few seconds after that to accept connections. Flyway would then fail on boot, and <code>restart: unless-stopped</code> would paper over it with a restart loop.</li>
+</ul>
+<div class="callout theory"><p class="t">Theory: liveness, readiness, and who asks</p><p>A <strong>health check</strong> is a question someone asks your process on a schedule. Different askers want different answers. <em>Compose</em> asks "can dependents start yet?" (<code>pg_isready</code> for Postgres). A <em>load balancer</em> asks "should I send traffic to you?" (readiness). An <em>orchestrator</em> asks "are you stuck and should I restart you?" (liveness). Spring Boot Actuator exposes <code>/actuator/health</code>, and in containers also the groups <code>/actuator/health/liveness</code> and <code>/actuator/health/readiness</code>. The rule I follow: liveness should only fail if a restart would help (deadlock, broken state), never because a dependency is down; otherwise one slow database restarts your whole fleet.</p></div>
+
+<div class="exercise"><p class="t">Exercise: a health check for the API container</p>
+<p>Give <code>amigoscode-api</code> a Compose health check that passes when Actuator's readiness group says <code>UP</code>. Constraint: the image has <code>bash</code> but no <code>curl</code> or <code>wget</code>.</p>
+<details><summary>Hint</summary><p>Bash can open TCP connections itself: <code>exec 3&lt;&gt;/dev/tcp/host/port</code> opens a socket on file descriptor 3. Write a minimal HTTP request to it and read the answer back.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">  amigoscode-api:
+    # ...
+    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -&gt; plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3&lt;&gt;/dev/tcp/localhost/8080 &amp;&amp; printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' &gt;&amp;3 &amp;&amp; grep -q UP &lt;&amp;3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+</code></pre>
+<p>This is exactly the pattern the repo uses for the notification service (Chapter 18) and the assistant (Chapter 22), on their ports; the repo's API service doesn't have one, so this is an addition you can choose to make. <code>start_period</code> gives Spring Boot time to boot before failures count. <code>HTTP/1.0</code> makes the server close the connection after answering, so <code>grep</code> sees the end of the stream. On a distroless image, which has no bash, this trick is impossible; that's the practical cost of "no shell". There you'd rely on the orchestrator's HTTP checks (ECS and the ALB can call the endpoint directly) or ship a tiny health-check binary.</p>
+</details></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: the API in a container</p>
+<figure class="code"><figcaption>Terminal (repo root)</figcaption>
+<pre><code class="language-bash">docker compose up -d --wait            # --wait blocks until health checks pass
+docker compose ps
+curl -s localhost:8088/actuator/health
+docker compose logs amigoscode-api | grep -E "Successfully applied|Started Main"
+</code></pre></figure>
+<p>Expect <code>postgres</code> as <code>healthy</code> and <code>amigoscode-api</code> as running, <code>{"status":"UP"}</code> from Actuator, and Flyway's "Successfully applied ... migrations" followed by "Started Main" in the log. I couldn't run this on the course machine today (the Docker disk issue above), so I'm describing what you'll see rather than pasting it; the same image and environment are exercised end to end by the Testcontainers-based tests in Chapter 20.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><code>:term docker compose logs -f amigoscode-api</code> in a split (<kbd>Space</kbd><kbd>-</kbd> first for a horizontal one) to tail the logs while you edit</li>
+  <li><kbd>Esc</kbd><kbd>Esc</kbd> then <kbd>G</kbd> jumps to the newest log line; <kbd>i</kbd> resumes following</li>
+  <li>With the <code>lang.docker</code> extra, <kbd>K</kbd> on a Compose key like <code>depends_on</code> shows its documentation</li>
+</ul></div>
+
+<h2 id="ecs-theory">ECS in one picture</h2>
+<p>ECS vocabulary maps neatly onto things you already know:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>ECS</th><th>Compose equivalent</th><th>What it is</th></tr></thead>
+<tbody>
+<tr><td>Cluster</td><td>the Docker host</td><td>A logical group of capacity. With Fargate there are no machines you see; AWS provides them per task.</td></tr>
+<tr><td>Task definition</td><td>a service block in docker-compose.yml</td><td>Versioned JSON: image, CPU/memory, ports, env vars, secrets, log driver, roles.</td></tr>
+<tr><td>Task</td><td>a running container</td><td>One instance of a task definition. With <code>awsvpc</code> networking it gets its own network interface and private IP.</td></tr>
+<tr><td>Service</td><td><code>restart: unless-stopped</code> plus <code>deploy.replicas</code></td><td>Keeps <code>desired_count</code> tasks running, replaces failed ones, rolls out new task definitions, registers tasks in a load balancer target group.</td></tr>
+</tbody></table></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 360" role="img" aria-label="Execution role versus task role. Before the container starts, the ECS agent uses the execution role to pull the image from ECR, to read the secrets listed in the task definition from Secrets Manager and inject them as environment variables, and to create the CloudWatch log stream. After the container starts, the application itself uses the task role, through the AWS SDK's default credential chain, to call S3 for profile images and Secrets Manager and SSM for its own configuration.">
+  <defs>
+    <marker id="g12d2-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g12d2-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="250" height="300" rx="14"/>
+  <text class="ttl" x="145" y="58" text-anchor="middle">before start: ECS agent</text>
+  <text class="sm" x="145" y="78" text-anchor="middle">uses the EXECUTION role</text>
+  <text class="sm" x="145" y="96" text-anchor="middle">fsp-localstack-ecs-execution</text>
+  <rect class="box sky" x="40" y="116" width="210" height="44" rx="8"/><text class="lbl" x="145" y="143" text-anchor="middle">pull image from ECR</text>
+  <rect class="box sky" x="40" y="172" width="210" height="58" rx="8"/><text class="lbl" x="145" y="196" text-anchor="middle">read "secrets" from</text><text class="lbl" x="145" y="216" text-anchor="middle">Secrets Manager → env vars</text>
+  <rect class="box sky" x="40" y="242" width="210" height="44" rx="8"/><text class="lbl" x="145" y="269" text-anchor="middle">create log stream</text>
+  <rect class="box hl" x="340" y="120" width="220" height="120" rx="14"/>
+  <text class="ttl" x="450" y="150" text-anchor="middle">container: api</text>
+  <text class="sm" x="450" y="172" text-anchor="middle">SPRING_DATASOURCE_PASSWORD</text>
+  <text class="sm" x="450" y="190" text-anchor="middle">JWT_SECRET (injected)</text>
+  <text class="sm" x="450" y="212" text-anchor="middle">stdout → awslogs driver</text>
+  <rect class="box" x="630" y="30" width="250" height="300" rx="14"/>
+  <text class="ttl" x="755" y="58" text-anchor="middle">after start: the app</text>
+  <text class="sm" x="755" y="78" text-anchor="middle">uses the TASK role</text>
+  <text class="sm" x="755" y="96" text-anchor="middle">fsp-localstack-api-task</text>
+  <rect class="box sky" x="650" y="116" width="210" height="44" rx="8"/><text class="lbl" x="755" y="143" text-anchor="middle">S3 Get/Put profile-images/*</text>
+  <rect class="box sky" x="650" y="172" width="210" height="58" rx="8"/><text class="lbl" x="755" y="196" text-anchor="middle">GetSecretValue on its</text><text class="lbl" x="755" y="216" text-anchor="middle">own DB secret + JWT secret</text>
+  <rect class="box sky" x="650" y="242" width="210" height="44" rx="8"/><text class="lbl" x="755" y="269" text-anchor="middle">SSM GetParameter(s)</text>
+  <path class="ln" d="M270 180H336" marker-end="url(#g12d2-a)"/><text class="sm" x="303" y="172" text-anchor="middle">starts</text>
+  <path class="ln acc" d="M560 180H626" marker-end="url(#g12d2-b)"/><text class="sm" x="593" y="172" text-anchor="middle">SDK calls</text>
+</svg>
+<figcaption>Two roles, two moments. Mixing them up is the most common ECS IAM mistake.</figcaption>
+</figure>
+<p>That picture is the heart of the chapter's IAM. The <strong>execution role</strong> belongs to ECS itself: it needs permission to pull the image, write logs and resolve the secrets you listed in the task definition. The <strong>task role</strong> is what <em>your code</em> gets: the AWS SDK inside the container picks up its temporary credentials automatically through the default credential chain, which is why our <code>S3Config</code> needs no keys and no code change to run on ECS. Each role gets exactly what its moment needs, nothing more. That's least privilege, and it's also the Separation of Concerns idea applied to permissions.</p>
+
+<h2 id="iam">Terraform: the iam module (the api's task role)</h2>
+<p>This module holds <strong>task roles</strong>, one per service. In this chapter there's only one service, so it's an interim version with only the api role. Chapter 18 adds the notification role (and the test you're about to run already covers that future).</p>
+<figure class="code"><figcaption>infra/terraform/modules/iam/main.tf (for now: api role only; Ch 18 adds notification, Ch 22 optional extra services)</figcaption>
+<pre><code class="language-hcl"># -----------------------------------------------------------------------------
+# IAM module - one task role per service (what the APPLICATION may do)
+#
+# Least privilege: every statement names exact actions on exact resources.
+#   api          : s3 Get/Put on bucket/profile-images/*, read its DB secret,
+#                  read the JWT secret, read SSM config
+# (The ECS *execution* role - what ECS itself needs to pull images/write logs -
+#  lives in the ecs module.)
+# -----------------------------------------------------------------------------
+
+# Trust policy: who may assume the role -&gt; ECS tasks.
+data "aws_iam_policy_document" "ecs_tasks_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ecs-tasks.amazonaws.com"]
+    }
+  }
+}
+
+# ---- api (amigoscode-api) ---------------------------------------------------
+data "aws_iam_policy_document" "api" {
+  statement {
+    sid       = "ProfileImagesReadWrite"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.bucket_arn}/${var.bucket_prefix}*"]
+  }
+
+  statement {
+    sid       = "ReadOwnSecrets"
+    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    resources = [var.db_secret_arns["api"], var.jwt_secret_arn]
+  }
+
+  dynamic "statement" {
+    # dynamic block: only emit the statement when there is something to grant
+    for_each = length(var.ssm_parameter_arns) &gt; 0 ? [1] : []
+    content {
+      sid       = "ReadConfig"
+      actions   = ["ssm:GetParameter", "ssm:GetParameters"]
+      resources = var.ssm_parameter_arns
+    }
+  }
+}
+
+resource "aws_iam_role" "api" {
+  name               = "${var.name}-api-task"
+  assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
+  tags               = var.tags
+}
+
+resource "aws_iam_role_policy" "api" {
+  name   = "least-privilege"
+  role   = aws_iam_role.api.id
+  policy = data.aws_iam_policy_document.api.json
+}
+</code></pre></figure>
+<p>A role has two policies, and people confuse them constantly. The <strong>trust policy</strong> (<code>assume_role_policy</code>) answers "who may wear this badge?": the ECS tasks service. The <strong>permissions policy</strong> answers "what can the wearer do?". Both are built with the <code>aws_iam_policy_document</code> data source rather than hand-written JSON: typos become plan errors, and statements compose.</p>
+<p>Look at how narrow the permissions are. Not <code>s3:*</code> on the bucket: only <code>GetObject</code>/<code>PutObject</code> on keys under <code>profile-images/</code>, the prefix our <code>CustomerService</code> writes to (Chapter 10). Not "all secrets": the two ARNs this service needs. The <strong>dynamic block</strong> emits the SSM statement only when there are parameters to grant; an IAM statement with an empty resource list is invalid, so this avoids a plan error rather than just being tidy.</p>
+<figure class="code"><figcaption>infra/terraform/modules/iam/variables.tf (this matches the repo except for extra_services, added in Ch 22)</figcaption>
+<pre><code class="language-hcl">variable "name" {
+  description = "Prefix for role names."
+  type        = string
+}
+
+variable "bucket_arn" {
+  description = "ARN of the customer profile image bucket."
+  type        = string
+}
+
+variable "bucket_prefix" {
+  description = "Key prefix the backend writes to (see CustomerService: profile-images/{id}/{imageId})."
+  type        = string
+  default     = "profile-images/"
+}
+
+variable "jwt_secret_arn" {
+  description = "ARN of the JWT secret (both services read it)."
+  type        = string
+}
+
+variable "db_secret_arns" {
+  description = "service name =&gt; ARN of that service's DB secret. Must contain 'api' and 'notification'."
+  type        = map(string)
+}
+
+variable "ssm_parameter_arns" {
+  description = "ARNs of SSM parameters both services may read."
+  type        = list(string)
+  default     = []
+}
+
+variable "tags" {
+  description = "Extra tags."
+  type        = map(string)
+  default     = {}
+}
+</code></pre></figure>
+<p>(The description already says "and notification"; in this chapter only the <code>api</code> key is read. I kept the final file's wording rather than invent an interim one.) The outputs expose the role ARNs and the rendered api policy, which exists purely so a test and a reviewer can read it:</p>
+<figure class="code"><figcaption>infra/terraform/modules/iam/outputs.tf (for now: api only)</figcaption>
+<pre><code class="language-hcl">output "task_role_arns" {
+  description = "service =&gt; IAM task role ARN"
+  value = {
+    api = aws_iam_role.api.arn
+  }
+}
+
+output "api_policy_json" {
+  description = "Rendered policy of the api role (handy for review and tests)."
+  value       = data.aws_iam_policy_document.api.json
+}
+</code></pre></figure>
+
+<h3>Testing a policy without an AWS account</h3>
+<figure class="code"><figcaption>infra/terraform/modules/iam/tests/unit.tftest.hcl (this matches the repo)</figcaption>
+<pre><code class="language-hcl"># Unit test for the IAM module - with the REAL aws provider, but plan only.
+# aws_iam_policy_document is computed locally by the provider (no API call),
+# so we can assert on the actual rendered JSON without any AWS account.
+
+provider "aws" {
+  region                      = "eu-west-1"
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_requesting_account_id  = true
+  skip_metadata_api_check     = true
+}
+
+variables {
+  name           = "unit"
+  bucket_arn     = "arn:aws:s3:::unit-bucket"
+  jwt_secret_arn = "arn:aws:secretsmanager:eu-west-1:000000000000:secret:jwt"
+  db_secret_arns = {
+    api          = "arn:aws:secretsmanager:eu-west-1:000000000000:secret:db-api"
+    notification = "arn:aws:secretsmanager:eu-west-1:000000000000:secret:db-notification"
+  }
+}
+
+run "api_policy_is_least_privilege" {
+  command = plan
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(output.api_policy_json).Statement : [
+        for a in flatten([s.Action]) : !strcontains(a, "*")
+      ]
+    ]))
+    error_message = "No wildcard actions allowed."
+  }
+
+  assert {
+    condition = contains(
+      flatten([for s in jsondecode(output.api_policy_json).Statement : flatten([s.Resource])]),
+      "arn:aws:s3:::unit-bucket/profile-images/*"
+    )
+    error_message = "S3 access must be limited to the profile-images/ prefix."
+  }
+
+  assert {
+    condition = !contains(
+      flatten([for s in jsondecode(output.api_policy_json).Statement : flatten([s.Resource])]),
+      "arn:aws:secretsmanager:eu-west-1:000000000000:secret:db-notification"
+    )
+    error_message = "The api must not be able to read the notification-service DB secret."
+  }
+}
+</code></pre></figure>
+<p>This test is a different animal from the network test in Chapter 8, and the difference is worth understanding. There's <strong>no mock provider</strong>. It uses the <em>real</em> AWS provider with fake credentials, in plan mode only. That works because <code>aws_iam_policy_document</code> is computed <em>locally</em> by the provider: it's a JSON renderer, no API call involved. So we assert on the actual rendered policy, exactly as AWS would receive it. With a mock, the JSON would be invented and the test meaningless.</p>
+<p>What it proves: no wildcard actions (<code>flatten([s.Action])</code> handles both a string and a list), S3 limited to the prefix, and the api can't read the notification service's DB secret, a service that doesn't even exist yet. Writing that last assertion now is cheap; it becomes a guard rail in Chapter 18, when someone is tempted to "just give both services all the secrets".</p>
+<div class="checkpoint"><p class="t">Checkpoint: the IAM test</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd infra/terraform/modules/iam &amp;&amp; terraform init &amp;&amp; terraform test
+</code></pre></figure>
+<figure class="code"><figcaption>Output (real run against the interim api-only module; the repo's final file has two more runs for <code>extra_services</code>, added in Chapter 22, so it reports 3 passed)</figcaption>
+<pre><code class="language-text">tests/unit.tftest.hcl... in progress
+  run "api_policy_is_least_privilege"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 1 passed, 0 failed.
+</code></pre></figure></div>
+<div class="quiz" data-answer="b"><p class="q">The api container calls S3 with the AWS SDK and gets AccessDenied. Which role's policy do you look at first?</p><div class="opts">
+<button data-k="a" type="button">The execution role: it's the role ECS gave the task</button>
+<button data-k="b" type="button">The task role: application SDK calls use it</button>
+<button data-k="c" type="button">Neither: S3 access is controlled only by the bucket policy</button>
+</div><p class="explain">The execution role is used by the ECS agent before and around the container (image pull, secret injection, logs). Code inside the container gets the task role's credentials. (A bucket policy can also deny, so it's the second place to look; our TLS-only bucket policy from Chapter 10 would deny plain-HTTP calls.)</p></div>
+
+<h2 id="ecs-module">Terraform: the ecs module</h2>
+<p>This is the biggest module so far, and it's generic: it takes a <strong>map of services</strong> and creates everything per service with <code>for_each</code>. Today the map has one entry; Chapter 18 adds the second with no change to the module. The version below is what we use until Chapters 22 and 23 extend it (an optional task role, extra internal ports for gRPC, Cloud Map service discovery and an ALB idle timeout for long-lived streams).</p>
+<h3>Inputs: a typed map of services</h3>
+<figure class="code"><figcaption>infra/terraform/modules/ecs/variables.tf (as of this chapter; trimmed: the simple string inputs are listed in the text)</figcaption>
+<pre><code class="language-hcl">variable "services" {
+  description = &lt;&lt;-EOT
+    One entry per Spring Boot service.
+      repository     : ECR repository name, e.g. "amigoscode/amigoscode-api"
+      image_tag      : tag to deploy
+      port           : container port
+      path_patterns  : ALB path patterns routed to this service (max 5 per rule)
+      priority       : listener rule priority (lower wins)
+      health_path    : HTTP health check path
+      cpu / memory   : Fargate size (256/512 = 0.25 vCPU / 0.5 GB ...)
+      desired_count  : number of tasks
+      task_role_arn  : IAM role the application runs as
+      environment    : plain env vars
+      secrets        : env var =&gt; Secrets Manager ARN (optionally ARN:json-key::)
+  EOT
+  type = map(object({
+    repository    = string
+    image_tag     = optional(string, "latest")
+    port          = number
+    path_patterns = list(string)
+    priority      = number
+    health_path   = optional(string, "/actuator/health")
+    cpu           = optional(number, 512)
+    memory        = optional(number, 1024)
+    desired_count = optional(number, 1)
+    task_role_arn = string
+    environment   = optional(map(string), {})
+    secrets       = optional(map(string), {})
+  }))
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention."
+  type        = number
+  default     = 7
+}
+
+variable "force_delete_repositories" {
+  description = "Delete ECR repos even if they contain images (labs only)."
+  type        = bool
+  default     = false
+}
+</code></pre></figure>
+<p>The other inputs are plain: <code>name</code>, <code>region</code> (for the log driver), <code>vpc_id</code>, <code>public_subnet_ids</code> (for the ALB), <code>task_subnet_ids</code>, <code>assign_public_ip</code> (default <code>false</code>), <code>alb_security_group_id</code>, <code>app_security_group_id</code> and <code>tags</code>. The interesting part is <code>map(object({...}))</code> with <code>optional(type, default)</code>: a typed config object with defaults, so a caller writes only what differs. 0.5 vCPU and 1 GB are the defaults because that's a comfortable size for one Spring Boot service on Fargate.</p>
+
+<h3>Registry, cluster, logs</h3>
+<figure class="code"><figcaption>infra/terraform/modules/ecs/main.tf (part 1 of 3)</figcaption>
+<pre><code class="language-hcl">locals {
+  has_secrets = length(flatten([for s in values(var.services) : keys(s.secrets)])) &gt; 0
+
+  # every secret ARN referenced by any service (strip a ":key::" json suffix)
+  secret_arns = distinct(flatten([
+    for s in values(var.services) : [
+      for arn in values(s.secrets) : regex("^(arn:[^:]+:secretsmanager:[^:]+:[^:]+:secret:[^:]+)", arn)[0]
+    ]
+  ]))
+}
+
+# ---- ECR --------------------------------------------------------------------
+resource "aws_ecr_repository" "this" {
+  for_each = var.services
+
+  name                 = each.value.repository
+  image_tag_mutability = "MUTABLE" # we push :latest; use IMMUTABLE + unique tags in prod
+  force_delete         = var.force_delete_repositories
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  tags = var.tags
+}
+
+resource "aws_ecr_lifecycle_policy" "this" {
+  for_each   = aws_ecr_repository.this
+  repository = each.value.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "keep the last 10 images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 10
+      }
+      action = { type = "expire" }
+    }]
+  })
+}
+
+# ---- Cluster &amp; logs ---------------------------------------------------------
+resource "aws_ecs_cluster" "this" {
+  name = "${var.name}-cluster"
+
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+
+  tags = var.tags
+}
+
+resource "aws_cloudwatch_log_group" "service" {
+  for_each          = var.services
+  name              = "/ecs/${var.name}/${each.key}"
+  retention_in_days = var.log_retention_days
+  tags              = var.tags
+}
+</code></pre></figure>
+<p>One ECR repository per service, scanned for known vulnerabilities on every push, with a lifecycle policy that keeps the last 10 images (registries quietly fill up otherwise, and on real AWS storage costs money). Note <code>for_each = aws_ecr_repository.this</code> on the lifecycle policy: you can iterate over another resource's instances, and the keys line up. Log groups are created by Terraform rather than by ECS on first use so that <strong>retention</strong> is set: the default is "never expire", which is how teams end up paying for six-year-old debug logs.</p>
+
+<h3>The execution role and the task definition</h3>
+<figure class="code"><figcaption>infra/terraform/modules/ecs/main.tf (part 2 of 3)</figcaption>
+<pre><code class="language-hcl"># ---- Execution role (what ECS needs, not what the app needs) ----------------
+data "aws_iam_policy_document" "ecs_tasks_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["ecs-tasks.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "execution" {
+  name               = "${var.name}-ecs-execution"
+  assume_role_policy = data.aws_iam_policy_document.ecs_tasks_assume.json
+  tags               = var.tags
+}
+
+# AWS-managed policy: pull from ECR + write to CloudWatch Logs
+resource "aws_iam_role_policy_attachment" "execution" {
+  role       = aws_iam_role.execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+# ECS resolves `secrets` in the task definition with the EXECUTION role
+data "aws_iam_policy_document" "execution_secrets" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = local.secret_arns
+  }
+}
+
+resource "aws_iam_role_policy" "execution_secrets" {
+  # count must be known at PLAN time. The ARNs are unknown until the secrets
+  # exist, but the env var NAMES (map keys) are known -&gt; count on those.
+  count  = local.has_secrets ? 1 : 0
+  name   = "read-task-secrets"
+  role   = aws_iam_role.execution.id
+  policy = data.aws_iam_policy_document.execution_secrets.json
+}
+
+# ---- Task definitions &amp; services -------------------------------------------
+resource "aws_ecs_task_definition" "this" {
+  for_each = var.services
+
+  family                   = "${var.name}-${each.key}"
+  requires_compatibilities = ["FARGATE"]
+  network_mode             = "awsvpc"
+  cpu                      = each.value.cpu
+  memory                   = each.value.memory
+  execution_role_arn       = aws_iam_role.execution.arn
+  task_role_arn            = each.value.task_role_arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "ARM64" # Jib builds arm64 images (Graviton is ~20% cheaper)
+  }
+
+  container_definitions = jsonencode([{
+    name      = each.key
+    image     = "${aws_ecr_repository.this[each.key].repository_url}:${each.value.image_tag}"
+    essential = true
+
+    portMappings = [{
+      containerPort = each.value.port
+      protocol      = "tcp"
+    }]
+
+    environment = [for k, v in each.value.environment : { name = k, value = v }]
+    secrets     = [for k, v in each.value.secrets : { name = k, valueFrom = v }]
+
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        awslogs-group         = aws_cloudwatch_log_group.service[each.key].name
+        awslogs-region        = var.region
+        awslogs-stream-prefix = each.key
+      }
+    }
+  }])
+
+  tags = var.tags
+}
+</code></pre></figure>
+<p>Three things deserve a slow read.</p>
+<p><strong>Secrets never appear in the task definition.</strong> <code>environment</code> holds plain values; <code>secrets</code> holds <em>references</em>: <code>valueFrom = "&lt;secret arn&gt;:password::"</code>. At task start, ECS (with the execution role) fetches the secret, extracts the JSON key <code>password</code>, and sets <code>SPRING_DATASOURCE_PASSWORD</code> in the container. Anyone who can read the task definition sees an ARN, not a password. The <code>local.secret_arns</code> regex strips the <code>:password::</code> suffix to get the plain secret ARN for the IAM policy.</p>
+<div class="callout warn"><p class="t">Gotcha: "Invalid count argument"</p><p>The first version counted on the ARNs: <code>count = length(local.secret_arns) &gt; 0 ? 1 : 0</code>. The plan failed with <code>Error: Invalid count argument ... The "count" value depends on resource attributes that cannot be determined until apply</code>. The ARNs don't exist until the secrets are created, and <code>count</code> must be known at plan time (Terraform has to know how many instances to draw in the graph). Fix: count on something that <em>is</em> known, the env var <em>names</em>, which are map keys written in the code. That's <code>local.has_secrets</code>. Remember this one; it appears in every non-trivial Terraform codebase.</p></div>
+<p><strong>ARM64.</strong> The task definition asks for Graviton; the image we push is multi-arch, so the ARM variant is pulled. Graviton Fargate is cheaper per vCPU-hour than x86, and Java runs perfectly on it.</p>
+<p><strong>awslogs.</strong> The container writes to stdout (Spring Boot's default), and the log driver ships every line to CloudWatch under <code>/ecs/fsp-localstack/api</code>. No log files in containers, ever: they vanish with the task.</p>
+
+<h3>The service and the load balancer</h3>
+<figure class="code"><figcaption>infra/terraform/modules/ecs/main.tf (part 3 of 3)</figcaption>
+<pre><code class="language-hcl">resource "aws_ecs_service" "this" {
+  for_each = var.services
+
+  name            = each.key
+  cluster         = aws_ecs_cluster.this.id
+  task_definition = aws_ecs_task_definition.this[each.key].arn
+  desired_count   = each.value.desired_count
+  launch_type     = "FARGATE"
+
+  network_configuration {
+    subnets          = var.task_subnet_ids
+    security_groups  = [var.app_security_group_id]
+    assign_public_ip = var.assign_public_ip
+  }
+
+  load_balancer {
+    target_group_arn = aws_lb_target_group.this[each.key].arn
+    container_name   = each.key
+    container_port   = each.value.port
+  }
+
+  # Spring Boot needs a while to start: don't let ALB health checks kill it early.
+  health_check_grace_period_seconds = 120
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true # a deployment whose tasks keep failing is rolled back automatically
+  }
+
+  # Don't block `terraform apply` until tasks are healthy.
+  wait_for_steady_state = false
+
+  # The listener rule must exist before ECS registers targets.
+  depends_on = [aws_lb_listener_rule.this]
+
+  tags = var.tags
+}
+
+# ---- Load balancer ----------------------------------------------------------
+resource "aws_lb" "this" {
+  name               = "${var.name}-alb"
+  load_balancer_type = "application"
+  internal           = false
+  security_groups    = [var.alb_security_group_id]
+  subnets            = var.public_subnet_ids
+
+  drop_invalid_header_fields = true
+  tags                       = var.tags
+}
+
+resource "aws_lb_target_group" "this" {
+  for_each = var.services
+
+  # name max 32 chars
+  name        = substr("${var.name}-${each.key}", 0, 32)
+  port        = each.value.port
+  protocol    = "HTTP"
+  target_type = "ip" # required for awsvpc / Fargate
+  vpc_id      = var.vpc_id
+
+  health_check {
+    path                = each.value.health_path
+    matcher             = "200"
+    interval            = 15
+    healthy_threshold   = 2
+    unhealthy_threshold = 5
+  }
+
+  deregistration_delay = 15
+  tags                 = var.tags
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.this.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  # In prod: port 443 with an ACM certificate + redirect 80 -&gt; 443.
+  default_action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "application/json"
+      message_body = "{\"error\":\"no route\"}"
+      status_code  = "404"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "this" {
+  for_each = var.services
+
+  listener_arn = aws_lb_listener.http.arn
+  priority     = each.value.priority
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.this[each.key].arn
+  }
+
+  condition {
+    path_pattern {
+      values = each.value.path_patterns
+    }
+  }
+}
+</code></pre></figure>
+<p>The ECS module ends there, plus outputs: <code>cluster_name</code>, <code>repository_urls</code> (a map service → ECR URL), <code>alb_dns_name</code>, <code>service_names</code> and <code>log_groups</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 270" role="img" aria-label="A request's path. The browser calls the ALB on port 80. The listener checks rules by priority: rule 10 matches /api/v1/customers* and /api/v1/auth* and forwards to the api target group, which sends to the task's private IP on port 8080 after health checks on /actuator/health pass. Anything that matches no rule gets the default action, a fixed 404 with body error no route.">
+  <defs>
+    <marker id="g12d3-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g12d3-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="90" width="120" height="70" rx="10"/><text class="ttl" x="80" y="120" text-anchor="middle">client</text><text class="sm" x="80" y="140" text-anchor="middle">GET /api/v1/...</text>
+  <rect class="box hl" x="190" y="60" width="220" height="130" rx="12"/>
+  <text class="ttl" x="300" y="86" text-anchor="middle">listener :80</text>
+  <text class="sm" x="300" y="110" text-anchor="middle">rule 10: /api/v1/customers*</text>
+  <text class="sm" x="300" y="128" text-anchor="middle">and /api/v1/auth* → api</text>
+  <text class="sm" x="300" y="150" text-anchor="middle">(rule 20 for notifications: Ch 18)</text>
+  <text class="sm" x="300" y="172" text-anchor="middle">default: fixed 404</text>
+  <rect class="box sky" x="470" y="40" width="190" height="80" rx="10"/><text class="ttl" x="565" y="68" text-anchor="middle">target group api</text><text class="sm" x="565" y="88" text-anchor="middle">type ip · HTTP 8080</text><text class="sm" x="565" y="106" text-anchor="middle">health: /actuator/health</text>
+  <rect class="box" x="720" y="40" width="160" height="80" rx="10"/><text class="ttl" x="800" y="68" text-anchor="middle">api task</text><text class="sm" x="800" y="88" text-anchor="middle">10.20.x.y:8080</text><text class="sm" x="800" y="106" text-anchor="middle">sg: app</text>
+  <rect class="box" x="470" y="170" width="190" height="60" rx="10"/><text class="lbl" x="565" y="196" text-anchor="middle">404</text><text class="sm" x="565" y="214" text-anchor="middle">{"error":"no route"}</text>
+  <path class="ln" d="M140 125H186" marker-end="url(#g12d3-a)"/>
+  <path class="ln acc" d="M410 100L466 84" marker-end="url(#g12d3-b)"/>
+  <path class="ln acc" d="M660 80H716" marker-end="url(#g12d3-b)"/>
+  <path class="ln dash" d="M410 170L466 192" marker-end="url(#g12d3-a)"/>
+</svg>
+<figcaption>Path-based routing: one load balancer, one DNS name, a rule per service, and an explicit 404 for everything else.</figcaption>
+</figure>
+<p>The design choices, in the order a reviewer would ask about them:</p>
+<ul>
+  <li><strong><code>target_type = "ip"</code></strong>: with <code>awsvpc</code>, each task has its own IP, so the target group registers IPs, not instances. ECS does the registering itself via the service's <code>load_balancer</code> block.</li>
+  <li><strong>Health check on <code>/actuator/health</code>, 200 only</strong>. A task joins the pool after 2 good checks and leaves after 5 bad ones, 15 s apart. <code>health_check_grace_period_seconds = 120</code> stops ECS from killing a task that's still booting Spring.</li>
+  <li><strong>The deployment circuit breaker with rollback</strong>: if a new task definition's tasks keep failing to start, ECS stops the rollout and goes back to the last working one. That's your "bad deploy at 5 pm on a Friday" insurance.</li>
+  <li><strong>A fixed-response 404 as the default action</strong> instead of forwarding unknown paths to some service. The ALB is the front door; it should only open the doors we named.</li>
+  <li><strong><code>depends_on = [aws_lb_listener_rule.this]</code></strong>: ECS can't attach a service to a target group that isn't yet connected to a listener, and nothing in the service references the rule. This is the second honest <code>depends_on</code> in the course.</li>
+  <li><strong><code>drop_invalid_header_fields</code></strong>: a small hardening flag against header-smuggling tricks. It costs nothing.</li>
+  <li><strong><code>substr(..., 0, 32)</code></strong>: target group names max out at 32 characters. "fsp-localstack-notification" fits; "fsp-production-eu-west-notification" wouldn't. Defensive code for a limit you'll otherwise discover at apply time.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note</p><p>HTTP on port 80 is fine for LocalStack and wrong for anything real. In production: an ACM certificate, a 443 listener with these same rules, and the port 80 listener replaced by a redirect to 443. I'd also switch the ECR repo to <code>IMMUTABLE</code> and deploy by unique tag (the git SHA), so "what's running?" always has a precise answer and nobody can overwrite a deployed image. We'll set those up in Chapter 25 when we look at <code>envs/aws</code>.</p></div>
+
+<div class="exercise"><p class="t">Exercise: write unit tests for the ecs module</p>
+<p>The repo has no <code>terraform test</code> for the ecs module (it's verified by <code>validate</code> and <code>smoke.sh</code>). Write one with a mock provider and one <code>api</code> service that has a <code>:password::</code> secret. Assert: (1) the listener's default action is a fixed 404; (2) the target group type is <code>ip</code>, tasks get no public IP by default, and the circuit breaker rolls back; (3) the execution-role secrets policy exists, and the ARN in <code>local.secret_arns</code> has the <code>:password::</code> suffix stripped.</p>
+<details><summary>Hint</summary><p>Nested blocks are lists in assertions: <code>aws_lb_listener.http.default_action[0].fixed_response[0].status_code</code>. Run it once with <code>mock_provider "aws" {}</code> and read the error carefully; it's about the IAM role's trust policy. Locals are readable in assertions.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-hcl"># infra/terraform/modules/ecs/tests/unit.tftest.hcl (exercise solution, not in the repo)
+mock_provider "aws" {
+  # A mocked data source invents random strings for its attributes. aws_iam_role
+  # validates assume_role_policy at plan time and rejects a random string
+  # ("not a JSON object"), so hand the policy documents a real, empty policy.
+  mock_data "aws_iam_policy_document" {
+    defaults = {
+      json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}"
+    }
+  }
+}
+
+variables {
+  name                  = "unit"
+  region                = "eu-west-1"
+  vpc_id                = "vpc-1"
+  public_subnet_ids     = ["subnet-a", "subnet-b"]
+  task_subnet_ids       = ["subnet-c", "subnet-d"]
+  alb_security_group_id = "sg-alb"
+  app_security_group_id = "sg-app"
+
+  services = {
+    api = {
+      repository    = "amigoscode/amigoscode-api"
+      port          = 8080
+      priority      = 10
+      path_patterns = ["/api/v1/customers*", "/api/v1/auth*"]
+      task_role_arn = "arn:aws:iam::000000000000:role/unit-api-task"
+      secrets = {
+        SPRING_DATASOURCE_PASSWORD = "arn:aws:secretsmanager:eu-west-1:000000000000:secret:rds-master-AbCdEf:password::"
+      }
+    }
+  }
+}
+
+run "unknown_paths_get_a_404" {
+  command = plan
+
+  assert {
+    condition     = aws_lb_listener.http.default_action[0].type == "fixed-response"
+    error_message = "The listener must not forward unknown paths anywhere."
+  }
+
+  assert {
+    condition     = aws_lb_listener.http.default_action[0].fixed_response[0].status_code == "404"
+    error_message = "Unknown paths must return 404."
+  }
+}
+
+run "fargate_targets_are_ips_and_tasks_stay_private" {
+  command = plan
+
+  assert {
+    condition     = aws_lb_target_group.this["api"].target_type == "ip"
+    error_message = "awsvpc/Fargate tasks register by IP."
+  }
+
+  assert {
+    condition     = aws_ecs_service.this["api"].network_configuration[0].assign_public_ip == false
+    error_message = "Tasks get no public IP unless asked for."
+  }
+
+  assert {
+    condition     = aws_ecs_service.this["api"].deployment_circuit_breaker[0].rollback == true
+    error_message = "Failed deployments must roll back."
+  }
+}
+
+run "execution_role_may_read_the_injected_secret" {
+  command = plan
+
+  assert {
+    condition     = length(aws_iam_role_policy.execution_secrets) == 1
+    error_message = "A service with secrets needs the execution-role secrets policy."
+  }
+
+  assert {
+    condition     = one(local.secret_arns) == "arn:aws:secretsmanager:eu-west-1:000000000000:secret:rds-master-AbCdEf"
+    error_message = "The :password:: suffix must be stripped from the ARN."
+  }
+}
+</code></pre>
+<pre><code class="language-text">tests/unit.tftest.hcl... in progress
+  run "unknown_paths_get_a_404"... pass
+  run "fargate_targets_are_ips_and_tasks_stay_private"... pass
+  run "execution_role_may_read_the_injected_secret"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 3 passed, 0 failed.
+</code></pre>
+<p>I ran this against the module as shown in this chapter. Two lessons came out of writing it. First, with a bare <code>mock_provider "aws" {}</code> the very first run fails with <code>Error: "assume_role_policy" contains an invalid JSON policy: not a JSON object</code>: the mock invents a random string for the policy document's <code>json</code>, and the IAM role resource validates its input even during a plan. <code>mock_data</code> gives it a real (empty) policy. That's the general rule of mocks in any language: a mock that returns nonsense can break code that validates its inputs. Second, my first version compared <code>local.secret_arns == ["arn..."]</code> and failed with "LHS and RHS values are of different types" (a tuple versus a list); <code>one(...)</code> sidesteps the type comparison. Why a mock here, when the IAM test used the real provider? The IAM test asserts on JSON the provider renders locally, so the real provider is the point. Here we assert on our own wiring (rule types, flags, a local), and a mock keeps the test free of any provider configuration. I didn't try the ecs test with the real provider.</p>
+</details></div>
+
+<h2 id="stack">Wire it into the stack</h2>
+<p>Here's what Chapter 12 adds to <code>stack/main.tf</code>, below the modules from Chapters 8 to 11 (network, rds, secrets, s3). It's <strong>interim</strong>: one service, and the API still uses the RDS master credentials from Chapter 8.</p>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (addition, INTERIM: api only, master credentials; Ch 17 adds Kafka env, Ch 18 swaps in per-service roles and adds the notification service; final in Ch 25)</figcaption>
+<pre><code class="language-hcl">module "iam" {
+  source = "../modules/iam"
+
+  name           = var.name
+  bucket_arn     = module.s3.bucket_arn
+  jwt_secret_arn = module.secrets.jwt_secret_arn
+  # INTERIM: the api still logs in as the RDS master user, so "its" DB secret is
+  # the RDS-managed master secret. Chapter 18 swaps in a per-service secret.
+  db_secret_arns     = { api = module.rds.master_user_secret_arn }
+  ssm_parameter_arns = values(module.secrets.parameter_arns)
+  tags               = var.tags
+}
+
+# ---- 6. Compute (ECR + ECS Fargate + ALB) -----------------------------------
+module "ecs" {
+  source = "../modules/ecs"
+  count  = var.enable_ecs ? 1 : 0
+
+  name                      = var.name
+  region                    = var.region
+  vpc_id                    = module.network.vpc_id
+  public_subnet_ids         = module.network.public_subnet_ids
+  task_subnet_ids           = var.ecs_assign_public_ip ? module.network.public_subnet_ids : module.network.private_subnet_ids
+  assign_public_ip          = var.ecs_assign_public_ip
+  alb_security_group_id     = module.network.alb_security_group_id
+  app_security_group_id     = module.network.app_security_group_id
+  force_delete_repositories = var.lab_mode
+  tags                      = var.tags
+
+  services = {
+    api = {
+      repository    = "amigoscode/amigoscode-api"
+      image_tag     = var.image_tag
+      port          = 8080
+      priority      = 10
+      desired_count = var.ecs_desired_count
+      path_patterns = ["/api/v1/customers*", "/api/v1/auth*"]
+      task_role_arn = module.iam.task_role_arns["api"]
+      environment = {
+        SPRING_DATASOURCE_URL      = "jdbc:postgresql://${module.rds.address}:${module.rds.port}/${module.rds.db_name}"
+        SPRING_DATASOURCE_USERNAME = module.rds.master_username
+        AWS_REGION                 = var.region
+        AWS_S3_MOCK                = "false"
+        AWS_S3_BUCKETS_CUSTOMER    = module.s3.bucket_name
+      }
+      secrets = {
+        # "&lt;secret arn&gt;:&lt;json key&gt;::" pulls one key out of a JSON secret
+        SPRING_DATASOURCE_PASSWORD = "${module.rds.master_user_secret_arn}:password::"
+        JWT_SECRET                 = module.secrets.jwt_secret_arn
+      }
+    }
+  }
+}
+</code></pre></figure>
+<p>Look at how the pieces from earlier chapters plug in: the network's subnets and security groups (Chapter 8), the RDS-managed master secret injected as the DB password (it's a JSON secret with a <code>password</code> key, hence <code>:password::</code>), the JWT secret from Chapter 9, the bucket from Chapter 10. The app reads none of it directly: everything arrives as environment variables, the same ones we set by hand in Chapter 8 and in Compose. In the final file the JDBC URL and username come from <code>db-bootstrap</code> outputs and Kafka joins the environment; the shape doesn't change.</p>
+<p><code>count = var.enable_ecs ? 1 : 0</code> makes the whole compute layer optional, and <code>task_subnet_ids</code> picks public subnets when tasks get public IPs. In the lab we do that because there's no NAT gateway; on real AWS you'd run tasks in private subnets behind a NAT or VPC endpoints. New stack variables (all four match the final file): <code>enable_ecs</code> (default <code>true</code>), <code>ecs_assign_public_ip</code> (default <code>false</code>), <code>ecs_desired_count</code> (default 1) and <code>image_tag</code> (default <code>"latest"</code>). And new stack outputs:</p>
+<figure class="code"><figcaption>infra/terraform/stack/outputs.tf (additions; these match the repo)</figcaption>
+<pre><code class="language-hcl">output "task_role_arns" {
+  description = "service =&gt; IAM task role."
+  value       = module.iam.task_role_arns
+}
+
+# one() turns a 0-or-1 element list into the element or null - perfect for count-ed modules
+output "alb_dns_name" {
+  description = "ALB DNS name (null when ECS is disabled)."
+  value       = one(module.ecs[*].alb_dns_name)
+}
+
+output "ecr_repository_urls" {
+  description = "service =&gt; ECR repository URL."
+  value       = one(module.ecs[*].repository_urls)
+}
+
+output "ecs_cluster_name" {
+  description = "ECS cluster."
+  value       = one(module.ecs[*].cluster_name)
+}
+</code></pre></figure>
+<p><code>module.ecs</code> has <code>count</code>, so it's a list of zero or one module instances. <code>module.ecs[*].alb_dns_name</code> is a list of zero or one names, and <code>one()</code> turns that into the value or <code>null</code>. Neat, and it reads better than <code>length(module.ecs) &gt; 0 ? module.ecs[0].alb_dns_name : null</code>.</p>
+<p>In <code>envs/localstack</code>, the root gains two variables and three lines in <code>module "stack"</code>, re-exported outputs for the four new stack outputs, and <code>enable_ecs = true</code> in <code>terraform.tfvars</code>:</p>
+<figure class="code"><figcaption>infra/terraform/envs/localstack (additions; these lines match the repo)</figcaption>
+<pre><code class="language-hcl"># variables.tf
+variable "enable_ecs" {
+  description = "Create ECR/ECS/ALB."
+  type        = bool
+  default     = true
+}
+
+variable "ecs_desired_count" {
+  description = "Tasks per ECS service. Set 0 when Docker cannot pull the images (e.g. disk full)."
+  type        = number
+  default     = 1
+}
+
+# main.tf, inside module "stack"
+  enable_ecs           = var.enable_ecs
+  ecs_assign_public_ip = true # no NAT gateway in the lab
+  ecs_desired_count    = var.ecs_desired_count
+</code></pre></figure>
+<div class="callout tf"><p class="t">Terraform: what this adds</p><ul>
+  <li><strong>iam</strong> (2): <code>aws_iam_role.api</code> (<code>fsp-localstack-api-task</code>) and its inline least-privilege policy.</li>
+  <li><strong>ecs</strong> (13): ECR repository + lifecycle policy, cluster with Container Insights, log group <code>/ecs/fsp-localstack/api</code> (7 days), execution role + managed-policy attachment + secrets policy, task definition, service, ALB, target group, listener (default 404), listener rule (priority 10).</li>
+  <li>Outputs: <code>alb_dns_name</code>, <code>ecr_repository_urls</code>, <code>ecs_cluster_name</code>, <code>task_role_arns</code>.</li>
+</ul><p>15 new resources. I counted them with a mocked plan of exactly this interim stack: the plan shows the ecs and iam resources above on top of what Chapters 8 to 11 created, and <code>terraform validate</code> on the interim root says <code>Success! The configuration is valid.</code></p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>stack/main.tf</code>, <kbd>g</kbd><kbd>d</kbd> on <code>module.iam.task_role_arns</code> jumps into <code>modules/iam/outputs.tf</code> (terraform-ls resolves module outputs)</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> searches workspace symbols: type <code>aws_lb_listener</code> to find the listener in the ecs module</li>
+  <li><kbd>]</kbd><kbd>d</kbd> walks through diagnostics if terraform-ls flags a missing variable after you paste the stack block</li>
+</ul></div>
+
+<h2 id="deploy">Push the image, run the smoke test</h2>
+<ol class="steps">
+<li><h4>Apply the grown stack</h4>
+<p><code>infra/scripts/up.sh</code> as in Chapter 8: LocalStack starts (or is already up), and the plan shows the 15 additions. Outputs now include the ALB DNS name and the repository URL. From the course's full run:</p>
+<figure class="code"><figcaption>Outputs (excerpt, course run)</figcaption>
+<pre><code class="language-text">alb_dns_name = "fsp-localstack-alb.elb.localhost.localstack.cloud"
+ecr_repository_urls = {
+  "api" = "000000000000.dkr.ecr.eu-west-1.localhost.localstack.cloud:4566/amigoscode/amigoscode-api"
+  ...
+}
+ecs_cluster_name = "fsp-localstack-cluster"
+</code></pre></figure>
+</li>
+<li><h4>Push with Jib, no Docker involved</h4>
+<figure class="code"><figcaption>Terminal (repo root)</figcaption>
+<pre><code class="language-bash">REPO=$(terraform -chdir=infra/terraform/envs/localstack output -json ecr_repository_urls \
+       | python3 -c 'import json,sys; print(json.load(sys.stdin)["api"])')
+cd backend
+mvn -B -ntp compile jib:build \
+  -Djib.to.image="$REPO:latest" \
+  -Djib.allowInsecureRegistries=true
+</code></pre></figure>
+<p><code>jib:build</code> talks to the registry over its HTTP API directly, so it pushes both architectures as one multi-arch image, and nothing goes through the Docker VM. <code>allowInsecureRegistries</code> is needed because LocalStack's ECR speaks plain HTTP on 4566; never use that flag against a real registry. On the course machine this pushed both service images successfully. Check with <code>aws ecr describe-images --repository-name amigoscode/amigoscode-api</code> (with <code>lib.sh</code> sourced).</p>
+</li>
+<li><h4>Smoke test</h4>
+<p>A <strong>smoke test</strong> asks "is it alive and wired the way we intended?" across the deployed system: cheap, broad, shallow. It's not a substitute for unit tests (it can't tell you <em>why</em>), and unit tests can't replace it (they never touch the real thing). Our <code>smoke.sh</code> uses the AWS CLI, psql and curl. Here are the sections that apply now; Chapter 18 adds the per-service database login checks and Chapter 25 runs the full script.</p>
+<figure class="code"><figcaption>infra/scripts/smoke.sh (excerpt: header, helpers, network, RDS instance, ECS/ECR/ALB)</figcaption>
+<pre><code class="language-bash">#!/usr/bin/env bash
+# Smoke test of the deployed LocalStack infrastructure. Exit code = number of failures.
+source "$(dirname "$0")/lib.sh"
+set +e # count failures instead of stopping at the first one
+FAILURES=0
+NAME=fsp-localstack
+check() { # check "&lt;description&gt;" &lt;command...&gt;
+  local desc=$1; shift
+  if "$@" &gt;/dev/null 2&gt;&amp;1; then ok "$desc"; else fail "$desc"; fi
+}
+eq() { [[ "$1" == "$2" ]]; }
+
+log "LocalStack"
+check "health endpoint answers" curl -sf "$AWS_ENDPOINT_URL/_localstack/health"
+
+log "Network"
+VPC=$(aws ec2 describe-vpcs --filters "Name=tag:Name,Values=$NAME-vpc" --query 'Vpcs[0].VpcId' --output text)
+check "VPC $VPC exists" eq "${VPC:0:4}" "vpc-"
+check "4 subnets (2 public, 2 private)" eq "$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" --query 'length(Subnets)')" "4"
+# ... DB security group: exactly one ingress rule, 5432 from the app SG
+
+log "RDS"
+read -r STATUS PUBLIC ENC VERSION HOST PORT &lt;&lt;&lt;"$(aws rds describe-db-instances --db-instance-identifier "$NAME-postgres" \
+  --query 'DBInstances[0].[DBInstanceStatus,PubliclyAccessible,StorageEncrypted,EngineVersion,Endpoint.Address,Endpoint.Port]' --output text)"
+check "instance available" eq "$STATUS" "available"
+check "not publicly accessible" eq "$PUBLIC" "False"
+check "storage encrypted" eq "$ENC" "True"
+echo "     engine $VERSION at $HOST:$PORT"
+
+log "ECS / ECR / ALB"
+if ALB=$(tf_out alb_dns_name 2&gt;/dev/null) &amp;&amp; [[ -n "$ALB" &amp;&amp; "$ALB" != "null" ]]; then
+  check "ECS cluster ACTIVE" eq "$(aws ecs describe-clusters --clusters "$NAME-cluster" --query 'clusters[0].status' --output text)" "ACTIVE"
+  check "ECR repo amigoscode/amigoscode-api" aws ecr describe-repositories --repository-names amigoscode/amigoscode-api
+  check "ALB default route returns 404" eq "$(curl -s -o /dev/null -w '%{http_code}' "http://$ALB:4566/does-not-exist")" "404"
+  # (the full script also prints the running task count per service)
+else
+  echo "     (ECS disabled)"
+fi
+
+echo
+if [[ $FAILURES -eq 0 ]]; then ok "all checks passed"; else fail "$FAILURES check(s) failed"; fi
+exit "$FAILURES"
+</code></pre></figure>
+<p>Patterns worth stealing: <code>set +e</code> plus a <code>check</code> function that counts failures instead of dying on the first one (a smoke test should tell you <em>everything</em> that's broken); the exit code is the number of failures, so CI can gate on it; and LocalStack serves every ALB on the edge port, hence <code>http://$ALB:4566</code> (on AWS it would be port 80 or 443).</p>
+<figure class="code"><figcaption>Output: the matching sections from the course's full run</figcaption>
+<pre><code class="language-text">==&gt; LocalStack
+  ✔ health endpoint answers
+==&gt; Network
+  ✔ VPC vpc-3a320b9cec3cbeb4e exists
+  ✔ 4 subnets (2 public, 2 private)
+  ✔ DB SG: exactly one ingress rule, 5432 from app SG only
+==&gt; RDS
+  ✔ instance available
+  ✔ not publicly accessible
+  ✔ storage encrypted
+     engine 18 at localhost.localstack.cloud:4510
+==&gt; ECS / ECR / ALB
+  ✔ ECS cluster ACTIVE
+  ✔ ECR repo amigoscode/amigoscode-api
+  ✔ ALB default route returns 404
+     ECS running tasks: api=0 notification=0
+</code></pre></figure>
+<p>Every check green, and yet look at the last line: <strong>zero running tasks</strong>. Which brings us to the honest part.</p>
+</li>
+</ol>
+
+<h2 id="honest">What didn't work here, and why</h2>
+<p>LocalStack runs ECS tasks as real Docker containers on your machine: it pulls the image from its own ECR into your Docker daemon and starts it. On the course machine that's where it stopped:</p>
+<ol>
+  <li>The first attempt ran with an <strong>empty</strong> ECR (Terraform creates the repository and the service in the same apply, before anyone has pushed). The task failed to start with an <code>APIError ... 404</code>: no such image. That's expected, and the circuit breaker would roll back a real deployment for the same reason. The fix is ordering: create the repository, push, then raise <code>desired_count</code>.</li>
+  <li>After pushing, the pull into Docker failed with <code>no space left on device</code>: the Docker Desktop VM disk was full. Not a Terraform problem, not an ECS problem; a laptop problem.</li>
+  <li>So the services were parked with <code>ecs_desired_count = 0</code> (that's why the variable exists, and why its description says "set 0 when Docker cannot pull the images"). Everything else (cluster, task definition, service, ALB, rules, logs, roles) was created and verified.</li>
+</ol>
+<p>Which means some things in this chapter are <strong>not</strong> verified live: tasks actually running on Fargate-in-LocalStack, the secret injection through <code>valueFrom ...:password::</code>, and log streaming from tasks to CloudWatch. They're validated by Terraform and by the module test you wrote, and they're the standard AWS mechanisms, but I won't pretend I watched them work on this machine. If your Docker has room, set <code>ecs_desired_count = 1</code> after the push and you'll be the one who sees it.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>This is what real infrastructure work looks like, by the way: 90% of it works, one piece fails for a reason that has nothing to do with your code, and the professional move is to isolate it (a variable to park the service), document precisely what is and isn't verified, and find another way to prove the rest. The course routed the ALB to the API running on the host instead (the mission below), which proved the listener rules, the target group and the security setup end to end. Writing "it all works" when it doesn't is how outages are born.</p></div>
+<div class="callout warn"><p class="t">Gotcha: LocalStack's ALB with no healthy targets</p><p>A forward rule whose target group has no targets returns <code>200 {}</code> on LocalStack. Real AWS returns <code>503</code>. If your smoke test checks "the API route answers 200", it passes on the emulator with zero tasks running. Check the response body or a specific header, not just the status.</p></div>
+
+<div class="quiz" data-answer="c"><p class="q">ECS starts a new task. Which role does it use to fetch <code>SPRING_DATASOURCE_PASSWORD</code> from Secrets Manager?</p><div class="opts">
+<button data-k="a" type="button">The api task role, because the secret belongs to the api</button>
+<button data-k="b" type="button">No role: Secrets Manager values in task definitions are public within the account</button>
+<button data-k="c" type="button">The execution role, before the container starts</button>
+</div><p class="explain">Injection happens before your code runs, so it's done by the ECS agent with the execution role; that's why the ecs module grants <code>secretsmanager:GetSecretValue</code> on exactly the referenced ARNs to the execution role. The task role's <code>ReadOwnSecrets</code> statement is for code that reads secrets itself at runtime.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: run as non-root</p><p>Our image has no <code>User</code> in its config, so the JVM runs as root inside the container. On Fargate that's contained, but defence in depth says don't. Jib supports <code>&lt;container&gt;&lt;user&gt;</code> in the plugin configuration to run as a numeric user, and distroless images default to a non-root user. The repo doesn't do this today; if you add it, test that the app can still write anywhere it needs to (it shouldn't need to write anywhere: logs go to stdout, files go to S3).</p></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>The container world loves boats. Docker's logo is a whale carrying containers, "Kubernetes" is Greek for helmsman or pilot, Helm is its package manager, and a jib is the triangular sail at the front of a ship. The metaphor is the point: a shipping container works on any ship, crane or truck because its outside is standardised, whatever is inside.</p></div>
+
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Need to look at ECS from the terminal? <code>aws ecs describe-services --cluster fsp-localstack-cluster --services api --query 'services[0].[status,desiredCount,runningCount,events[0].message]'</code> shows the service's most recent event, which is usually the reason a task won't start ("unable to pull", "failed health checks"). On real AWS, <code>aws logs tail /ecs/fsp-localstack/api --follow</code> is the fastest way to read the app's logs.</p></div>
+
+<h2 id="mission">Mission: prove the load balancer without ECS</h2>
+<div class="mission"><p class="t">Route ALB traffic to the API running on your host</p>
+<p>ECS can't start tasks on a full disk, but the ALB, listener rule and target group exist. Prove they work: run the API on your machine (as in Chapter 8, on port 18080, against RDS), register your host as a target in the api target group, and show that through the ALB (a) an unknown path gets the 404 JSON, (b) a bad login gets 401 from the API, and (c) <code>GET /api/v1/customers</code> without a token gets 403 from Spring Security.</p>
+<details><summary>Hint</summary><p>Inside Docker Desktop, the host is reachable as <code>host.docker.internal</code>, which resolves to <code>192.168.65.254</code>. Target groups of type <code>ip</code> accept <code>Id=&lt;ip&gt;,Port=&lt;port&gt;,AvailabilityZone=all</code> for IPs outside the VPC. Find the target group ARN with <code>aws elbv2 describe-target-groups --names fsp-localstack-api</code>. Remember the edge port: <code>http://fsp-localstack-alb.elb.localhost.localstack.cloud:4566</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-bash">source infra/scripts/lib.sh
+TG=$(aws elbv2 describe-target-groups --names fsp-localstack-api \
+     --query 'TargetGroups[0].TargetGroupArn' --output text)
+aws elbv2 register-targets --target-group-arn "$TG" \
+  --targets Id=192.168.65.254,Port=18080,AvailabilityZone=all
+
+ALB=http://fsp-localstack-alb.elb.localhost.localstack.cloud:4566
+curl -s -w ' %{http_code}\n' $ALB/nope
+curl -s -o /dev/null -w '%{http_code}\n' -X POST $ALB/api/v1/auth/login \
+     -H 'Content-Type: application/json' -d '{"username":"nobody@example.com","password":"wrong"}'
+curl -s -o /dev/null -w '%{http_code}\n' $ALB/api/v1/customers
+</code></pre>
+<pre><code class="language-text">/nope                          -&gt; 404 {"error":"no route"}
+/api/v1/auth/login (bad creds) -&gt; 401   (api)
+/api/v1/customers (no token)   -&gt; 403   (api: Spring Security)
+</code></pre>
+<p>Those three results are from the course's verification run (which also registered the notification service on its rule in Chapter 18's setup). Each status proves a different layer: 404 came from the ALB's default action without touching the app; 401 proves the listener rule forwarded <code>/api/v1/auth*</code> to the target group and the API answered; 403 proves the same for <code>/api/v1/customers*</code> and that Spring Security (Chapter 9) is doing its job behind the load balancer. Deregister afterwards with <code>aws elbv2 deregister-targets</code> using the same target spec. Bonus question: why does this prove the routing but <em>not</em> the security groups? (Answer: on LocalStack, security groups aren't enforced for traffic to the host, and your host isn't in the app SG anyway. On AWS, the target would have to be inside the VPC and in the app SG.)</p>
+</details></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>An image is layers + config + manifest, content-addressed. Order layers by change frequency; pin by digest or unique tag.</li>
+  <li>Jib builds reproducible, well-layered images from Maven without a Dockerfile or a daemon: <code>jib:dockerBuild</code> (local Docker), <code>jib:build</code> (registry), <code>jib:buildTar</code> (file). A commit re-pushes ~47 kB.</li>
+  <li>Base images trade tools for attack surface: full JDK, JRE, distroless. No shell means no shell health checks.</li>
+  <li>Compose: service names for in-network addresses, <code>depends_on: service_healthy</code> for ordered startup, env vars for everything that differs.</li>
+  <li>ECS: cluster, task definition, task, service. Fargate + <code>awsvpc</code> gives each task an IP, so target groups are <code>ip</code>-typed.</li>
+  <li>Two roles: the <strong>execution role</strong> pulls, injects secrets and writes logs; the <strong>task role</strong> is what your code can do. Both least privilege, and the IAM policy is unit-tested with the real provider in plan mode.</li>
+  <li>One ALB, path rules by priority, an explicit 404 default. Secrets reach the container as references, never in the task definition.</li>
+  <li>On this machine ECS tasks couldn't pull images (full Docker disk). We parked them with <code>ecs_desired_count = 0</code>, verified everything else, and said so.</li>
+</ul>
+<p>Part B is done: the customer API is built, tested, containerised and described as infrastructure. Next we give it a face. <a href="13-react-app.html">Chapter 13: The React app from zero</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

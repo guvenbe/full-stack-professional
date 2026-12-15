@@ -10,4 +10,5 @@ localstack/.volume/
 crash.log
 # lock files belong to ROOT modules (envs/*) only, not to reusable modules
 terraform/modules/**/.terraform.lock.hcl
+terraform/stack/.terraform.lock.hcl
 terraform/envs/aws/terraform.tfvars

@@ -112,3 +112,34 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+# ---- Optional services (all off by default) ---------------------------------
+variable "enable_assistant" {
+  description = "Deploy assistant-service: database \"assistant\" (+ pgvector), task role, placeholder Anthropic key secret, ECS service on /api/v1/assistant*."
+  type        = bool
+  default     = false
+}
+
+variable "enable_pgvector_extension" {
+  description = "With enable_assistant: let Terraform (as the RDS master user) CREATE EXTENSION vector in the assistant database. Set false if the server has no pgvector."
+  type        = bool
+  default     = true
+}
+
+variable "assistant_corpus_path" {
+  description = "ASSISTANT_CORPUS_PATH inside the assistant container. The image ships no corpus; mount one (e.g. EFS) or bake it in. A missing directory is logged, not fatal."
+  type        = string
+  default     = "/corpus"
+}
+
+variable "enable_realtime" {
+  description = "Deploy the Rust pipeline: event-gateway (WS/SSE via the ALB) and event-analytics (HTTP via the ALB, gRPC 50051 internal only, Cloud Map)."
+  type        = bool
+  default     = false
+}
+
+variable "realtime_cors_allowed_origins" {
+  description = "CORS_ALLOWED_ORIGINS of event-analytics (the Dioxus dashboard's origin)."
+  type        = string
+  default     = "http://localhost:8085,http://127.0.0.1:8085"
+}

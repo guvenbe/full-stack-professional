@@ -104,3 +104,18 @@ output "frontend_website_endpoint" {
   description = "S3 website endpoint."
   value       = one(module.frontend[*].website_endpoint)
 }
+
+output "anthropic_api_key_secret_name" {
+  description = "Secret to fill with `aws secretsmanager put-secret-value` (null unless enable_assistant)."
+  value       = try(module.secrets.placeholder_secret_names["anthropic-api-key"], null)
+}
+
+output "db_extensions" {
+  description = "\"service/extension\" => database (e.g. assistant/vector)."
+  value       = module.db_bootstrap.extensions
+}
+
+output "service_discovery_namespace" {
+  description = "Cloud Map namespace for internal service-to-service calls (null unless a service is discoverable)."
+  value       = one(module.ecs[*].discovery_namespace)
+}

@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 19: The Activity page and API contracts · Full Stack Greenfield</title>
+<meta name="claude:search" content="Add an Activity page to both frontends that reads the notification service: React (notificationClient, notificationTypes, a polling useNotifications hook, a Chakra timeline) and Angular (NotificationService, a signals-based ActivityComponent with a PrimeNG timeline, a guarded /activity route). Contract-first: one shared JSON fixture, contracts/notification-response.example.json, feeds MSW in React and HttpTestingController in Angular, and contract-guard tests stop the WELCOME versus CUSTOMER_REGISTERED mismatch. Test maps, real runs and line-by-line dissection for both frameworks, plus Pact and schema registries as further reading.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part D · Events</p>
+    <p class="kicker">Chapter 19</p>
+    <h1>One JSON file that keeps three codebases honest</h1>
+    <p class="lede">Both frontends get an Activity page that shows what the notification service did. The page is quick to build. The point of the chapter is the contract between them: a shared fixture that every test reads, so the frontends can't quietly drift away from what the API really returns.</p>
+    <div class="meta"><span>~75 min</span><span>React 19 + Chakra 3</span><span>Angular 22 + PrimeNG</span><span>MSW</span><span>HttpTestingController</span><span>Contract tests</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 320" role="img" aria-label="A JSON file in the middle labelled the contract. Arrows go from it to the React tests through MSW, to the Angular tests through HttpTestingController, and to a provider test in the notification service. All three sides read the same file.">
+      <defs>
+        <marker id="g19h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g19h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="180" y="110" width="160" height="100" rx="12" stroke="#ff7a1a" stroke-width="2.4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="20" y="30" width="140" height="64" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="360" y="30" width="140" height="64" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="248" width="140" height="56" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M180 135L164 90" stroke="#ff7a1a" stroke-width="2" marker-end="url(#g19h2)"/>
+        <path d="M340 135L356 90" stroke="#ff7a1a" stroke-width="2" marker-end="url(#g19h2)"/>
+        <path d="M260 210V244" stroke="#ff7a1a" stroke-width="2" marker-end="url(#g19h2)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600">
+        <text x="260" y="146" text-anchor="middle">contracts/</text>
+        <text x="90" y="58" text-anchor="middle">React</text>
+        <text x="430" y="58" text-anchor="middle">Angular</text>
+        <text x="260" y="272" text-anchor="middle">Java provider</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+        <text x="260" y="168" text-anchor="middle">notification-response</text>
+        <text x="260" y="186" text-anchor="middle">.example.json</text>
+        <text x="90" y="78" text-anchor="middle">MSW handlers</text>
+        <text x="430" y="78" text-anchor="middle">HttpTestingController</text>
+        <text x="260" y="292" text-anchor="middle">record matches file</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="designing">What we're designing: a page, and an agreement</h2>
+<p>The notification service from <a href="18-notification-service.html">Chapter 18</a> stores a row every time a customer registers, changes their profile or is deleted, and it serves them at <code>GET /api/v1/notifications</code>. Now the people using our apps should see that feed. Both frontends get an <strong>Activity</strong> page: newest event first, a coloured badge per type, a counter per type, and an empty state and an error state that are pleasant to look at. React also polls every five seconds, so a sign-up in another tab shows up by itself.</p>
+<p>That part is a normal afternoon of UI work. The interesting problem is one layer down. For the first time, a frontend reads data from a service whose code lives in another folder, written in another language, tested by another test suite. Each side tests itself in isolation and mocks the other. So who makes sure the mock is <em>true</em>?</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 330" role="img" aria-label="Two vocabularies. The customer API publishes Kafka events with event types CUSTOMER_REGISTERED, CUSTOMER_UPDATED and CUSTOMER_DELETED. The notification service translates them into its own NotificationType values WELCOME, PROFILE_UPDATED and GOODBYE, which the REST API returns. The frontends must key their badges on the REST values. A dashed red arrow shows the mistake: a frontend keyed on the Kafka event names renders every item as a grey Event badge.">
+  <defs>
+    <marker id="g19v1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g19v2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="60" width="170" height="150" rx="12"/>
+  <text class="ttl" x="105" y="88" text-anchor="middle">Kafka event</text>
+  <text class="sm" x="105" y="116" text-anchor="middle">CUSTOMER_REGISTERED</text>
+  <text class="sm" x="105" y="140" text-anchor="middle">CUSTOMER_UPDATED</text>
+  <text class="sm" x="105" y="164" text-anchor="middle">CUSTOMER_DELETED</text>
+  <text class="sm" x="105" y="196" text-anchor="middle">internal to the backend</text>
+  <rect class="box sky" x="250" y="80" width="170" height="110" rx="12"/>
+  <text class="ttl" x="335" y="108" text-anchor="middle">notification-svc</text>
+  <text class="sm" x="335" y="132" text-anchor="middle">templates translate</text>
+  <text class="sm" x="335" y="152" text-anchor="middle">event → notification</text>
+  <rect class="box hl" x="480" y="60" width="170" height="150" rx="12"/>
+  <text class="ttl acc" x="565" y="88" text-anchor="middle">REST type</text>
+  <text class="sm" x="565" y="116" text-anchor="middle">WELCOME</text>
+  <text class="sm" x="565" y="140" text-anchor="middle">PROFILE_UPDATED</text>
+  <text class="sm" x="565" y="164" text-anchor="middle">GOODBYE</text>
+  <text class="sm" x="565" y="196" text-anchor="middle">the public contract</text>
+  <rect class="box" x="710" y="60" width="170" height="150" rx="12"/>
+  <text class="ttl" x="795" y="88" text-anchor="middle">Badges</text>
+  <text class="sm" x="795" y="116" text-anchor="middle">Registered (green)</text>
+  <text class="sm" x="795" y="140" text-anchor="middle">Updated (blue)</text>
+  <text class="sm" x="795" y="164" text-anchor="middle">Deleted (red)</text>
+  <path class="ln" d="M190 135H246" marker-end="url(#g19v1)"/>
+  <path class="ln" d="M420 135H476" marker-end="url(#g19v1)"/>
+  <path class="ln acc" d="M650 135H706" marker-end="url(#g19v2)"/>
+  <path class="ln" d="M105 210C105 290 795 290 795 214" stroke-dasharray="6 5" marker-end="url(#g19v1)"/>
+  <text class="sm" x="450" y="300" text-anchor="middle">keyed on the wrong vocabulary: every item becomes a grey "Event", every counter 0</text>
+</svg>
+<figcaption>Two enums with similar meanings and different names. The frontends must speak the REST vocabulary on the right, never the Kafka one on the left.</figcaption>
+</figure>
+
+<h3>The bug that two green test suites let through</h3>
+<p>Here's what happened in the original build of this project, and why this chapter does things in a particular order. The notification service's tests asserted that a registration produces <code>type = WELCOME</code>. True: that's its own enum. The React tests mocked the notification API with <code>type: 'CUSTOMER_REGISTERED'</code>. Also "true", in a way: that's the Kafka event name, the one the frontend author had in mind from Chapter 17. The Angular tests did the same. Every suite was green and every pull request was green. In a real browser the Activity page drew every event as a grey "Event" badge with a question-mark icon, and all three counters stayed at zero.</p>
+<p>It was found by the full-stack end-to-end test you'll write in <a href="20-e2e.html">Chapter 20</a>, which is the only kind of test that runs both sides for real. That chapter tells the detective story. Here we build it the way we'd build it the second time: <strong>contract first</strong>, so the mistake can't be made quietly in the first place.</p>
+<div class="callout theory"><p class="t">Theory: mocks encode beliefs</p>
+<p>Every mock is a claim: "the other side behaves like this". A test that uses a mock checks your code <em>against that claim</em>. If the claim is wrong, the test is green and the production behaviour is broken, both at once. Unit tests can't catch a wrong belief about a neighbour; they can only make it consistent. Three things can: an end-to-end test (slow, catches it late), a <strong>shared fixture</strong> that both sides read (cheap, catches drift if both sides really use it), and a <strong>consumer-driven contract</strong> tool such as Pact (more set-up, catches it automatically). This chapter does the second one properly and points at the third.</p></div>
+
+<h2 id="contract">Contract first: write the JSON before any code</h2>
+<p>Before a single component, we write down what the API returns. Not a description, an <em>example</em>: a real response, valid against the real Java record, covering every value of every enum. It lives at the repo root, owned by nobody's <code>src/</code> folder, because it belongs to all of them.</p>
+<figure class="code"><figcaption>contracts/notification-response.example.json</figcaption>
+<pre><code class="language-json">[
+  {
+    "id": 1,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e01",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "WELCOME",
+    "subject": "Welcome to Amigoscode, Jamila!",
+    "message": "Hi Jamila, thanks for registering with Amigoscode. Your account is ready to use.",
+    "sentAt": "2026-12-13T10:00:00Z"
+  },
+  {
+    "id": 2,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e02",
+    "customerId": 1,
+    "recipientEmail": "jamila@amigoscode.com",
+    "recipientName": "Jamila",
+    "type": "PROFILE_UPDATED",
+    "subject": "Your profile was updated",
+    "message": "Hi Jamila, the details of your Amigoscode profile were just updated. If this wasn't you, please contact support.",
+    "sentAt": "2026-12-13T11:00:00Z"
+  },
+  {
+    "id": 3,
+    "eventId": "3f2b8c1e-6d4a-4b9e-9c1a-0a1b2c3d4e03",
+    "customerId": 2,
+    "recipientEmail": "ali@amigoscode.com",
+    "recipientName": "Ali",
+    "type": "GOODBYE",
+    "subject": "Goodbye from Amigoscode",
+    "message": "Hi Ali, your Amigoscode account has been deleted. We're sorry to see you go!",
+    "sentAt": "2026-12-13T09:00:00Z"
+  }
+]</code></pre></figure>
+<p>Read it against <code>NotificationResponse</code> from Chapter 18: nine fields, same names, same types once serialized (<code>UUID</code> and <code>Instant</code> become strings, <code>Long</code> becomes a number). The three items are chosen on purpose:</p>
+<ul>
+  <li><strong>One item per <code>NotificationType</code>.</strong> A test can then say "for every type in the fixture, the UI has a label", and that sentence covers the whole enum.</li>
+  <li><strong>Times out of order</strong> (10:00, 11:00, 09:00). If a frontend forgets to sort newest-first, a test that expects <code>PROFILE_UPDATED, WELCOME, GOODBYE</code> fails. Sorted data in a fixture hides sorting bugs.</li>
+  <li><strong>Two customers</strong>, so "filter by customer" stays testable later.</li>
+  <li>Real-looking subjects and messages, copied from the templates, so a test can assert on visible text.</li>
+</ul>
+<p>The array shape matches what <code>GET /api/v1/notifications</code> really returns: <code>NotificationController</code> returns <code>getContent()</code>, a plain list. We'll still make both clients accept a Spring <code>Page</code> (<code>{ content: [...] }</code>), because "return the Page" is a one-line backend change someone will make one day, and the clients shouldn't break when it happens.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 340" role="img" aria-label="Who reads the shared fixture. React: handlers.js imports it and MSW serves it to Notifications.test, notificationClient.test and the contract guard in notificationTypes.test. Angular: testing/notification-contract.ts imports it, and the service spec and activity component spec flush it through HttpTestingController. Notification service: a provider test deserializes it into NotificationResponse, which is this chapter's mission. Dashed: Playwright mocks and the Chapter 20 end-to-end run against the real service.">
+  <defs>
+    <marker id="g19c1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g19c2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box hl" x="350" y="130" width="200" height="80" rx="12"/>
+  <text class="ttl acc" x="450" y="160" text-anchor="middle">shared fixture</text>
+  <text class="sm" x="450" y="182" text-anchor="middle">contracts/*.example.json</text>
+  <rect class="box" x="20" y="30" width="270" height="130" rx="12"/>
+  <text class="ttl" x="155" y="56" text-anchor="middle">React (Vitest)</text>
+  <text class="sm" x="155" y="80" text-anchor="middle">test/handlers.js → MSW server</text>
+  <text class="sm" x="155" y="102" text-anchor="middle">Notifications.test.jsx (8)</text>
+  <text class="sm" x="155" y="122" text-anchor="middle">notificationClient.test.js (9)</text>
+  <text class="sm" x="155" y="142" text-anchor="middle">notificationTypes.test.js (3, guard)</text>
+  <rect class="box" x="610" y="30" width="270" height="130" rx="12"/>
+  <text class="ttl" x="745" y="56" text-anchor="middle">Angular (Vitest)</text>
+  <text class="sm" x="745" y="80" text-anchor="middle">testing/notification-contract.ts</text>
+  <text class="sm" x="745" y="102" text-anchor="middle">notification.service.spec.ts (2)</text>
+  <text class="sm" x="745" y="122" text-anchor="middle">activity.component.spec.ts (5, guard)</text>
+  <text class="sm" x="745" y="142" text-anchor="middle">flushed via HttpTestingController</text>
+  <rect class="box sky" x="335" y="250" width="230" height="70" rx="12"/>
+  <text class="ttl" x="450" y="276" text-anchor="middle">notification-service</text>
+  <text class="sm" x="450" y="298" text-anchor="middle">provider test (your mission)</text>
+  <rect class="box" x="20" y="230" width="230" height="80" rx="12" stroke-dasharray="6 5"/>
+  <text class="lbl" x="135" y="262" text-anchor="middle">Playwright mocks (Ch 14/16)</text>
+  <text class="sm" x="135" y="282" text-anchor="middle">use the same type values</text>
+  <rect class="box" x="650" y="230" width="230" height="80" rx="12" stroke-dasharray="6 5"/>
+  <text class="lbl" x="765" y="262" text-anchor="middle">Full-stack E2E (Ch 20)</text>
+  <text class="sm" x="765" y="282" text-anchor="middle">no fixture: the real thing</text>
+  <path class="ln acc" d="M350 150L294 120" marker-end="url(#g19c2)"/>
+  <path class="ln acc" d="M550 150L606 120" marker-end="url(#g19c2)"/>
+  <path class="ln acc" d="M450 210V246" marker-end="url(#g19c2)"/>
+  <path class="ln" d="M350 195L254 250" stroke-dasharray="6 5" marker-end="url(#g19c1)"/>
+</svg>
+<figcaption>Consumers and provider read one file. If the service changes its JSON, the provider test fails. If a frontend stops matching the file, its own tests fail. Neither side can drift silently.</figcaption>
+</figure>
+
+<div class="callout senior"><p class="t">Senior's note</p>
+<p>A shared fixture is only a contract if <em>both</em> sides test against it. Most teams stop halfway: the frontends read the file, and nobody checks the file against the service. Then it's just a well-organised mock that rots slowly. The mission at the end of this chapter closes the loop with a ten-line provider test. It's the cheapest thing in this chapter and the one I'd fight hardest to keep.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>The fixture (done above).</li>
+  <li>React: an env variable, <code>notificationClient.js</code>, <code>notificationTypes.js</code>, the <code>useNotifications</code> hook, <code>Notifications.jsx</code>, a route and a sidebar link. Tests through MSW and the fixture.</li>
+  <li>Angular: the <code>Notification</code> model, <code>NotificationService</code>, <code>ActivityComponent</code>, the guarded <code>/activity</code> route and a menu entry. Specs through <code>HttpTestingController</code> and the same fixture.</li>
+  <li>Contract guards in both apps, and a real look at what they print when the contract drifts.</li>
+  <li>Playwright additions: the mocked backend learns <code>/api/v1/notifications</code>, and a tagged full-stack spec waits for Chapter 20.</li>
+  <li>Done = 20 React tests and 7 Angular tests green, and the Activity page showing a green "Registered" badge after a real sign-up.</li>
+</ul>
+
+<h2 id="react">React: the Activity page</h2>
+<ol class="steps">
+<li><h4>Point the app at the second service</h4>
+<p>Add one line to <code>frontend/react/.env</code> (from <a href="13-react-app.html">Chapter 13</a>):</p>
+<figure class="code"><figcaption>frontend/react/.env (for now: Chapter 22 adds the assistant URL)</figcaption>
+<pre><code class="language-properties">VITE_API_BASE_URL=http://localhost:8080
+VITE_NOTIFICATION_API_BASE_URL=http://localhost:8081</code></pre></figure>
+<p>Vitest reads the same file, so in tests MSW will pretend to be <code>http://localhost:8081</code>. Restart <code>npm run dev</code>: Vite reads <code>.env</code> only at startup.</p>
+<p>The container from <a href="14-react-testing-deploy.html">Chapter 14</a> regenerates <code>.env</code> from build args, so it needs the new URL too. In <code>frontend/react/Dockerfile</code> add <code>ARG notification_api_base_url=http://localhost:8081</code> and a second <code>VITE_NOTIFICATION_API_BASE_URL=%s</code> line to the <code>printf</code>; in the compose <code>amigoscode-react</code> service add <code>notification_api_base_url: http://localhost:8081</code> under <code>args</code> and <code>notification-service</code> under <code>depends_on</code>. Chapter 22 does the same for the assistant and shows the final files.</p>
+</li>
+<li><h4>The client: one GET, two normalisations</h4>
+<figure class="code"><figcaption>frontend/react/src/services/notificationClient.js</figcaption>
+<pre><code class="language-javascript">// Talks to the notification-service (a separate Spring Boot app, default :8081)
+// which records an event every time a customer is registered / updated / deleted.
+import axios from 'axios';
+import { getAuthConfig } from './client.js';
+
+const NOTIFICATION_API_BASE_URL = () =&gt; import.meta.env.VITE_NOTIFICATION_API_BASE_URL;
+
+/**
+ * The endpoint may return either a plain JSON array or a Spring Data `Page`
+ * ({ content: [...], totalElements, ... }). Normalise both to an array.
+ */
+export const toNotificationList = (data) =&gt; {
+    if (Array.isArray(data)) return data;
+    if (data &amp;&amp; Array.isArray(data.content)) return data.content;
+    return [];
+};
+
+/** Newest first. Items without a date sink to the bottom. */
+export const sortNewestFirst = (notifications) =&gt;
+    [...notifications].sort(
+        (a, b) =&gt; (Date.parse(b.sentAt) || 0) - (Date.parse(a.sentAt) || 0)
+    );
+
+export const getNotifications = async () =&gt; {
+    const res = await axios.get(
+        `${NOTIFICATION_API_BASE_URL()}/api/v1/notifications`,
+        getAuthConfig()
+    );
+    return sortNewestFirst(toNotificationList(res.data));
+};</code></pre></figure>
+<p>Three small exported functions instead of one clever one, so each can be tested on its own. <code>toNotificationList</code> accepts an array, a <code>Page</code>, or junk (returns <code>[]</code> rather than crashing the page on <code>null</code>). <code>sortNewestFirst</code> copies before sorting (<code>[...notifications]</code>), because <code>Array.prototype.sort</code> sorts <em>in place</em> and mutating data you didn't create is how React state bugs start. <code>Date.parse(...) || 0</code> sends items without a valid date to the bottom instead of producing <code>NaN</code> comparisons, which make sort order undefined. <code>getAuthConfig()</code> is the same helper the customer calls use (Chapter 13): the notification service accepts the backend's JWT, so we just send it.</p>
+</li>
+<li><h4>notificationTypes.js: the one place that knows the vocabulary</h4>
+<figure class="code"><figcaption>frontend/react/src/components/notifications/notificationTypes.js</figcaption>
+<pre><code class="language-javascript">import { FiEdit3, FiHelpCircle, FiUserPlus, FiUserX } from "react-icons/fi";
+
+// One place that decides how each notification type looks.
+// Keys are the values of notification-service's NotificationType enum, i.e. what
+// GET /api/v1/notifications returns in `type` (see contracts/notification-response.example.json).
+// NOT the Kafka event types (CUSTOMER_REGISTERED/...): the service translates those.
+export const NOTIFICATION_TYPES = {
+    WELCOME:         { label: "Registered", icon: FiUserPlus, colorPalette: "green" },
+    PROFILE_UPDATED: { label: "Updated",    icon: FiEdit3,    colorPalette: "blue" },
+    GOODBYE:         { label: "Deleted",    icon: FiUserX,    colorPalette: "red" },
+};
+
+const UNKNOWN_TYPE = { label: "Event", icon: FiHelpCircle, colorPalette: "gray" };
+
+export const typeMeta = (type) =&gt; NOTIFICATION_TYPES[type] ?? UNKNOWN_TYPE;
+
+const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
+const UNITS = [
+    ["year", 60 * 60 * 24 * 365],
+    ["month", 60 * 60 * 24 * 30],
+    ["week", 60 * 60 * 24 * 7],
+    ["day", 60 * 60 * 24],
+    ["hour", 60 * 60],
+    ["minute", 60],
+    ["second", 1],
+];
+
+/** "5 minutes ago", "now", "yesterday"... */
+export const timeAgo = (isoDate, now = Date.now()) =&gt; {
+    const time = Date.parse(isoDate);
+    if (Number.isNaN(time)) return "";
+    const diffSeconds = Math.round((time - now) / 1000);
+    for (const [unit, seconds] of UNITS) {
+        if (Math.abs(diffSeconds) &gt;= seconds || unit === "second") {
+            return rtf.format(Math.round(diffSeconds / seconds), unit);
+        }
+    }
+    return "";
+};</code></pre></figure>
+<p>This file is where the contract lands in React. The keys are the REST values, and the comment says so in capital letters, because the next person to touch this file will have Kafka in their head too. <code>typeMeta</code> never returns <code>undefined</code>: an unknown type gets a neutral grey "Event". That's graceful degradation, so a new backend type renders instead of crashing. It's also exactly the symptom of the original bug, which is why the fallback alone is not enough and we need the contract guard test below. <code>timeAgo</code> uses <code>Intl.RelativeTimeFormat</code>, built into every modern browser and Node, instead of a date library.</p>
+<div class="callout fact"><p class="t">Fun fact</p>
+<p>With <code>numeric: "auto"</code>, <code>Intl.RelativeTimeFormat</code> turns <code>-1 day</code> into "yesterday" and <code>0 seconds</code> into "now"; with the default <code>numeric: "always"</code> you'd get "1 day ago" and "in 0 seconds". The browser ships the wording for hundreds of locales, so <code>new Intl.RelativeTimeFormat("de", { numeric: "auto" }).format(-1, "day")</code> gives "gestern" with no translation file at all.</p></div>
+</li>
+<li><h4>useNotifications: load, poll, flag what's new</h4>
+<figure class="code"><figcaption>frontend/react/src/hooks/useNotifications.js</figcaption>
+<pre><code class="language-javascript">import { useCallback, useEffect, useRef, useState } from "react";
+import { getNotifications } from "../services/notificationClient.js";
+import { errorMessage } from "../services/notification.js";
+
+export const POLL_INTERVAL_MS = 5000;
+
+/**
+ * Loads notifications once, then polls every `intervalMs` while `live` is true.
+ *
+ * Returns { notifications, loading, error, refreshing, lastUpdated, newIds, refresh }
+ *   - loading:    true only until the very first response (success or failure)
+ *   - refreshing: true while any request is in flight (drives the refresh button spinner)
+ *   - newIds:     ids that arrived after the first load (for a "new" badge)
+ */
+export function useNotifications({ intervalMs = POLL_INTERVAL_MS, live = true } = {}) {
+    const [notifications, setNotifications] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    const [error, setError] = useState(null);
+    const [lastUpdated, setLastUpdated] = useState(null);
+    const [newIds, setNewIds] = useState(() =&gt; new Set());
+
+    const inFlight = useRef(false);
+    const seenIds = useRef(null); // null = we have not loaded anything yet
+
+    const refresh = useCallback(async () =&gt; {
+        if (inFlight.current) return; // never stack requests if the server is slow
+        inFlight.current = true;
+        setRefreshing(true);
+        try {
+            const data = await getNotifications();
+            if (seenIds.current !== null) {
+                const fresh = data.filter(n =&gt; !seenIds.current.has(n.id)).map(n =&gt; n.id);
+                if (fresh.length) setNewIds(prev =&gt; new Set([...prev, ...fresh]));
+            }
+            seenIds.current = new Set(data.map(n =&gt; n.id));
+            setNotifications(data);
+            setError(null);
+            setLastUpdated(new Date());
+        } catch (err) {
+            setError(errorMessage(err));
+        } finally {
+            inFlight.current = false;
+            setRefreshing(false);
+            setLoading(false);
+        }
+    }, []);
+
+    // initial load
+    useEffect(() =&gt; {
+        refresh();
+    }, [refresh]);
+
+    // polling - the cleanup function clears the interval on unmount / pause
+    useEffect(() =&gt; {
+        if (!live) return undefined;
+        const id = setInterval(refresh, intervalMs);
+        return () =&gt; clearInterval(id);
+    }, [live, intervalMs, refresh]);
+
+    return { notifications, loading, refreshing, error, lastUpdated, newIds, refresh };
+}</code></pre></figure>
+<p>Why a hook and not code in the page? It separates <em>data over time</em> from <em>pixels</em>, and Chapter 14 showed how to test a hook on its own with <code>renderHook</code>. What each piece is for:</p>
+<ul>
+  <li><strong><code>inFlight</code> is a ref, not state.</strong> It must change without re-rendering, and it must be read synchronously inside <code>refresh</code>. If the server takes 7 s and we poll every 5 s, without this guard requests would pile up behind each other. "Never stack requests" is the polling rule that's easiest to forget.</li>
+  <li><strong><code>seenIds</code> starts as <code>null</code></strong>, which means "nothing loaded yet". Without that distinction, the first load would mark every item as "new".</li>
+  <li><strong><code>loading</code> vs <code>refreshing</code></strong>: <code>loading</code> is only for the very first response (spinner instead of content); <code>refreshing</code> is any request. A background poll must never replace the list with a spinner every five seconds.</li>
+  <li><strong>Two effects.</strong> One loads once. The other polls only while <code>live</code>, and its cleanup clears the interval. That cleanup runs on unmount and whenever <code>live</code> or <code>intervalMs</code> changes, so pausing really stops the timer instead of leaving a zombie interval behind.</li>
+  <li><strong><code>useCallback(..., [])</code></strong> keeps <code>refresh</code> stable, so the effects don't re-run on every render.</li>
+</ul>
+<div class="callout theory"><p class="t">Theory: polling, SSE or WebSockets?</p>
+<p>Polling every 5 s is the boring choice, and boring is a feature here: it works through every proxy and load balancer, needs no new server code, and the notification API is already cacheable and idempotent. The cost is latency (up to 5 s) and requests that return nothing new. Server-Sent Events push changes over one long HTTP response; WebSockets give a two-way channel. Both need the server to hold connections open, which changes how you scale and load-balance. <a href="23-rust-realtime.html">Chapter 23</a> builds exactly that with an event gateway. Start with polling and switch when the 5 s actually hurts someone.</p></div>
+</li>
+<li><h4>The page</h4>
+<figure class="code"><figcaption>frontend/react/src/Notifications.jsx (NotificationItem and the top of the page component)</figcaption>
+<pre><code class="language-jsx">const NotificationItem = ({ notification, isNew }) =&gt; {
+    const { type, subject, message, recipientName, recipientEmail, customerId, sentAt } = notification;
+    const meta = typeMeta(type);
+    return (
+        &lt;Timeline.Item data-testid="notification-item" data-type={type}&gt;
+            &lt;Timeline.Connector&gt;
+                &lt;Timeline.Separator /&gt;
+                &lt;Timeline.Indicator bg={`${meta.colorPalette}.solid`} color={`${meta.colorPalette}.contrast`}&gt;
+                    &lt;Icon as={meta.icon} /&gt;
+                &lt;/Timeline.Indicator&gt;
+            &lt;/Timeline.Connector&gt;
+            &lt;Timeline.Content pb="6"&gt;
+                &lt;HStack gap="2" wrap="wrap"&gt;
+                    &lt;Timeline.Title fontWeight="semibold"&gt;{subject}&lt;/Timeline.Title&gt;
+                    &lt;Badge colorPalette={meta.colorPalette} variant="subtle"&gt;{meta.label}&lt;/Badge&gt;
+                    {isNew &amp;&amp; &lt;Badge colorPalette="purple" variant="solid"&gt;new&lt;/Badge&gt;}
+                &lt;/HStack&gt;
+                &lt;Timeline.Description title={sentAt ? new Date(sentAt).toLocaleString() : undefined}&gt;
+                    {timeAgo(sentAt)}
+                &lt;/Timeline.Description&gt;
+                {message &amp;&amp; &lt;Text textStyle="sm" mt="1"&gt;{message}&lt;/Text&gt;}
+                &lt;Text textStyle="xs" color="fg.muted" mt="1"&gt;
+                    to {recipientName} &amp;lt;{recipientEmail}&amp;gt; · customer #{customerId}
+                &lt;/Text&gt;
+            &lt;/Timeline.Content&gt;
+        &lt;/Timeline.Item&gt;
+    );
+};
+
+const Notifications = ({ intervalMs = POLL_INTERVAL_MS }) =&gt; {
+    const [live, setLive] = useState(true);
+    const [manualRefresh, setManualRefresh] = useState(false);
+    const { notifications, loading, error, lastUpdated, newIds, refresh } =
+        useNotifications({ intervalMs, live });
+
+    // only spin the button for clicks, not for every background poll
+    const handleRefresh = async () =&gt; {
+        setManualRefresh(true);
+        await refresh();
+        setManualRefresh(false);
+    };
+
+    const counts = Object.keys(NOTIFICATION_TYPES).map(type =&gt; ({
+        type,
+        count: notifications.filter(n =&gt; n.type === type).length,
+    }));</code></pre></figure>
+<p>Things to notice:</p>
+<ul>
+  <li><code>data-testid="notification-item"</code> and <code>data-type={type}</code> on each item. Tests and Playwright select by those, never by CSS classes or colours. <code>data-type</code> also makes the contract visible in the DOM: in DevTools you can see the raw REST value next to its label.</li>
+  <li>The counters iterate over <code>Object.keys(NOTIFICATION_TYPES)</code>, so a fourth type gets a tile by adding one line to the map.</li>
+  <li><code>manualRefresh</code> spins the button only for clicks, not for every background poll. Small thing, very noticeable when it's wrong.</li>
+  <li>The rest of the file (header with a live <code>Status</code> indicator and Pause/Resume, error <code>Alert</code> with "Try again", spinner, <code>EmptyState</code>, Chakra 3 <code>Timeline</code>) is plain Chakra composition. Open the repo file for it; there's nothing tricky in it except <code>aria-live="polite"</code> on the status, so screen readers announce "Paused" without stealing focus.</li>
+</ul>
+</li>
+<li><h4>Route, sidebar link, bell</h4>
+<p>The interim files from Chapter 13 left comments where this goes. Fill them in:</p>
+<figure class="code"><figcaption>frontend/react/src/routes.jsx (Chapter 19 additions)</figcaption>
+<pre><code class="language-jsx">import Notifications from "./Notifications.jsx";
+
+// inside the routes array, after /dashboard/customers:
+{ path: "/notifications", element: &lt;ProtectedRoute&gt;&lt;Notifications /&gt;&lt;/ProtectedRoute&gt; },</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/components/shared/SideBar.jsx (Chapter 19 additions)</figcaption>
+<pre><code class="language-jsx">import { NavLink, Link as RouterLink, useNavigate } from 'react-router';   // Link added
+import { FiActivity, FiBell /* , ...existing icons */ } from 'react-icons/fi';
+
+export const LinkItems = [
+    { name: 'Home', route: '/dashboard', icon: FiHome },
+    { name: 'Customers', route: '/dashboard/customers', icon: FiUsers },
+    { name: 'Activity', route: '/notifications', icon: FiActivity },   // new
+    // Chapter 22: { name: 'Ask', route: '/ask', icon: FiMessageCircle },
+    { name: 'Settings', route: '/dashboard/settings', icon: FiSettings },
+];
+
+// in the header, where Chapter 13 left the comment:
+&lt;IconButton asChild size="lg" variant="ghost" aria-label="View activity"&gt;
+    &lt;RouterLink to="/notifications"&gt;&lt;FiBell /&gt;&lt;/RouterLink&gt;
+&lt;/IconButton&gt;</code></pre></figure>
+<p>Chakra's <code>asChild</code> renders the router link with the button's styles, so it's a real <code>&lt;a href&gt;</code> (middle-click works) that looks like an icon button. The <code>aria-label</code> is what a screen reader says, and what a test or Playwright finds with <code>getByRole('link', { name: 'View activity' })</code>.</p>
+</li>
+<li><h4>Feed the fixture to MSW</h4>
+<p>Chapter 13's <code>test/handlers.js</code> gets the import and one more handler:</p>
+<figure class="code"><figcaption>frontend/react/src/test/handlers.js (the notification part)</figcaption>
+<pre><code class="language-javascript">// MSW request handlers = a fake backend shared by every test.
+// Individual tests override a handler with `server.use(...)` for error/empty cases.
+import { http, HttpResponse } from 'msw';
+import { makeJwt } from './jwt.js';
+
+export const API = import.meta.env.VITE_API_BASE_URL;                       // http://localhost:8080
+export const NOTIFICATION_API = import.meta.env.VITE_NOTIFICATION_API_BASE_URL; // http://localhost:8081
+
+export const customers = [
+    { id: 1, name: 'Jamila', email: 'jamila@amigoscode.com', age: 22, gender: 'FEMALE' },
+    { id: 2, name: 'Ali', email: 'ali@amigoscode.com', age: 30, gender: 'MALE' },
+];
+
+// Notification-service responses come from ONE shared fixture at the repo root,
+// also used by the Angular specs, so both frontends test against the same shape.
+// It mirrors notification-service's NotificationResponse record + NotificationType enum.
+// Next step: replace this hand-written fixture with a consumer-driven contract
+// (Pact, or Spring Cloud Contract stubs) verified against the real service in CI.
+import notificationFixture from '../../../../contracts/notification-response.example.json';
+
+export const notifications = notificationFixture;
+
+export const handlers = [
+    http.post(`${API}/api/v1/auth/login`, async ({ request }) =&gt; {</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/test/handlers.js (appended to the handlers array)</figcaption>
+<pre><code class="language-javascript">    http.get(`${NOTIFICATION_API}/api/v1/notifications`, () =&gt; HttpResponse.json(notifications)),</code></pre></figure>
+<p>The relative path climbs four levels (<code>src/test</code> → <code>src</code> → <code>react</code> → <code>frontend</code> → repo root). Vite imports JSON natively, so <code>notificationFixture</code> is a plain array. Re-exporting it as <code>notifications</code> means every test imports from <code>handlers.js</code> and never needs to know where the file lives. And because Chapter 13 set <code>onUnhandledRequest: 'error'</code>, a test that renders the page without this handler fails loudly instead of logging a warning nobody reads.</p>
+</li>
+</ol>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>f</kbd> on the fixture's relative path in <code>handlers.js</code> opens the JSON file; <kbd>Ctrl</kbd>+<kbd>o</kbd> jumps back</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>NOTIFICATION_TYPES</code> lists every reader of the map across React</li>
+  <li>In the JSON file, <code>:%!jq .</code> pretty-prints it in place, and <code>:%!jq 'map(.type) | unique'</code> (then <kbd>u</kbd> to undo) shows which types the fixture covers</li>
+</ul></div>
+
+<h2 id="react-tests">React tests, dissected</h2>
+<p>Three files, twenty tests, all through MSW and the shared fixture. The map first:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>File</th><th>Tests</th><th>Kind</th><th>Real</th><th>Faked</th><th>Proves</th></tr></thead>
+<tbody>
+<tr><td><code>notificationClient.test.js</code></td><td>9</td><td>Unit (module + HTTP layer)</td><td>axios, URL building, normalisation, sorting</td><td>network (MSW)</td><td>right URL, Bearer token, array and Page both work, errors propagate, no mutation</td></tr>
+<tr><td><code>notificationTypes.test.js</code></td><td>3</td><td>Unit + <strong>contract guard</strong></td><td>the type map, <code>timeAgo</code></td><td>nothing</td><td>every REST type in the fixture has a label; Kafka names don't</td></tr>
+<tr><td><code>Notifications.test.jsx</code></td><td>8</td><td>Component (page-level integration)</td><td>page, hook, client, Chakra, router</td><td>network (MSW), <code>setInterval</code> in 2 tests</td><td>ordering, badges, counters, token, empty, error + recovery, refresh, polling, pause, unmount cleanup</td></tr>
+</tbody></table></div>
+<p><code>useNotifications</code> has no file of its own: it's covered through the page, including the two polling tests. That's a deliberate trade-off (fewer tests, closer to what users do), and your first exercise writes the one hook test that's genuinely easier without the page.</p>
+
+<div class="checkpoint"><p class="t">Checkpoint: run them</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd frontend/react
+npx vitest run src/Notifications.test.jsx src/services/notificationClient.test.js \
+  src/components/notifications/notificationTypes.test.js --reporter=verbose</code></pre></figure>
+<figure class="code"><figcaption>Output (real run, Node 24, Vitest 5.1.2)</figcaption>
+<pre><code class="language-bash"> ✓ src/components/notifications/notificationTypes.test.js &gt; notificationTypes &gt; maps each notification type to a label and colour 2ms
+ ✓ src/components/notifications/notificationTypes.test.js &gt; notificationTypes &gt; knows every type the real notification-service returns (contract guard) 1ms
+ ✓ src/components/notifications/notificationTypes.test.js &gt; notificationTypes &gt; formats relative times 0ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; calls the notification-service with the bearer token 25ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; returns a plain array sorted newest first 4ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; unwraps a Spring Data Page ({ content: [...] }) 3ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; propagates server errors 4ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; toNotificationList([{"id":1}]) -&gt; [{"id":1}] 0ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; toNotificationList({"content":[{"id":2}]}) -&gt; [{"id":2}] 0ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; toNotificationList(null) -&gt; [] 0ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; toNotificationList({"unexpected":true}) -&gt; [] 0ms
+ ✓ src/services/notificationClient.test.js &gt; notificationClient &gt; sortNewestFirst does not mutate its input 0ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; renders one timeline item per event, newest first, with type badges 185ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; sends the JWT from localStorage 39ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; handles a Spring Page response ({ content: [...] }) 35ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; shows an empty state when there is no activity 34ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; shows an error state and recovers with "Try again" 114ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; the Refresh button fetches again 66ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; polling &gt; polls every 5 seconds and shows new events as they arrive 52ms
+ ✓ src/Notifications.test.jsx &gt; &lt;Notifications&gt; page &gt; polling &gt; stops polling when paused and when unmounted 78ms
+ Test Files  3 passed (3)
+      Tests  20 passed (20)
+   Duration  4.11s (import 36%, environment 32%, setup 18%, tests 10%, transform 2%, worker 1%)</code></pre></figure>
+<p>Two polling tests that cover 50 simulated seconds finish in 130 ms. That's fake timers doing their job. Notice that <code>it.each</code> turns one test into four lines in the report, each named after its input via <code>%j</code>.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>With LazyVim's <code>test.core</code> extra and the vitest adapter, <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> inside one <code>it(...)</code> runs just that test; <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the file</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the summary tree: the polling <code>describe</code> shows up as its own node</li>
+  <li><code>:set number</code> if it's off, then <code>:95</code> jumps to the fake-timers line the notes below discuss</li>
+</ul></div>
+
+<p>The listings in this section carry their file line numbers, so you can follow the notes. Copy code from the repo, not from these listings.</p>
+<ol class="steps">
+<li><h4>notificationClient.test.js, line by line</h4>
+<figure class="code"><figcaption>frontend/react/src/services/notificationClient.test.js (line numbers are the file's)</figcaption>
+<pre><code class="language-javascript"> 1  import { describe, expect, it } from 'vitest';
+ 2  import { http, HttpResponse } from 'msw';
+ 3  import { server } from '../test/server.js';
+ 4  import { NOTIFICATION_API, notifications } from '../test/handlers.js';
+ 5  import { getNotifications, sortNewestFirst, toNotificationList } from './notificationClient.js';
+ 6  
+ 7  describe('notificationClient', () =&gt; {
+ 8      it('calls the notification-service with the bearer token', async () =&gt; {
+ 9          localStorage.setItem('access_token', 'my-token');
+10          let url, auth;
+11          server.use(
+12              http.get(`${NOTIFICATION_API}/api/v1/notifications`, ({ request }) =&gt; {
+13                  url = request.url;
+14                  auth = request.headers.get('Authorization');
+15                  return HttpResponse.json([]);
+16              })
+17          );
+18  
+19          await getNotifications();
+20  
+21          expect(url).toBe('http://localhost:8081/api/v1/notifications');
+22          expect(auth).toBe('Bearer my-token');
+23      });
+24  
+25      it('returns a plain array sorted newest first', async () =&gt; {
+26          const result = await getNotifications();
+27          expect(result.map(n =&gt; n.id)).toEqual([2, 1, 3]);
+28      });
+29  
+30      it('unwraps a Spring Data Page ({ content: [...] })', async () =&gt; {
+31          server.use(
+32              http.get(`${NOTIFICATION_API}/api/v1/notifications`, () =&gt;
+33                  HttpResponse.json({ content: notifications, totalElements: 3, number: 0 })
+34              )
+35          );
+36          const result = await getNotifications();
+37          expect(result).toHaveLength(3);
+38      });
+39  
+40      it('propagates server errors', async () =&gt; {
+41          server.use(
+42              http.get(`${NOTIFICATION_API}/api/v1/notifications`, () =&gt;
+43                  HttpResponse.json({ message: 'boom' }, { status: 500 })
+44              )
+45          );
+46          await expect(getNotifications()).rejects.toMatchObject({ response: { status: 500 } });
+47      });
+48  
+49      it.each([
+50          [[{ id: 1 }], [{ id: 1 }]],
+51          [{ content: [{ id: 2 }] }, [{ id: 2 }]],
+52          [null, []],
+53          [{ unexpected: true }, []],
+54      ])('toNotificationList(%j) -&gt; %j', (input, expected) =&gt; {
+55          expect(toNotificationList(input)).toEqual(expected);
+56      });
+57  
+58      it('sortNewestFirst does not mutate its input', () =&gt; {
+59          const input = [{ sentAt: '2020-01-01' }, { sentAt: '2021-01-01' }];
+60          const sorted = sortNewestFirst(input);
+61          expect(sorted[0].sentAt).toBe('2021-01-01');
+62          expect(input[0].sentAt).toBe('2020-01-01');
+63      });
+64  });</code></pre></figure>
+<ul>
+  <li><strong>Lines 3–5</strong>: the MSW <code>server</code> (one per test run, started in <code>setup.js</code>), the base URL and fixture from <code>handlers.js</code>, and the three functions under test.</li>
+  <li><strong>Lines 8–23</strong>: <code>server.use(...)</code> <em>prepends</em> a handler for this test only (<code>setup.js</code> calls <code>resetHandlers()</code> after each test). The handler doesn't assert; it <em>records</em> <code>url</code> and <code>auth</code> into closure variables, and the assertions come after <code>await getNotifications()</code>. Asserting inside a handler is a trap: a failed <code>expect</code> there throws inside MSW, which turns it into a network error, and the test fails with a confusing message far from the cause.</li>
+  <li><strong>Line 21</strong> asserts the full URL as a literal, not rebuilt from the env variable. If someone changes how the URL is built, rebuilding it in the test would change with it and prove nothing.</li>
+  <li><strong>Lines 25–28</strong>: no override, so the default handler serves the fixture. <code>[2, 1, 3]</code> is the fixture's ids sorted by <code>sentAt</code> desc (11:00, 10:00, 09:00). Here the fixture's deliberate disorder pays off.</li>
+  <li><strong>Lines 30–38</strong>: the same fixture wrapped in a Spring Page, to prove the client survives the "return the Page" refactor.</li>
+  <li><strong>Lines 40–47</strong>: a 500 must <em>reject</em>, not resolve to <code>[]</code>. If the client swallowed errors, the page would show "No activity yet" during an outage, which is a lie. <code>rejects.toMatchObject({ response: { status: 500 } })</code> checks the axios error shape the page's <code>errorMessage</code> depends on.</li>
+  <li><strong>Lines 49–56</strong>: <code>it.each</code> with input/expected pairs: a table test for the normaliser's four cases, including the hostile ones (<code>null</code>, an unexpected object).</li>
+  <li><strong>Lines 58–63</strong>: the immutability test. Remove the spread in <code>sortNewestFirst</code> and only this test fails.</li>
+</ul>
+<p><strong>Why this counts as a unit test even though HTTP happens:</strong> the unit is the module, and the only collaborator, the network, is replaced. No React, no DOM. It runs in milliseconds.</p>
+</li>
+<li><h4>notificationTypes.test.js and the contract guard</h4>
+<figure class="code"><figcaption>frontend/react/src/components/notifications/notificationTypes.test.js (line numbers are the file's)</figcaption>
+<pre><code class="language-javascript"> 1  import { describe, expect, it } from 'vitest';
+ 2  import { NOTIFICATION_TYPES, timeAgo, typeMeta } from './notificationTypes.js';
+ 3  import { notifications } from '../../test/handlers.js';
+ 4  
+ 5  describe('notificationTypes', () =&gt; {
+ 6      it('maps each notification type to a label and colour', () =&gt; {
+ 7          expect(typeMeta('WELCOME')).toMatchObject({ label: 'Registered', colorPalette: 'green' });
+ 8          expect(typeMeta('PROFILE_UPDATED')).toMatchObject({ label: 'Updated', colorPalette: 'blue' });
+ 9          expect(typeMeta('GOODBYE')).toMatchObject({ label: 'Deleted', colorPalette: 'red' });
+10          expect(typeMeta('SOMETHING_NEW')).toMatchObject({ label: 'Event', colorPalette: 'gray' });
+11      });
+12  
+13      it('knows every type the real notification-service returns (contract guard)', () =&gt; {
+14          // The fixture is the shared contracts/notification-response.example.json.
+15          // The Kafka event names (CUSTOMER_REGISTERED, ...) are NOT valid here.
+16          const apiTypes = [...new Set(notifications.map(n =&gt; n.type))];
+17          expect(apiTypes).toHaveLength(3); // the fixture covers every NotificationType
+18          for (const type of apiTypes) {
+19              expect(NOTIFICATION_TYPES, `no label for API type ${type}`).toHaveProperty(type);
+20          }
+21          expect(typeMeta('CUSTOMER_REGISTERED')).toMatchObject({ label: 'Event' });
+22      });
+23  
+24      it('formats relative times', () =&gt; {
+25          const now = Date.parse('2026-12-13T12:00:00Z');
+26          expect(timeAgo('2026-12-13T11:55:00Z', now)).toBe('5 minutes ago');
+27          expect(timeAgo('2026-12-13T09:00:00Z', now)).toBe('3 hours ago');
+28          expect(timeAgo('2026-12-12T12:00:00Z', now)).toBe('yesterday');
+29          expect(timeAgo('2026-12-13T12:00:00Z', now)).toBe('now');
+30          expect(timeAgo('not a date', now)).toBe('');
+31      });
+32  });</code></pre></figure>
+<ul>
+  <li><strong>Lines 6–11</strong>: a plain mapping test, including the unknown-type fallback.</li>
+  <li><strong>Lines 13–22: the contract guard.</strong> It takes the distinct <code>type</code> values <em>from the fixture</em>, not from a list typed into the test. <code>toHaveLength(3)</code> pins that the fixture still covers every <code>NotificationType</code>, so nobody can "fix" a failure by deleting a fixture item. Then for each API type, the map must have a key. The second argument to <code>expect</code> is a custom message: when it fails, you read which type is missing instead of a dump of the object. Line 21 pins the other direction, that the Kafka name is <em>not</em> a valid key, which is the original bug written down as a test.</li>
+  <li><strong>Lines 24–31</strong>: <code>timeAgo</code> takes <code>now</code> as a parameter, so the test is deterministic without fake timers. Same idea as the <code>Clock</code> bean in Chapter 18: make time an input.</li>
+</ul>
+<p>What does a drift look like? I simulated one with a throwaway test that renames <code>WELCOME</code> to <code>CUSTOMER_REGISTERED</code> in a copy of the fixture and runs the same loop:</p>
+<figure class="code"><figcaption>Output (real run of a temporary test, deleted afterwards)</figcaption>
+<pre><code class="language-bash"> FAIL  src/components/notifications/zzgf19drift.test.js &gt; notificationTypes &gt; knows every type the real notification-service returns (contract guard)
+AssertionError: no label for API type CUSTOMER_REGISTERED: expected { WELCOME: { …(3) }, …(2) } to have property "CUSTOMER_REGISTERED"</code></pre></figure>
+<p>One line, pointing straight at the cause. Compare that with what the original build had: a grey badge in a browser, found days later by an end-to-end test.</p>
+</li>
+<li><h4>Notifications.test.jsx: the page as a user sees it</h4>
+<figure class="code"><figcaption>frontend/react/src/Notifications.test.jsx (setup and the first five tests) (line numbers are the file's)</figcaption>
+<pre><code class="language-jsx"> 1  import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+ 2  import { http, HttpResponse } from 'msw';
+ 3  import { act, renderWithProviders, screen, waitFor, within } from './test/renderWithProviders.jsx';
+ 4  import { server } from './test/server.js';
+ 5  import { NOTIFICATION_API, notifications } from './test/handlers.js';
+ 6  import { loginAs } from './test/jwt.js';
+ 7  import Notifications from './Notifications.jsx';
+ 8  
+ 9  const URL = `${NOTIFICATION_API}/api/v1/notifications`;
+10  
+11  const renderPage = () =&gt; renderWithProviders(&lt;Notifications /&gt;, { route: '/notifications' });
+12  
+13  describe('&lt;Notifications&gt; page', () =&gt; {
+14      beforeEach(() =&gt; {
+15          loginAs();
+16      });
+17  
+18      it('renders one timeline item per event, newest first, with type badges', async () =&gt; {
+19          renderPage();
+20  
+21          const items = await screen.findAllByTestId('notification-item');
+22          expect(items).toHaveLength(3);
+23  
+24          // sorted by sentAt desc: UPDATED (11:00), REGISTERED (10:00), DELETED (09:00)
+25          expect(items.map(i =&gt; i.dataset.type)).toEqual([
+26              'PROFILE_UPDATED', 'WELCOME', 'GOODBYE',
+27          ]);
+28          expect(within(items[1]).getByText('Welcome to Amigoscode, Jamila!')).toBeInTheDocument();
+29          expect(within(items[1]).getByText('Registered')).toBeInTheDocument();
+30          expect(within(items[1]).getByText(/jamila@amigoscode.com/)).toBeInTheDocument();
+31  
+32          // summary tiles count each type
+33          expect(within(screen.getByTestId('stat-WELCOME')).getByText('1')).toBeInTheDocument();
+34      });
+35  
+36      it('sends the JWT from localStorage', async () =&gt; {
+37          const token = loginAs({ sub: 'me@amigoscode.com' });
+38          let auth;
+39          server.use(http.get(URL, ({ request }) =&gt; {
+40              auth = request.headers.get('Authorization');
+41              return HttpResponse.json([]);
+42          }));
+43  
+44          renderPage();
+45  
+46          await waitFor(() =&gt; expect(auth).toBe(`Bearer ${token}`));
+47      });
+48  
+49      it('handles a Spring Page response ({ content: [...] })', async () =&gt; {
+50          server.use(http.get(URL, () =&gt; HttpResponse.json({ content: notifications.slice(0, 1), totalElements: 1 })));
+51          renderPage();
+52          expect(await screen.findAllByTestId('notification-item')).toHaveLength(1);
+53      });
+54  
+55      it('shows an empty state when there is no activity', async () =&gt; {
+56          server.use(http.get(URL, () =&gt; HttpResponse.json([])));
+57          renderPage();
+58  
+59          const empty = await screen.findByTestId('notifications-empty');
+60          expect(within(empty).getByText('No activity yet')).toBeInTheDocument();
+61          expect(screen.queryByTestId('notification-item')).not.toBeInTheDocument();
+62      });
+63  
+64      it('shows an error state and recovers with "Try again"', async () =&gt; {
+65          server.use(http.get(URL, () =&gt; HttpResponse.json({ message: 'notification-service down' }, { status: 503 })));
+66          const { user } = renderPage();
+67  
+68          const alert = await screen.findByTestId('notifications-error');
+69          expect(within(alert).getByText('notification-service down')).toBeInTheDocument();
+70  
+71          // the service comes back up
+72          server.resetHandlers();
+73          await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+74  
+75          expect(await screen.findAllByTestId('notification-item')).toHaveLength(3);
+76          expect(screen.queryByTestId('notifications-error')).not.toBeInTheDocument();
+77      });</code></pre></figure>
+<ul>
+  <li><strong>Line 3</strong>: <code>renderWithProviders</code> from Chapter 14 wraps the page in Chakra, the auth context and a memory router, and returns a <code>user</code> (user-event) with it.</li>
+  <li><strong>Lines 14–16</strong>: <code>loginAs()</code> writes a fake, unsigned JWT to <code>localStorage</code>. The page doesn't verify tokens; the service does. So the test only needs a token to exist.</li>
+  <li><strong>Lines 18–34</strong>: <code>findAllByTestId</code> <em>waits</em> (up to 1 s by default) for the async render, which is why there's no explicit <code>waitFor</code>. <code>i.dataset.type</code> reads <code>data-type</code>: the order assertion uses the REST values, so this test fails if the page sorts wrong <em>or</em> renders the wrong vocabulary. <code>within(items[1])</code> scopes queries to one item, so "Registered" must be on the WELCOME item, not just somewhere on the page. Line 33 checks the counter tile.</li>
+  <li><strong>Lines 36–47</strong>: the token test, the same record-then-assert pattern as the client test, but through the full page. <code>waitFor</code> retries the assertion until the request has happened.</li>
+  <li><strong>Lines 55–62</strong>: empty state. <code>queryBy…</code> returns <code>null</code> instead of throwing, which is the right query for "is <em>not</em> there".</li>
+  <li><strong>Lines 64–77</strong>: error, then recovery. A 503 with a JSON message shows that message in the alert (that's <code>errorMessage</code> reading <code>response.data.message</code>). Then <code>server.resetHandlers()</code> removes the override mid-test, which means "the service came back", and clicking "Try again" must replace the alert with three items. A user-level story in eleven lines.</li>
+</ul>
+<figure class="code"><figcaption>frontend/react/src/Notifications.test.jsx (polling) (line numbers are the file's)</figcaption>
+<pre><code class="language-jsx"> 91      describe('polling', () =&gt; {
+ 92          beforeEach(() =&gt; {
+ 93              // Fake ONLY the interval timers. Promises, setTimeout (used by RTL's
+ 94              // waitFor, user-event and MSW) keep running for real.
+ 95              vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+ 96          });
+ 97          afterEach(() =&gt; {
+ 98              vi.useRealTimers();
+ 99          });
+100  
+101          it('polls every 5 seconds and shows new events as they arrive', async () =&gt; {
+102              let calls = 0;
+103              let data = [notifications[0]];
+104              server.use(http.get(URL, () =&gt; { calls++; return HttpResponse.json(data); }));
+105  
+106              renderPage();
+107              expect(await screen.findAllByTestId('notification-item')).toHaveLength(1);
+108              expect(calls).toBe(1);
+109  
+110              // a new event happens on the server...
+111              data = [notifications[0], notifications[1]];
+112  
+113              // ...nothing changes until the 5s tick
+114              await act(() =&gt; vi.advanceTimersByTimeAsync(4999));
+115              expect(calls).toBe(1);
+116  
+117              await act(() =&gt; vi.advanceTimersByTimeAsync(1));
+118              await waitFor(() =&gt; expect(screen.getAllByTestId('notification-item')).toHaveLength(2));
+119              expect(calls).toBe(2);
+120  
+121              // the freshly arrived event is flagged as new
+122              const [newest] = screen.getAllByTestId('notification-item');
+123              expect(within(newest).getByText('new')).toBeInTheDocument();
+124  
+125              await act(() =&gt; vi.advanceTimersByTimeAsync(5000));
+126              await waitFor(() =&gt; expect(calls).toBe(3));
+127          });
+128  
+129          it('stops polling when paused and when unmounted', async () =&gt; {
+130              let calls = 0;
+131              server.use(http.get(URL, () =&gt; { calls++; return HttpResponse.json(notifications); }));
+132              const { user, unmount } = renderPage();
+133              await screen.findAllByTestId('notification-item');
+134  
+135              await user.click(screen.getByRole('button', { name: 'Pause live updates' }));
+136              expect(screen.getByText('Paused')).toBeInTheDocument();
+137  
+138              await act(() =&gt; vi.advanceTimersByTimeAsync(20_000));
+139              expect(calls).toBe(1);
+140  
+141              await user.click(screen.getByRole('button', { name: 'Resume live updates' }));
+142              await act(() =&gt; vi.advanceTimersByTimeAsync(5000));
+143              await waitFor(() =&gt; expect(calls).toBe(2));
+144  
+145              unmount(); // the effect cleanup must clear the interval
+146              await act(() =&gt; vi.advanceTimersByTimeAsync(20_000));
+147              expect(calls).toBe(2);
+148          });
+149      });</code></pre></figure>
+<ul>
+  <li><strong>Line 95</strong>, the line that matters most: fake <em>only</em> <code>setInterval</code> and <code>clearInterval</code>. Testing Library's <code>findBy</code>/<code>waitFor</code>, user-event and MSW use <code>setTimeout</code> and promises internally. Fake those and the test hangs until the 5 s Vitest timeout, with no hint why. Chapter 14 warned about this; this is where it pays off.</li>
+  <li><strong>Lines 103–111</strong>: the server state is a variable the handler reads on every call, so changing <code>data</code> simulates "a new event happened on the server".</li>
+  <li><strong>Lines 114–119</strong>: the boundary. At 4999 ms nothing has happened; at 5000 ms the poll fires. <code>advanceTimersByTimeAsync</code> also flushes the promises the callback creates, and wrapping it in <code>act</code> tells React to apply the resulting state updates before we assert. Testing both sides of the boundary proves the interval is 5 s, not "something".</li>
+  <li><strong>Lines 122–123</strong>: the newly arrived item carries the "new" badge, which proves <code>seenIds</code> started as <code>null</code> and the first load didn't flag everything.</li>
+  <li><strong>Lines 129–148</strong>: pause → 20 simulated seconds → still one call. Resume → one more. <code>unmount()</code> → 20 more seconds → no new calls. That last assertion is the effect cleanup; without <code>return () =&gt; clearInterval(id)</code> the unmounted component would keep polling, and React would warn about state updates on an unmounted component.</li>
+</ul>
+<p><strong>Why "component test" and not "unit test":</strong> the page, the hook, the client, Chakra and the router are all real. Only the network and one timer are fake. It's an integration test of the whole frontend slice, scoped to one page. <strong>What it can't prove:</strong> that the real service returns what the fixture says, and that CORS and the real token work. That's the provider test (mission) and Chapter 20.</p>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">React exercise: prove the hook never stacks requests</p>
+<p>The <code>inFlight</code> guard in <code>useNotifications</code> isn't covered by any test. Write <code>src/hooks/useNotifications.test.jsx</code> with <code>renderHook</code>: while the first request is still in flight, calling <code>refresh()</code> must not send a second one.</p>
+<details><summary>Hint</summary><p>Make the MSW handler wait on a promise you resolve yourself (a "gate"), so the request stays in flight as long as you like. Pass <code>{ live: false }</code> so the interval doesn't interfere. Count calls in the handler.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-javascript">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { renderHook, waitFor, act } from '@testing-library/react';
+import { server } from '../test/server.js';
+import { NOTIFICATION_API, notifications } from '../test/handlers.js';
+import { useNotifications } from './useNotifications.js';
+
+const URL = `${NOTIFICATION_API}/api/v1/notifications`;
+
+describe('useNotifications', () =&gt; {
+    it('never stacks requests while one is in flight', async () =&gt; {
+        let calls = 0;
+        let release;
+        const gate = new Promise(resolve =&gt; { release = resolve; });
+        server.use(http.get(URL, async () =&gt; {
+            calls++;
+            await gate;                       // the server is slow
+            return HttpResponse.json(notifications);
+        }));
+
+        const { result } = renderHook(() =&gt; useNotifications({ live: false }));
+        await waitFor(() =&gt; expect(calls).toBe(1));   // initial load is in flight
+
+        await act(async () =&gt; { result.current.refresh(); });  // clicked while busy
+        expect(calls).toBe(1);
+
+        await act(async () =&gt; { release(); });
+        await waitFor(() =&gt; expect(result.current.loading).toBe(false));
+        expect(result.current.notifications.map(n =&gt; n.id)).toEqual([2, 1, 3]);
+        expect(calls).toBe(1);
+    });
+});</code></pre>
+<p>I ran exactly this file against the repo: <code>Test Files 1 passed (1) · Tests 1 passed (1)</code>. The gate is the trick: you control when the "slow server" answers, with no timers at all. The last assertion also checks that the hook hands back the fixture sorted, so one test covers the guard and the happy path. A mutation check for yourself (I didn't run this one, since it means editing app code): delete the <code>if (inFlight.current) return;</code> line, and this test should fail at <code>expect(calls).toBe(1)</code> after the extra click. If it still passes, the test isn't testing the guard.</p></details></div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">The polling tests call <code>vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })</code>. What happens if you write plain <code>vi.useFakeTimers()</code> instead?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Nothing changes; Vitest only fakes intervals by default</button>
+    <button data-k="b" type="button">The tests get faster, because MSW responses become instant</button>
+    <button data-k="c" type="button">The tests hang and time out: findBy/waitFor, user-event and MSW rely on setTimeout, which is now frozen</button>
+  </div>
+  <p class="explain">The default fakes setTimeout too, and the testing tools wait on real setTimeout ticks. Fake only what the code under test uses. It's one of those lines worth a comment in the test, and the repo's test has one.</p>
+</div>
+
+<h2 id="angular">Angular: the Activity page</h2>
+<ol class="steps">
+<li><h4>The model, typed from the contract</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/models/notification.ts</figcaption>
+<pre><code class="language-typescript">/**
+ * Values of notification-service's NotificationType enum - what GET /api/v1/notifications
+ * returns in `type` (see contracts/notification-response.example.json). These are NOT the
+ * Kafka event types (CUSTOMER_REGISTERED/...); the service translates those.
+ */
+export type NotificationType = 'WELCOME' | 'PROFILE_UPDATED' | 'GOODBYE';
+
+export interface Notification {
+  id: number;
+  eventId: string;
+  customerId: number;
+  recipientEmail: string;
+  recipientName: string;
+  type: NotificationType;
+  subject: string;
+  message: string;
+  sentAt: string;
+}
+
+/** Minimal shape of a Spring Data `Page&lt;T&gt;` response. */
+export interface Page&lt;T&gt; {
+  content: T[];
+  totalElements?: number;
+  number?: number;
+  size?: number;
+}</code></pre></figure>
+<p>TypeScript gives Angular one more line of defence than React has: <code>NotificationType</code> is a union of string literals, so writing <code>'CUSTOMER_REGISTERED'</code> anywhere a <code>NotificationType</code> is expected is a <em>compile</em> error. Notice the limit, though. The compiler checks your code against <em>your</em> type, not against the server. If the type itself were wrong (say, someone typed the Kafka names into this union), everything would compile and the page would still be broken. Types are a belief, just like mocks. The fixture is what ties the belief to reality.</p>
+<p>Add the URL to all three environment files from <a href="15-angular-app.html">Chapter 15</a>: <code>notificationApiUrl: 'http://localhost:8081'</code> in <code>environment.ts</code> and <code>environment.development.ts</code>, and your deployed address in <code>environment.prod.ts</code>.</p>
+</li>
+<li><h4>NotificationService</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/services/notification/notification.service.ts</figcaption>
+<pre><code class="language-typescript">import { Injectable, inject } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable, map } from 'rxjs';
+import { Notification, Page } from '../../models/notification';
+import { environment } from '../../../environments/environment';
+
+@Injectable({ providedIn: 'root' })
+export class NotificationService {
+  private readonly http = inject(HttpClient);
+  private readonly url = `${environment.notificationApiUrl}/api/v1/notifications`;
+
+  /** Accepts either a plain JSON array or a Spring `Page` ({ content: [...] }). */
+  findAll(): Observable&lt;Notification[]&gt; {
+    return this.http
+      .get&lt;Notification[] | Page&lt;Notification&gt;&gt;(this.url)
+      .pipe(map(body =&gt; (Array.isArray(body) ? body : body?.content ?? [])));
+  }
+}</code></pre></figure>
+<p>Same normalisation as React, in RxJS: the generic <code>get&lt;Notification[] | Page&lt;Notification&gt;&gt;</code> admits both shapes, and <code>map</code> picks the array. There's no token code anywhere: Chapter 15's functional <code>authInterceptor</code> adds the <code>Authorization</code> header to <em>every</em> request, and its spec already had a test for a call to <code>:8081</code>. That's the payoff of putting cross-cutting concerns in an interceptor. Sorting lives in the component this time, as a <code>computed</code> signal. Either place is fine; what matters is that it's tested.</p>
+</li>
+<li><h4>ActivityComponent: signals and a PrimeNG timeline</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.ts</figcaption>
+<pre><code class="language-typescript">import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { DatePipe } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
+import { TimelineModule } from 'primeng/timeline';
+import { CardModule } from 'primeng/card';
+import { TagModule } from 'primeng/tag';
+import { ButtonModule } from 'primeng/button';
+import { MessageModule } from 'primeng/message';
+import { ProgressSpinnerModule } from 'primeng/progressspinner';
+import { Notification, NotificationType } from '../../models/notification';
+import { NotificationService } from '../../services/notification/notification.service';
+import { PageLayoutComponent } from '../page-layout/page-layout.component';
+
+interface TypeMeta {
+  label: string;
+  icon: string;
+  color: string;
+  severity: 'success' | 'info' | 'danger';
+}
+
+// Keyed by the notification-service's NotificationType (the REST contract), not the Kafka event type.
+export const TYPE_META: Record&lt;NotificationType, TypeMeta&gt; = {
+  WELCOME: { label: 'Registered', icon: 'pi pi-user-plus', color: '#22c55e', severity: 'success' },
+  PROFILE_UPDATED: { label: 'Updated', icon: 'pi pi-pencil', color: '#3b82f6', severity: 'info' },
+  GOODBYE: { label: 'Deleted', icon: 'pi pi-trash', color: '#ef4444', severity: 'danger' }
+};
+
+@Component({
+  selector: 'app-activity',
+  imports: [
+    DatePipe, TimelineModule, CardModule, TagModule, ButtonModule, MessageModule, ProgressSpinnerModule,
+    PageLayoutComponent
+  ],
+  templateUrl: './activity.component.html',
+  styleUrl: './activity.component.scss'
+})
+export class ActivityComponent implements OnInit {
+  private readonly notificationService = inject(NotificationService);
+
+  readonly notifications = signal&lt;Notification[]&gt;([]);
+  readonly loading = signal(false);
+  readonly error = signal&lt;string | null&gt;(null);
+
+  /** Newest first. */
+  readonly timeline = computed(() =&gt;
+    [...this.notifications()].sort((a, b) =&gt; Date.parse(b.sentAt) - Date.parse(a.sentAt))
+  );
+
+  ngOnInit(): void {
+    this.load();
+  }
+
+  load(): void {
+    this.loading.set(true);
+    this.error.set(null);
+    this.notificationService.findAll().subscribe({
+      next: notifications =&gt; {
+        this.notifications.set(notifications);
+        this.loading.set(false);
+      },
+      error: (err: HttpErrorResponse) =&gt; {
+        this.loading.set(false);
+        this.error.set(`Could not load activity (${err.status || 'network error'})`);
+      }
+    });
+  }
+
+  meta(type: NotificationType): TypeMeta {
+    return TYPE_META[type] ?? { label: type, icon: 'pi pi-envelope', color: '#64748b', severity: 'info' };
+  }
+}</code></pre></figure>
+<p><code>TYPE_META</code> is typed <code>Record&lt;NotificationType, TypeMeta&gt;</code>, and that's a quiet superpower: add <code>'PASSWORD_CHANGED'</code> to the union and this file stops compiling until it has a label. The compiler enforces "every type has a label" from the model's side; the contract guard enforces it from the fixture's side. It's <code>export</code>ed so the spec can check it directly.</p>
+<p>State is three writable signals plus one <code>computed</code>. <code>timeline</code> recomputes only when <code>notifications</code> changes, and copies before sorting, for the same reason as in React. <code>meta()</code> falls back to showing the <em>raw</em> type in grey, unlike React's generic "Event": an unknown type is at least readable. The error message keeps the status code (<code>503</code>) or says <code>network error</code> when there's none (status 0, which is what a CORS failure or a stopped service looks like from a browser).</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.html</figcaption>
+<pre><code class="language-html">&lt;app-page-layout&gt;
+  &lt;div class="flex align-items-center justify-content-between mb-3"&gt;
+    &lt;h2 class="m-0"&gt;Activity&lt;/h2&gt;
+    &lt;p-button icon="pi pi-refresh" label="Refresh" severity="secondary" [outlined]="true"
+              [loading]="loading()" (onClick)="load()" /&gt;
+  &lt;/div&gt;
+
+  @if (error(); as message) {
+    &lt;p-message severity="error" class="mb-3 block" data-testid="activity-error"&gt;{{ message }}&lt;/p-message&gt;
+  }
+
+  @if (loading() &amp;&amp; timeline().length === 0) {
+    &lt;div class="flex justify-content-center mt-6"&gt;
+      &lt;p-progress-spinner ariaLabel="Loading activity" /&gt;
+    &lt;/div&gt;
+  } @else if (!error() &amp;&amp; timeline().length === 0) {
+    &lt;p class="text-gray-600" data-testid="activity-empty"&gt;No activity yet.&lt;/p&gt;
+  } @else {
+    &lt;p-timeline [value]="timeline()" align="alternate" class="activity-timeline"&gt;
+      &lt;ng-template #marker let-event&gt;
+        &lt;span class="marker" [style.background-color]="meta(event.type).color"&gt;
+          &lt;i [class]="meta(event.type).icon"&gt;&lt;/i&gt;
+        &lt;/span&gt;
+      &lt;/ng-template&gt;
+      &lt;ng-template #opposite let-event&gt;
+        &lt;small class="text-gray-600"&gt;{{ event.sentAt | date: 'medium' }}&lt;/small&gt;
+      &lt;/ng-template&gt;
+      &lt;ng-template #content let-event&gt;
+        &lt;p-card class="mb-4 block" data-testid="notification-item" [attr.data-type]="event.type"&gt;
+          &lt;div class="notification-body"&gt;
+          &lt;div class="flex align-items-center gap-2 mb-2"&gt;
+            &lt;p-tag [value]="meta(event.type).label" [severity]="meta(event.type).severity" /&gt;
+            &lt;strong&gt;{{ event.subject }}&lt;/strong&gt;
+          &lt;/div&gt;
+          &lt;p class="mt-0 mb-2"&gt;{{ event.message }}&lt;/p&gt;
+          &lt;small class="text-gray-600"&gt;To {{ event.recipientName }} &amp;lt;{{ event.recipientEmail }}&amp;gt;&lt;/small&gt;
+          &lt;/div&gt;
+        &lt;/p-card&gt;
+      &lt;/ng-template&gt;
+    &lt;/p-timeline&gt;
+  }
+&lt;/app-page-layout&gt;</code></pre></figure>
+<p>Built-in control flow (<code>@if</code> / <code>@else if</code> / <code>@else</code>) instead of <code>*ngIf</code>. <code>@if (error(); as message)</code> unwraps the signal once. PrimeNG's <code>p-timeline</code> takes templates by name (<code>#marker</code>, <code>#opposite</code>, <code>#content</code>) with <code>let-event</code> as the item. The same <code>data-testid="notification-item"</code> and <code>data-type</code> attributes as React: shared selectors make Playwright specs and test habits portable between the two apps. <code>&amp;lt;</code> in the template, because a bare <code>&lt;</code> would start a tag.</p>
+</li>
+<li><h4>Route and menu entry</h4>
+<p>Chapter 15's interim <code>app.routes.ts</code> has a comment where the route goes. Here's the result:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/app.routes.ts</figcaption>
+<pre><code class="language-typescript">import { Routes } from '@angular/router';
+import { accessGuard } from './services/guard/access.guard';
+
+export const routes: Routes = [
+  { path: '', redirectTo: 'login', pathMatch: 'full' },
+  {
+    path: 'login',
+    loadComponent: () =&gt; import('./components/login/login.component').then(m =&gt; m.LoginComponent)
+  },
+  {
+    path: 'register',
+    loadComponent: () =&gt; import('./components/register/register.component').then(m =&gt; m.RegisterComponent)
+  },
+  {
+    path: 'customers',
+    canActivate: [accessGuard],
+    loadComponent: () =&gt; import('./components/customer/customer.component').then(m =&gt; m.CustomerComponent)
+  },
+  {
+    path: 'activity',
+    canActivate: [accessGuard],
+    loadComponent: () =&gt; import('./components/activity/activity.component').then(m =&gt; m.ActivityComponent)
+  },
+  { path: '**', redirectTo: 'login' }
+];</code></pre></figure>
+<p>Same shape as <code>/customers</code>: guarded by <code>accessGuard</code>, lazy-loaded, so the timeline and its PrimeNG modules ship in their own chunk and only download when someone opens Activity. Then uncomment the menu entry in <code>menu-bar.component.ts</code> and the assertion in its spec:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-bar/menu-bar.component.ts (the items array, Chapter 19)</figcaption>
+<pre><code class="language-typescript">    { label: 'Home', icon: 'pi pi-home' },
+    { label: 'Customers', icon: 'pi pi-users', routerLink: '/customers' },
+    { label: 'Activity', icon: 'pi pi-bell', routerLink: '/activity' },
+    { label: 'Settings', icon: 'pi pi-cog' }</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/components/menu-bar/menu-bar.component.spec.ts (the line Chapter 19 enables)</figcaption>
+<pre><code class="language-typescript">    expect(hrefs).toContainEqual(['Activity', '/activity']);</code></pre></figure>
+</li>
+<li><h4>The fixture, typed, for every spec</h4>
+<figure class="code"><figcaption>frontend/angular/src/testing/notification-contract.ts</figcaption>
+<pre><code class="language-typescript">// Test-only. The notification-service response every spec mocks with comes from ONE
+// shared fixture at the repo root, also used by the React tests, so both frontends
+// test against the same shape. It mirrors notification-service's NotificationResponse
+// record + NotificationType enum (WELCOME / PROFILE_UPDATED / GOODBYE).
+// Next step: replace this hand-written fixture with a consumer-driven contract
+// (Pact, or Spring Cloud Contract stubs) verified against the real service in CI.
+import contract from '../../../../contracts/notification-response.example.json';
+import { Notification } from '../app/models/notification';
+
+/** GET /api/v1/notifications as the real service returns it. */
+export const contractNotifications: Notification[] = contract as Notification[];</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/tsconfig.spec.json</figcaption>
+<pre><code class="language-json">{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/spec",
+    "types": ["vitest/globals"],
+    "resolveJsonModule": true
+  },
+  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "src/test-setup.ts", "src/testing/**/*.ts"]
+}</code></pre></figure>
+<p>Two settings make this work. <code>resolveJsonModule</code> lets TypeScript import a <code>.json</code> file, and <code>src/testing/**/*.ts</code> in <code>include</code> brings the helper into the spec compilation. It's in <code>tsconfig.spec.json</code> only, so a test fixture can never end up in the production bundle. The <code>as Notification[]</code> cast is honest about what it is: TypeScript infers the JSON's types (<code>type: string</code>), and we assert they fit the model. If the fixture got a field the model lacks, the cast still compiles; that's a gap the provider test in the mission closes from the other side.</p>
+</li>
+</ol>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>activity.component.ts</code>, <kbd>g</kbd><kbd>d</kbd> on <code>NotificationType</code> jumps to the union; <kbd>g</kbd><kbd>r</kbd> on it shows every user, the spec helper included</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on a red <code>TYPE_META</code> (after you add a type to the union) offers "Add missing properties"</li>
+  <li>Toggle between component and template with <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>activity.component</code>; the picker shows <code>.ts</code>, <code>.html</code>, <code>.scss</code> and <code>.spec.ts</code> side by side</li>
+</ul></div>
+
+<h2 id="angular-tests">Angular tests, dissected</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>File</th><th>Tests</th><th>Kind</th><th>Real</th><th>Faked</th><th>Proves</th></tr></thead>
+<tbody>
+<tr><td><code>notification.service.spec.ts</code></td><td>2</td><td>Unit (service + HTTP layer)</td><td>service, <code>HttpClient</code></td><td>backend (<code>HttpTestingController</code>)</td><td>right URL; array and Page both become an array</td></tr>
+<tr><td><code>activity.component.spec.ts</code></td><td>5</td><td>Component (integration style) + <strong>contract guard</strong></td><td>component, template, PrimeNG, the real service, <code>HttpClient</code></td><td>backend (<code>HttpTestingController</code>)</td><td>ordering, labels, empty, error, refresh; every REST type has a label</td></tr>
+</tbody></table></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: run them</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd frontend/angular
+npx ng test --watch=false \
+  --include='src/app/components/activity/**/*.spec.ts' \
+  --include='src/app/services/notification/**/*.spec.ts' --reporters=verbose</code></pre></figure>
+<figure class="code"><figcaption>Output (real run, Angular CLI unit-test builder, Vitest 5.1.2)</figcaption>
+<pre><code class="language-bash">✔ Building...
+ ✓  angular  src/app/services/notification/notification.service.spec.ts &gt; NotificationService &gt; returns a plain JSON array as-is 11ms
+ ✓  angular  src/app/services/notification/notification.service.spec.ts &gt; NotificationService &gt; unwraps a Spring Page ({ content: [...] }) 2ms
+ ✓  angular  src/app/components/activity/activity.component.spec.ts &gt; ActivityComponent &gt; renders one timeline item per notification, newest first 114ms
+ ✓  angular  src/app/components/activity/activity.component.spec.ts &gt; ActivityComponent &gt; has a label for every type the real notification-service returns (contract guard) 17ms
+ ✓  angular  src/app/components/activity/activity.component.spec.ts &gt; ActivityComponent &gt; shows the empty state when there is no activity 18ms
+ ✓  angular  src/app/components/activity/activity.component.spec.ts &gt; ActivityComponent &gt; shows an error message when the request fails 19ms
+ ✓  angular  src/app/components/activity/activity.component.spec.ts &gt; ActivityComponent &gt; reloads when Refresh is clicked 28ms
+ Test Files  2 passed (2)
+      Tests  7 passed (7)
+   Duration  2.14s (environment 68%, setup 14%, import 9%, tests 6%, transform 3%)</code></pre></figure>
+<p>The Angular CLI builds the specs first (esbuild, about 2 s) and hands them to Vitest. Each <code>--include</code> narrows the run; without them you get the whole suite from Chapters 15 and 16 plus these seven.</p>
+</div>
+
+<ol class="steps">
+<li><h4>notification.service.spec.ts, line by line</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/services/notification/notification.service.spec.ts (line numbers are the file's)</figcaption>
+<pre><code class="language-typescript"> 1  import { TestBed } from '@angular/core/testing';
+ 2  import { provideHttpClient } from '@angular/common/http';
+ 3  import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+ 4  import { NotificationService } from './notification.service';
+ 5  import { Notification } from '../../models/notification';
+ 6  import { contractNotifications } from '../../../testing/notification-contract';
+ 7  
+ 8  const URL = 'http://localhost:8081/api/v1/notifications';
+ 9  
+10  // a real notification-service response, from the shared contracts/ fixture
+11  const notification: Notification = contractNotifications[0];
+12  
+13  describe('NotificationService', () =&gt; {
+14    let service: NotificationService;
+15    let httpMock: HttpTestingController;
+16  
+17    beforeEach(() =&gt; {
+18      TestBed.configureTestingModule({
+19        providers: [provideHttpClient(), provideHttpClientTesting()]
+20      });
+21      service = TestBed.inject(NotificationService);
+22      httpMock = TestBed.inject(HttpTestingController);
+23    });
+24  
+25    afterEach(() =&gt; httpMock.verify());
+26  
+27    it('returns a plain JSON array as-is', () =&gt; {
+28      let result: Notification[] = [];
+29      service.findAll().subscribe(n =&gt; (result = n));
+30      httpMock.expectOne(URL).flush([notification]);
+31      expect(result).toEqual([notification]);
+32    });
+33  
+34    it('unwraps a Spring Page ({ content: [...] })', () =&gt; {
+35      let result: Notification[] = [];
+36      service.findAll().subscribe(n =&gt; (result = n));
+37      httpMock.expectOne(URL).flush({ content: [notification], totalElements: 1, number: 0, size: 20 });
+38      expect(result).toEqual([notification]);
+39    });
+40  });</code></pre></figure>
+<ul>
+  <li><strong>Lines 2–3 and 19</strong>: <code>provideHttpClient()</code> then <code>provideHttpClientTesting()</code>, in that order. The testing provider swaps the real backend for one that records requests and answers only when you tell it to.</li>
+  <li><strong>Line 6, line 11</strong>: the item comes from the shared fixture, not from an object literal typed into the spec. That's the whole difference between "a mock" and "a contract": this spec's idea of a notification is the same as React's and the same as the file at the root.</li>
+  <li><strong>Line 8</strong>: the URL is written out, not built from <code>environment</code>, for the same reason as in React: an assertion that rebuilds the value under test proves nothing.</li>
+  <li><strong>Line 25</strong>: <code>httpMock.verify()</code> after each test fails if any request was made that the test didn't <code>expectOne</code>. It's how you catch a service that suddenly fires two requests.</li>
+  <li><strong>Lines 28–31</strong>: subscribe first, <em>then</em> <code>expectOne(URL).flush(...)</code>. <code>HttpClient</code> is lazy: no subscription, no request, and <code>expectOne</code> would fail with "Expected one matching request, found none". <code>flush</code> answers synchronously, so <code>result</code> is set on the next line without any <code>await</code>.</li>
+  <li><strong>Lines 34–39</strong>: the same item inside a Page (with the extra Page fields, so the test is realistic) must come out as the same array.</li>
+</ul>
+</li>
+<li><h4>activity.component.spec.ts, line by line</h4>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.spec.ts (line numbers are the file's)</figcaption>
+<pre><code class="language-typescript"> 1  import { ComponentFixture, TestBed } from '@angular/core/testing';
+ 2  import { provideHttpClient } from '@angular/common/http';
+ 3  import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+ 4  import { provideRouter } from '@angular/router';
+ 5  import { ActivityComponent, TYPE_META } from './activity.component';
+ 6  import { contractNotifications as notifications } from '../../../testing/notification-contract';
+ 7  
+ 8  const URL = 'http://localhost:8081/api/v1/notifications';
+ 9  
+10  describe('ActivityComponent', () =&gt; {
+11    let fixture: ComponentFixture&lt;ActivityComponent&gt;;
+12    let httpMock: HttpTestingController;
+13    let el: HTMLElement;
+14  
+15    beforeEach(async () =&gt; {
+16      // Here we go through the real NotificationService and mock at the HTTP layer instead.
+17      TestBed.configureTestingModule({
+18        imports: [ActivityComponent],
+19        providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()]
+20      });
+21      httpMock = TestBed.inject(HttpTestingController);
+22      fixture = TestBed.createComponent(ActivityComponent);
+23      el = fixture.nativeElement;
+24      await fixture.whenStable();
+25    });
+26  
+27    afterEach(() =&gt; httpMock.verify());
+28  
+29    it('renders one timeline item per notification, newest first', async () =&gt; {
+30      httpMock.expectOne(URL).flush({ content: notifications }); // Spring Page shape
+31      await fixture.whenStable();
+32  
+33      const items = el.querySelectorAll&lt;HTMLElement&gt;('[data-testid="notification-item"]');
+34      expect(items.length).toBe(3);
+35      // newest first: PROFILE_UPDATED (11:00), WELCOME (10:00), GOODBYE (09:00)
+36      expect([...items].map(i =&gt; i.dataset['type'])).toEqual(['PROFILE_UPDATED', 'WELCOME', 'GOODBYE']);
+37      expect(items[0].textContent).toContain('Your profile was updated');
+38      expect(items[0].textContent).toContain('Updated');
+39      expect(items[1].textContent).toContain('Welcome to Amigoscode, Jamila!');
+40      expect(items[1].textContent).toContain('Registered');
+41      expect(items[1].textContent).toContain('jamila@amigoscode.com');
+42      expect(items[2].textContent).toContain('Deleted');
+43    });
+44  
+45    it('has a label for every type the real notification-service returns (contract guard)', () =&gt; {
+46      httpMock.expectOne(URL).flush([]);
+47      // The fixture is the shared contracts/notification-response.example.json.
+48      const apiTypes = [...new Set(notifications.map(n =&gt; n.type))];
+49      expect(apiTypes.length).toBe(3); // the fixture covers every NotificationType
+50      for (const type of apiTypes) {
+51        expect(Object.keys(TYPE_META), `no label for API type ${type}`).toContain(type);
+52      }
+53    });
+54  
+55    it('shows the empty state when there is no activity', async () =&gt; {
+56      httpMock.expectOne(URL).flush([]);
+57      await fixture.whenStable();
+58  
+59      expect(el.querySelector('[data-testid="activity-empty"]')).not.toBeNull();
+60      expect(el.querySelector('p-timeline')).toBeNull();
+61    });
+62  
+63    it('shows an error message when the request fails', async () =&gt; {
+64      httpMock.expectOne(URL).flush(null, { status: 503, statusText: 'Service Unavailable' });
+65      await fixture.whenStable();
+66  
+67      expect(fixture.componentInstance.error()).toContain('503');
+68      expect(el.querySelector('[data-testid="activity-error"]')).not.toBeNull();
+69    });
+70  
+71    it('reloads when Refresh is clicked', async () =&gt; {
+72      httpMock.expectOne(URL).flush([]);
+73      await fixture.whenStable();
+74  
+75      const refresh = [...el.querySelectorAll('button')].find(b =&gt; b.textContent?.includes('Refresh'))!;
+76      refresh.click();
+77  
+78      httpMock.expectOne(URL).flush(notifications);
+79      await fixture.whenStable();
+80      expect(el.querySelectorAll('[data-testid="notification-item"]').length).toBe(3);
+81    });
+82  });</code></pre></figure>
+<ul>
+  <li><strong>Lines 16–19</strong>: the component is standalone, so it goes in <code>imports</code>. <code>provideRouter([])</code> is there because <code>PageLayoutComponent</code> renders the menu with <code>routerLink</code>s. No stub for <code>NotificationService</code>: the <em>real</em> service runs, and we fake one layer lower, at HTTP. Chapter 15's quiz called this the integration-style variant: more of the real code runs, at the price of knowing the URL.</li>
+  <li><strong>Lines 22–24</strong>: <code>createComponent</code> then <code>whenStable()</code>. Angular 22 is zoneless by default, so there's no <code>fixture.detectChanges()</code> sprinkled around; <code>whenStable</code> waits for pending change detection. After it, <code>ngOnInit</code> has run and the request is pending in the testing backend.</li>
+  <li><strong>Lines 29–43</strong>: flush the fixture as a Page (<code>{ content: notifications }</code>), wait, then read the DOM. Same three assertions as React: order by <code>data-type</code>, the subject text, and the <em>label</em> ("Updated", "Registered", "Deleted") on the right item. The label check is the one that would have caught the original bug in this app.</li>
+  <li><strong>Lines 45–53: the contract guard.</strong> Line 46 flushes <code>[]</code> only to satisfy <code>verify()</code>, because the component requested on init. Then the same logic as React: distinct types from the fixture, three of them, each must be a key of <code>TYPE_META</code>. With <code>TYPE_META</code> typed as a <code>Record</code>, this guard and the compiler watch the same property from two directions.</li>
+  <li><strong>Lines 55–61</strong>: empty state, and <em>no</em> <code>p-timeline</code> at all. "Not rendered" is a stronger check than "rendered with nothing in it".</li>
+  <li><strong>Lines 63–69</strong>: <code>flush(null, { status: 503, ... })</code> makes <code>HttpClient</code> emit an <code>HttpErrorResponse</code>. The test checks the signal (<code>error()</code> contains 503) <em>and</em> the DOM. Reading a signal directly in a test is fine: it's public, and it makes the failure message precise.</li>
+  <li><strong>Lines 71–81</strong>: find the Refresh button by its text (PrimeNG renders a real <code>&lt;button&gt;</code> inside <code>p-button</code>), click it, and a <em>second</em> <code>expectOne</code> must match. If Refresh didn't request, <code>expectOne</code> fails; if it requested twice, <code>verify()</code> fails.</li>
+</ul>
+<p><strong>Why "component test" and not "end-to-end":</strong> no browser, no real network, no server, and jsdom instead of layout. <strong>What it can't prove:</strong> CSS, the real interceptor chain against a real server, CORS. Chapter 16's Playwright <code>activity.spec.ts</code> covers the browser with mocked routes, and Chapter 20 covers the real thing.</p>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Angular exercise: the two error paths nobody tested</p>
+<p>Two behaviours of <code>ActivityComponent</code> have no test: (a) when the service is unreachable (no HTTP status at all), the message says <code>network error</code>; (b) a type the frontend doesn't know yet still renders, labelled with its raw value. Add both to a spec.</p>
+<details><summary>Hint</summary><p>For (a), <code>HttpTestingController</code> can simulate a network failure with <code>req.error(new ProgressEvent('error'))</code>, which gives status 0. For (b), spread a fixture item and override <code>type</code>; <code>flush</code> accepts any body, so the TypeScript union doesn't get in the way.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-typescript">it('says "network error" when the service is unreachable', async () =&gt; {
+  httpMock.expectOne(URL).error(new ProgressEvent('error'));
+  await fixture.whenStable();
+
+  expect(fixture.componentInstance.error()).toBe('Could not load activity (network error)');
+  expect(el.querySelector('[data-testid="activity-error"]')?.textContent).toContain('network error');
+});
+
+it('still renders a type the frontend does not know yet', async () =&gt; {
+  const future = { ...notifications[0], id: 99, type: 'PASSWORD_CHANGED', subject: 'Password changed' };
+  httpMock.expectOne(URL).flush([future]);
+  await fixture.whenStable();
+
+  const item = el.querySelector&lt;HTMLElement&gt;('[data-testid="notification-item"]')!;
+  expect(item.dataset['type']).toBe('PASSWORD_CHANGED');
+  expect(item.textContent).toContain('PASSWORD_CHANGED'); // label falls back to the raw type
+});</code></pre>
+<p>Paste both into the existing <code>describe</code> (they reuse its <code>beforeEach</code>, <code>URL</code> and <code>notifications</code>). I ran them in a temporary spec with the same setup: <code>Test Files 1 passed (1) · Tests 2 passed (2)</code>. Status 0 is what a browser reports for a stopped service <em>and</em> for a CORS rejection, so (a) is the test for "Chapter 18's CORS list is missing my origin". (b) documents a product decision: unknown types degrade gracefully. If you'd rather hide them, change the component and this test together, on purpose.</p></details></div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">The Angular model types <code>type</code> as <code>'WELCOME' | 'PROFILE_UPDATED' | 'GOODBYE'</code>. Why isn't that enough to prevent the original mismatch bug?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The compiler checks code against our own type, not against what the server sends; if the union itself held the Kafka names, everything would compile and still be wrong</button>
+    <button data-k="b" type="button">TypeScript types are erased at runtime, so the union has no effect at all</button>
+    <button data-k="c" type="button">HttpClient ignores generic type parameters</button>
+  </div>
+  <p class="explain">The union does real work: it stops typos and forces TYPE_META to be complete. But it's a belief about the server, written by the frontend. Only something that comes from the server side (the shared fixture checked by a provider test, or a real call) can confirm the belief.</p>
+</div>
+
+<h2 id="e2e">The browser tests learn about notifications</h2>
+<p>Chapter 14 left two placeholders in React's Playwright suite. Fill them in. The mocked backend gets a notifications array, and registering a customer adds a WELCOME item, in the REST vocabulary:</p>
+<figure class="code"><figcaption>frontend/react/e2e/support/mockBackend.js (the notification parts)</figcaption>
+<pre><code class="language-javascript">export async function mockBackend(page, { customers = [], password = 'password' } = {}) {
+    const state = {
+        customers: [...customers],
+        notifications: [],
+        nextId: customers.length + 1,
+    };
+
+    const json = (route, body, status = 200, headers = {}) =&gt;
+        route.fulfill({
+            status,
+            contentType: 'application/json',
+            headers: { ...corsHeaders, ...headers },
+            body: body === undefined ? '' : JSON.stringify(body),
+        });
+
+    const addNotification = (type, customer, subject) =&gt; {
+        state.notifications.push({
+            id: state.notifications.length + 1,
+            eventId: `evt-${Date.now()}`,
+            customerId: customer.id,
+            recipientEmail: customer.email,
+            recipientName: customer.name,
+            type,
+            subject,
+            message: `${type} for ${customer.name}`,
+            sentAt: new Date().toISOString(),
+        });
+    };
+
+    // Matches both http://localhost:8080/api/v1/... and http://localhost:8081/api/v1/...
+    await page.route(/\/api\/v1\//, async (route) =&gt; {</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/e2e/support/mockBackend.js (the new route)</figcaption>
+<pre><code class="language-javascript">        if (pathname === '/api/v1/notifications' &amp;&amp; method === 'GET') {
+            return json(route, state.notifications);
+        }</code></pre></figure>
+<p>The route regex <code>/\/api\/v1\//</code> already matches both ports, so one handler serves both services. The smoke test's step 6 then follows the sidebar link and expects a WELCOME item for the new customer:</p>
+<figure class="code"><figcaption>frontend/react/e2e/smoke.spec.js (step 6)</figcaption>
+<pre><code class="language-javascript">        // 6. the activity feed shows the registration event
+        await nav.getByRole('link', { name: 'Activity' }).click();
+        await expect(page.getByRole('heading', { name: 'Activity', level: 1 })).toBeVisible();
+        const registered = page
+            .getByTestId('notification-item')
+            .and(page.locator('[data-type="WELCOME"]'))
+            .filter({ hasText: jane.email });
+        await expect(registered).toBeVisible();
+        await expect(registered.getByText('Registered', { exact: true })).toBeVisible();</code></pre></figure>
+<p><code>.and(page.locator('[data-type="WELCOME"]'))</code> combines two locators: the item must match both. Then there's a spec that only runs against the real stack:</p>
+<figure class="code"><figcaption>frontend/react/e2e/fullstack.spec.js (header)</figcaption>
+<pre><code class="language-javascript">// Runs against the REAL stack: backend (:8080) -&gt; Kafka -&gt; notification-service (:8081).
+// Skipped unless E2E_FULLSTACK=1. Example:
+//   docker compose up -d
+//   E2E_FULLSTACK=1 npm run e2e -- --grep @fullstack
+//   E2E_FULLSTACK=1 E2E_BASE_URL=http://localhost:3000 npm run e2e -- --grep @fullstack
+import { expect, test } from '@playwright/test';
+
+test.skip(process.env.E2E_FULLSTACK !== '1', 'set E2E_FULLSTACK=1 to run against the real backend');</code></pre></figure>
+<p>Chapter 14's Playwright config already excludes <code>@fullstack</code> unless <code>E2E_FULLSTACK=1</code>. Its final step waits up to 60 s for the WELCOME item, because the real chain is commit → relay poll → Kafka → consumer → page poll. Angular's equivalent, <code>e2e/activity.spec.ts</code>, belongs to the Playwright set-up from <a href="16-angular-testing.html">Chapter 16</a>: it clicks Activity, expects two items newest first, and checks that the request to <code>:8081</code> carries a Bearer token. Its fixture comments say the same thing as ours: the type values come from <code>contracts/</code>, not from Kafka.</p>
+<div class="callout warn"><p class="t">Gotcha: the Playwright mocks don't read the shared fixture</p>
+<p>Both Playwright suites build their notifications in code (<code>addNotification('WELCOME', …)</code>, and an inline array in Angular's <code>fixtures.ts</code>). They use the right values, but nothing <em>forces</em> them to. If you want the same guarantee there, import the JSON in the Playwright helpers too (Node can import it with <code>import fixture from '…json' with { type: 'json' }</code>). It's a fair trade-off to leave them as they are: the mocked browser suites test navigation and rendering, and the contract is already guarded by the unit layer.</p></div>
+
+<h2 id="checkpoint">Checkpoint: see it for real</h2>
+<div class="checkpoint"><p class="t">Checkpoint: a sign-up becomes a green badge</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d --wait db kafka amigoscode-api notification-service
+cd frontend/react &amp;&amp; npm run dev        # http://localhost:5173
+# second terminal
+cd frontend/angular &amp;&amp; npx ng serve     # http://localhost:4200</code></pre></figure>
+<ol>
+  <li>Sign up a new customer in React. Open <strong>Activity</strong> from the sidebar or the bell. Within one poll (≤ 5 s) a green <strong>Registered</strong> item appears with the "new" badge, and the Registered counter shows 1 or more.</li>
+  <li>In DevTools → Elements, find the item: <code>data-type="WELCOME"</code>. In Network, the request to <code>localhost:8081/api/v1/notifications</code> carries <code>Authorization: Bearer …</code>, and the preflight's response has <code>Access-Control-Allow-Origin: http://localhost:5173</code>.</li>
+  <li>Log in to Angular with the same user and open <strong>Activity</strong>: the same events on a PrimeNG timeline.</li>
+  <li>Stop the service (<code>docker compose stop notification-service</code>), click Refresh in both apps: React shows the "Couldn't load activity" alert with "Try again"; Angular shows <code>Could not load activity (network error)</code>. Start it again and recover.</li>
+</ol>
+</div>
+<div class="callout shortcut"><p class="t">Shortcut</p>
+<p>Don't want to sign up through the UI? Send a registration event straight to Kafka with the console producer command from Chapter 18's checkpoint. As long as the page has a valid token, the notification service doesn't care where the event came from, and the item shows up on the next poll. One thing this trick can't show is the frontends' unknown-type fallback: an unknown <em>event</em> type is dead-lettered by the service before it ever becomes a notification. Only a test (like the Angular exercise) can feed the UI an unknown <em>notification</em> type today.</p></div>
+
+<div class="exercise"><p class="t">CI exercise: the contract change that runs no tests</p>
+<p>Open <code>.github/workflows/frontend-react-ci.yml</code> and <code>frontend-angular-ci.yml</code>. Someone opens a PR that changes only <code>contracts/notification-response.example.json</code>, renaming <code>GOODBYE</code> to <code>ACCOUNT_DELETED</code>. Which workflows run? Fix it.</p>
+<details><summary>Hint</summary><p>Look at the <code>paths:</code> filters. Which folders do they list?</p></details>
+<details><summary>Solution</summary>
+<p>None of them. The React filter lists <code>frontend/react/**</code> and its own workflow file; Angular lists <code>frontend/angular/**</code>; the notification service lists its own folder. The one file all three depend on is in none of them, so the PR goes green without a single test running. That's a real gap in the repo as it stands. Add the contract to every consumer's and the provider's filters:</p>
+<pre><code class="language-yaml">on:
+  pull_request:
+    branches: [main]
+    paths:
+      - frontend/react/**
+      - contracts/**                         # the shared fixture our tests import
+      - .github/workflows/frontend-react-ci.yml</code></pre>
+<p>Same line in the Angular workflow (both <code>push</code> and <code>pull_request</code> blocks) and in <code>notification-service-ci.yml</code> once the provider test from the mission exists. Path filters are an optimisation; every optimisation needs a list of the inputs it may skip, and a shared file outside the project folder is the classic one people forget. <a href="24-cicd.html">Chapter 24</a> reviews every workflow for exactly this kind of hole.</p></details></div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">The service team renames <code>GOODBYE</code> to <code>ACCOUNT_DELETED</code> in the Java enum <em>and</em> in the shared fixture, in one PR. With this chapter's tests plus the mission's provider test, and the CI path fix, where does it fail first?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Nowhere: they updated both, so everything is consistent</button>
+    <button data-k="b" type="button">In both frontends' contract guards: the fixture now has a type with no label in React or Angular</button>
+    <button data-k="c" type="button">Only in the Chapter 20 end-to-end test</button>
+  </div>
+  <p class="explain">The provider test passes (Java and fixture agree), but React's NOTIFICATION_TYPES and Angular's TYPE_META have no ACCOUNT_DELETED key, so both guards fail with "no label for API type ACCOUNT_DELETED". The rename can't merge until the UIs are updated, which is exactly the coordination you want to force. Without the CI path fix, those suites wouldn't even run on that PR.</p>
+</div>
+
+<h2 id="further">Further: tools that automate the contract</h2>
+<p>Our shared fixture is a <em>hand-written</em> contract. It works because we have one team, one repo and a test on each side. As systems grow, three families of tools take over:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Approach</th><th>How it works</th><th>Good fit</th></tr></thead>
+<tbody>
+<tr><td><strong>Consumer-driven contracts (Pact)</strong></td><td>Each consumer's tests run against a Pact mock and <em>record</em> the interactions they rely on into a pact file. The provider's CI replays those interactions against the real service. A "can I deploy?" check (Pact Broker / PactFlow) blocks releasing a provider that would break a deployed consumer.</td><td>Many consumers, separate repos or teams, independent release trains</td></tr>
+<tr><td><strong>Provider-side stubs (Spring Cloud Contract)</strong></td><td>The provider writes contracts (Groovy/YAML), which generate provider tests <em>and</em> WireMock stubs that consumers download as a jar.</td><td>JVM-heavy shops where the provider team leads</td></tr>
+<tr><td><strong>Schema-first (OpenAPI, schema registries)</strong></td><td>A schema is the source of truth; clients are generated from it and requests or messages are validated against it. For Kafka, a schema registry (Confluent's supports Avro, Protobuf and JSON Schema) checks compatibility rules when a producer registers a new schema version, so an incompatible event can't even be published.</td><td>Public APIs, event streams with many consumers</td></tr>
+</tbody></table></div>
+<p>Note what the schema approach would and wouldn't have caught here: an OpenAPI schema would say <code>type</code> is one of <code>WELCOME | PROFILE_UPDATED | GOODBYE</code>, and a generated TypeScript client would have made the frontends use those names. Pact would have recorded "the consumer expects <code>CUSTOMER_REGISTERED</code>" and failed the provider build. Both are stronger than our fixture. Both are more machinery than four apps in one repo need today. Further reading: Ian Robinson's article <em>Consumer-Driven Contracts: A Service Evolution Pattern</em> on martinfowler.com, the Pact docs at docs.pact.io, and the Spring Cloud Contract reference.</p>
+<div class="callout fact"><p class="t">Fun fact</p>
+<p>Pact was born around 2013 at REA Group, the company behind realestate.com.au in Melbourne, where teams were splitting a monolith into microservices and kept breaking each other's integrations. The idea it automates is older: Ian Robinson's consumer-driven contracts article dates from 2006.</p></div>
+<div class="callout senior"><p class="t">Senior's note</p>
+<p>When should you graduate from a shared fixture to Pact? My rule: when the provider and a consumer no longer deploy together, or when a consumer lives in a repo the provider team can't see. Before that point, a fixture plus a provider test gives you 80% of the value for 5% of the set-up. After that point, the fixture can't answer "which <em>deployed</em> consumer version breaks if I ship this?", and that question is what Pact's broker exists for.</p></div>
+
+<h2 id="mission">Mission: close the loop on the provider side</h2>
+<div class="mission"><p class="t">Mission: a provider test for the shared fixture</p>
+<p>Right now the frontends test against the fixture, but nothing checks the fixture against the service. Write a test in <code>notification-service</code> that fails if: (1) an item in the fixture can't be deserialized into <code>NotificationResponse</code>, or has a null field; (2) the fixture's field names differ from the record's components; (3) the fixture doesn't cover every <code>NotificationType</code>. Then add <code>contracts/**</code> to the service's CI path filter.</p>
+<details><summary>Hint</summary><p>Surefire runs with the module folder as working directory, so the file is <code>../contracts/notification-response.example.json</code>. Jackson 3 lives in <code>tools.jackson.databind</code>; <code>JsonMapper.builder().findAndAddModules().build()</code> handles <code>Instant</code> and <code>UUID</code>. <code>Class.getRecordComponents()</code> lists a record's fields by reflection. No Spring context needed.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-java">package com.amigoscode.notification.contract;
+
+import com.amigoscode.notification.notification.NotificationResponse;
+import com.amigoscode.notification.notification.NotificationType;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Provider side of contracts/notification-response.example.json. */
+class NotificationContractTest {
+
+    private static final Path FIXTURE = Path.of("../contracts/notification-response.example.json");
+    private final JsonMapper json = JsonMapper.builder().findAndAddModules().build();
+
+    @Test
+    void everyFixtureItemDeserializesIntoTheRealResponseRecord() {
+        List&lt;NotificationResponse&gt; items = List.of(json.readValue(FIXTURE.toFile(), NotificationResponse[].class));
+        assertThat(items).hasSize(3).allSatisfy(n -&gt; assertThat(n).hasNoNullFieldsOrProperties());
+    }
+
+    @Test
+    void fixtureFieldNamesMatchTheRecordExactly() {
+        JsonNode first = json.readTree(FIXTURE.toFile()).get(0);
+        Set&lt;String&gt; fixtureFields = new HashSet&lt;&gt;(first.propertyNames());
+        Set&lt;String&gt; recordFields = Arrays.stream(NotificationResponse.class.getRecordComponents())
+                .map(c -&gt; c.getName()).collect(Collectors.toSet());
+        assertThat(fixtureFields).isEqualTo(recordFields);
+    }
+
+    @Test
+    void fixtureCoversEveryNotificationType() {
+        Set&lt;String&gt; fixtureTypes = new HashSet&lt;&gt;();
+        json.readTree(FIXTURE.toFile()).forEach(n -&gt; fixtureTypes.add(n.get("type").asString()));
+        assertThat(fixtureTypes).containsExactlyInAnyOrder(
+                Arrays.stream(NotificationType.values()).map(Enum::name).toArray(String[]::new));
+    }
+}</code></pre>
+<p>I ran this (under a temporary name, then removed it, since it isn't part of the repo yet) with <code>mvn -B -ntp test -Dtest=…</code>: <code>Tests run: 3, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.215 s</code>. What each test buys you:</p>
+<ul>
+  <li><strong>Deserialize</strong>: a renamed enum constant (<code>GOODBYE</code> → <code>ACCOUNT_DELETED</code>) on the Java side makes Jackson reject the fixture's <code>"GOODBYE"</code>. The service team learns at their own build that two frontends depend on that name.</li>
+  <li><strong>Field names</strong>: adding a field to the record without adding it to the fixture fails here, so the fixture stays a complete example and the frontends' tests see the new field.</li>
+  <li><strong>Coverage</strong>: adding a <code>NotificationType</code> fails until the fixture has an example of it. And as soon as it does, both frontends' contract guards fail until they have a label. That chain, Java enum → fixture → two UIs, is the whole chapter in one test run.</li>
+</ul>
+<p>Kind of test: a <strong>provider-side contract test</strong>. It's unit-sized (no Spring, no database, 0.2 s), but its subject is an agreement between services. Pair it with the CI exercise so a fixture-only PR runs all three suites.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>An Activity page in React (client, type map, a polling hook that never stacks requests, a Chakra timeline) and in Angular (typed model, service, a signals-based component with a PrimeNG timeline, a lazy guarded route).</li>
+  <li><strong>Contract first</strong>: one fixture at the repo root, one item per enum value, deliberately unsorted, imported by MSW in React and flushed through <code>HttpTestingController</code> in Angular.</li>
+  <li><strong>Contract guards</strong> in both apps: every type in the fixture must have a label. A drift prints one clear line instead of a grey badge in production.</li>
+  <li>20 React tests and 7 Angular tests, run for real and taken apart line by line, plus two exercise solutions and a provider test, each verified against the repo.</li>
+  <li>The limits, stated honestly: types and mocks are beliefs, the Playwright mocks don't read the fixture, CI path filters ignore <code>contracts/**</code>, and Pact or a schema registry automate what we do by hand.</li>
+</ul>
+<p>Every layer is tested in isolation now. In <a href="20-e2e.html">Chapter 20</a> we run them all together for real: Testcontainers starts Postgres and Kafka, the real API and notification service start from their jars, and Playwright for Java and Selenium drive the browser through the whole chain. You'll also hear the full story of how that first end-to-end run found the bug this chapter was designed to prevent.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

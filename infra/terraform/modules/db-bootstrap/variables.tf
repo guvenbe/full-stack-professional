@@ -26,10 +26,14 @@ variable "services" {
       key      = service name (used in secret names)
       database = database the service owns
       role     = Postgres login role for the service
+      extensions (optional) = Postgres extensions to create in that database,
+                 e.g. ["vector"] for pgvector (created by the admin user,
+                 because RDS only lets rds_superuser create most extensions)
   EOT
   type = map(object({
-    database = string
-    role     = string
+    database   = string
+    role       = string
+    extensions = optional(list(string), [])
   }))
 }
 
@@ -49,4 +53,16 @@ variable "tags" {
   description = "Extra tags."
   type        = map(string)
   default     = {}
+}
+
+variable "admin_role" {
+  description = "The user the postgresql provider connects as (RDS master). Needed only when a service lists extensions: it gets CONNECT/CREATE on that database to run CREATE EXTENSION."
+  type        = string
+  default     = null
+}
+
+variable "extension_drop_cascade" {
+  description = "DROP EXTENSION ... CASCADE on destroy. Needed once the app has created columns of the extension's types; it drops those columns too, so only for labs."
+  type        = bool
+  default     = false
 }

@@ -15,4 +15,9 @@ module "stack" {
   ecs_assign_public_ip    = true # no NAT gateway in the lab
   ecs_desired_count       = var.ecs_desired_count
   enable_frontend         = var.enable_frontend
+
+  # optional services, see infra/README.md "Optional services"
+  enable_assistant          = var.enable_assistant
+  enable_pgvector_extension = var.enable_pgvector_extension
+  enable_realtime           = var.enable_realtime
 }

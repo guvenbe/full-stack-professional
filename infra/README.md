@@ -11,7 +11,7 @@ infra/
 ├── scripts/
 │   ├── up.sh                start containers, terraform init + apply
 │   ├── smoke.sh             verify every resource (aws cli + psql + curl)
-│   ├── test.sh              fmt -check, validate, terraform test (unit; INTEGRATION=1 adds LocalStack test)
+│   ├── test.sh              fmt -check, validate, terraform test (unit + stack; INTEGRATION=1 adds LocalStack test)
 │   ├── run-apps-local.sh    run both Spring Boot jars on your machine against the LocalStack resources
 │   ├── deploy-frontend.sh   build React against the ALB, upload to the S3 website bucket
 │   └── down.sh              terraform destroy + stop containers
@@ -22,11 +22,11 @@ infra/
     │   ├── db-bootstrap/    postgresql provider: per-service roles, 2nd database, per-service secrets
     │   ├── s3/              private, versioned, encrypted profile-image bucket
     │   ├── secrets/         JWT secret (Secrets Manager) + config (SSM Parameter Store)
-    │   ├── iam/             least-privilege task roles for api / notification
+    │   ├── iam/             least-privilege task roles for api / notification (+ optional extra services)
     │   ├── msk/             MSK cluster + configuration
     │   ├── ecs/             ECR, ECS cluster, task defs, services, ALB + path rules, log groups
     │   └── frontend/        S3 static website bucket
-    ├── stack/               wires all modules together = "the system"
+    ├── stack/               wires all modules together = "the system" (tests/: optional services, mocked)
     └── envs/
         ├── localstack/      provider → LocalStack endpoints, local state, tfvars   (applied)
         └── aws/             provider → real AWS, S3 backend stub                    (validate only)
@@ -62,6 +62,40 @@ Use the AWS CLI against LocalStack with
 | `JWT_SECRET` (both services, same value) | secret `fsp-localstack/jwt-secret` |
 | `AWS_S3_MOCK=false`, `AWS_REGION`, `AWS_S3_BUCKETS_CUSTOMER` | backend only; bucket from SSM `/fsp-localstack/s3/customer-bucket` |
 | `AWS_ENDPOINT_URL_S3=http://s3.localhost.localstack.cloud:4566` | backend, **LocalStack only** (AWS SDK v2 honours it) |
+
+## Optional services
+
+The default stack is the Course 1 system (api + notification-service, 85
+resources). The newer services are opt-in flags, `false` by default, in
+`stack` and in both envs. With both flags off the plan is identical to the default one.
+
+```bash
+TF_VAR_enable_assistant=true infra/scripts/up.sh                              # + assistant-service
+TF_VAR_enable_realtime=true  infra/scripts/up.sh                              # + Rust gateway/analytics
+TF_VAR_enable_assistant=true TF_VAR_enable_realtime=true infra/scripts/up.sh  # both (125 resources)
+# or: terraform -chdir=infra/terraform/envs/localstack apply -var enable_assistant=true
+```
+
+| Flag | Adds | Routing |
+|---|---|---|
+| `enable_assistant` (+21) | database `assistant` owned by role `assistant_svc`, its secret `<name>/db/assistant`, `CREATE EXTENSION vector` (pgvector, `enable_pgvector_extension`, default true), SSM `db/assistant/jdbc-url`, task role, **placeholder** secret `<name>/anthropic-api-key`, ECR repo + ECS service (1 vCPU / 2 GB) | ALB `/api/v1/assistant*` → 8082; ALB idle timeout raised to 180 s for `/ask/stream` |
+| `enable_realtime` (+19) | ECR repos + ECS services `event-gateway` and `event-analytics`, Cloud Map namespace `<name>.internal`, SG rule app→app on 50051 | ALB `/ws/events*`, `/sse/events*` → 8083; `/api/stats*` → 8084. **gRPC 50051 is not on the ALB**: the gateway calls `http://event-analytics.<name>.internal:50051` |
+
+* **Anthropic key**: Terraform creates the secret with a blank placeholder and
+  `ignore_changes`. The assistant then answers retrieval-only. Set the real key yourself, and the
+  next apply leaves it alone:
+  `aws secretsmanager put-secret-value --secret-id fsp-localstack/anthropic-api-key --secret-string "$ANTHROPIC_API_KEY"`,
+  then force a new deployment of the `assistant` service (`aws ecs update-service --force-new-deployment ...`).
+* **pgvector** is created by Terraform as the RDS master user, because RDS only lets
+  `rds_superuser` create it. The app's own `CREATE EXTENSION IF NOT EXISTS vector` then does nothing.
+  Real RDS for PostgreSQL supports pgvector. LocalStack ships a `postgresql-18-pgvector`
+  package, but this was not verified live. If it fails, set `TF_VAR_enable_pgvector_extension=false`.
+* The assistant image has **no corpus** (compose mounts `./tutorial`). `ASSISTANT_CORPUS_PATH`
+  (default `/corpus`) is missing in ECS, so the ingest is skipped with a warning. The embedding model (~300 MB)
+  is downloaded to `/tmp` on every task start, so the tasks need internet egress.
+* The Rust services get no task role (they never call AWS). Only `JWT_SECRET` is injected.
+* `down.sh` destroys whatever is in the state, so it needs no flags.
+* `smoke.sh` checks the optional services automatically when they are deployed.
 
 ## Known LocalStack limitations (see the tutorial notes for details)
 

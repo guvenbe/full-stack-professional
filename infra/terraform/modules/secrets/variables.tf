@@ -34,3 +34,9 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "placeholder_secrets" {
+  description = "Secret names (under <name>/) created with a blank placeholder; the real value is set outside Terraform, e.g. [\"anthropic-api-key\"]."
+  type        = set(string)
+  default     = []
+}

