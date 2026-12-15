@@ -13,7 +13,7 @@
     <p class="part-label">Part E · Operate and extend</p>
     <p class="kicker">Chapter 23</p>
     <h1>One event in, ten thousand screens out: a real-time gateway in Rust</h1>
-    <p class="lede">We start from <code>cargo new</code> and build a second consumer of <code>customer.events</code>: a Rust gateway that pushes every customer event to browsers over WebSocket and SSE, streams batches over gRPC to an analytics service, and feeds a live Dioxus dashboard. We write a test for every piece as soon as it exists, and by the end you'll know why each one is the kind of test it is.</p>
+    <p class="lede">We start from <code>cargo new</code> and build a second consumer of <code>customer.events</code>: a Rust gateway that pushes every customer event to browsers over WebSocket and SSE, streams batches over gRPC to an analytics service, and feeds a live Dioxus dashboard. The three pieces with real logic are built test-first, Red / Green / Refactor; everything else gets its test as soon as it exists. By the end you'll know why each one is the kind of test it is.</p>
     <div class="meta"><span>~3 h</span><span>Rust 1.100.1 · edition 2024</span><span>Tokio 1.54</span><span>actix-web 4.23</span><span>tonic 0.14</span><span>rdkafka 0.40</span><span>Dioxus 0.7</span><span>62 tests</span></div>
   </div>
   <figure>
@@ -154,7 +154,7 @@
 <div class="callout theory"><p class="t">Theory: three delivery promises in one pipeline</p><p>Different hops make different promises, and you should be able to say which is which. <strong>Kafka to gateway: at-least-once.</strong> We mark an offset as done only after the event is handed off; a crash before that means redelivery. <strong>Gateway to analytics: at-least-once.</strong> A batch stays in memory until analytics acks it; after a reconnect, unacked batches are sent again. <strong>Gateway to browsers: best effort, live.</strong> A slow browser skips ahead and is told how much it missed. A live view prefers fresh over complete, and if a browser needs completeness it refetches from the REST API. Every event carries an <code>eventId</code>, so duplicates can be detected downstream.</p></div>
 
 <h2 id="plan">The plan</h2>
-<p>We build in dependency order, and every step ends with its own tests:</p>
+<p>We build in dependency order, and every step ends with its own tests. Three pieces are driven by TDD, test before code: the event parser (step 3), the sliding window (step 4, with a property test as the red step) and the fan-out hub (step 5, async).</p>
 <ol>
 <li>A Cargo <strong>workspace</strong> with a pinned toolchain and shared lints.</li>
 <li><code>events-proto</code>: the protobuf/gRPC contract between gateway and analytics.</li>
@@ -167,7 +167,7 @@
 </ol>
 <p><strong>Done</strong> looks like this: <code>cargo test --workspace</code> prints 62 passing tests (including one against a real Kafka broker in Docker), <code>cargo clippy -- -D warnings</code> is clean, and <code>terraform test</code> proves gRPC port 50051 is unreachable from the load balancer.</p>
 
-<div class="callout tip"><p class="t">If you did Course 1</p><p><a href="../tutorial/18-rust-realtime.html">Course 1, Chapter 18</a> toured this same code as an existing service. Here we build it in the order you'd write it, with each test next to the code it proves. You don't need Course 1 to follow along.</p></div>
+<div class="callout tip"><p class="t">If you did Course 1</p><p><a href="../tutorial/18-rust-realtime.html">Course 1, Chapter 18</a> toured this same code as an existing service. Here we build it in the order you'd write it, with each test next to the code it proves, and the core logic test-first. You don't need Course 1 to follow along.</p></div>
 
 <h2 id="async-theory">Async Rust in one sitting</h2>
 <p>You can't read this code without a working model of async Rust, so let's build one. It's different from Java's virtual threads and from JavaScript's promises, and the differences explain most of the design choices you'll see.</p>
@@ -467,6 +467,27 @@ mod tests {
 
 <div class="callout fact"><p class="t">Fun fact</p><p>The "g" in gRPC officially stands for something different in every release. The project keeps a list in its repo: "good", "green", "glorious", "gandalf" and plenty more. It was never officially "Google".</p></div>
 
+<h2 id="tdd">TDD in Rust: Red / Green / Refactor with a strict compiler</h2>
+<p>The loop is the one from <a href="03-testing-mindset.html#tdd">Chapter 3</a>: write a list of behaviours, pick one, write its test and watch it fail (<strong>red</strong>), write the least code that passes (<strong>green</strong>), then tidy while everything stays green (<strong>refactor</strong>). What's different here is the red step, because in Rust a test for code that doesn't exist won't even build.</p>
+<h3 id="tdd-red">How the compiler changes the red step</h3>
+<p>You go through up to three reds, and they tell you different things:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Red</th><th>What you see</th><th>What it proves</th><th>How you move on</th></tr></thead>
+<tbody>
+<tr><td>1. Doesn't compile</td><td><code>error[E0433]: cannot find type</code></td><td>The name or signature doesn't exist yet. <em>No test has run.</em></td><td>Write the types and a signature with <code>todo!()</code> as the body</td></tr>
+<tr><td>2. Panics in the stub</td><td><code>not yet implemented</code></td><td>The test builds, is discovered, and really reaches your new function</td><td>Write the least code that could pass, or return a placeholder value</td></tr>
+<tr><td>3. Assertion fails</td><td><code>left: [0, 0]  right: [3, 1]</code></td><td>The test can tell a wrong answer from a right one</td><td>Make it green</td></tr>
+</tbody></table></div>
+<p><code>todo!()</code> is the key. Its type is <code>!</code> ("never"), which coerces to any return type, so <code>fn sum(&amp;self, ...) -&gt; [u64; K] { todo!() }</code> type-checks without you inventing a return value. That lets you settle the <em>design</em> (names, borrows, ownership, error type) with the compiler first, and the <em>behaviour</em> with the test second. Count the compile error as red, but don't go straight from it to the finished code: until you've seen red 2 or 3, you don't know that the test is able to fail.</p>
+<div class="callout warn"><p class="t">A stub can't sneak into main</p><p>Our workspace sets <code>todo = "warn"</code> under <code>[workspace.lints.clippy]</code>, and CI runs clippy with <code>-D warnings</code>. I left one in to check: <code>error: `todo` should not be present in production code</code>. So stub freely on your machine; the pull request won't merge with one.</p></div>
+<h3 id="tdd-loop">Keep the loop fast, and know where it fits</h3>
+<div class="callout shortcut"><p class="t">Shortcut: one crate, one module, library only</p><p><code>cargo test -q -p event-analytics --lib window</code> is the command to keep on repeat. <code>-p</code> skips the other crates, <code>--lib</code> skips linking the integration-test binaries, and <code>window</code> filters by test path. After touching one file on my laptop, that took about 5 to 8 seconds for analytics, 4 for <code>event-core</code> and 14 for the gateway, which links librdkafka. The tests themselves take under 0.1 s; you're waiting for the compiler and linker. <code>cargo check --tests -p event-core</code> is quicker still when all you want is red 1. For watch mode, install <code>cargo-watch</code> or <code>bacon</code>; neither is part of our toolchain.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+<li>rust-analyzer gives you red 1 as you type, no command needed. <kbd>]</kbd><kbd>d</kbd> jumps to the undeclared name, and <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on an unknown function usually offers to generate it with a <code>todo!()</code> body</li>
+<li><kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs the test under the cursor; then <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> reruns it from anywhere while you edit the implementation</li>
+</ul></div>
+<div class="callout senior"><p class="t">Senior's note: where I use TDD in Rust, and where I don't</p><p>I go test-first on parsers, arithmetic, state machines and anything with a promise about waiting or ordering. I don't on wiring (<code>start()</code>, router setup, the Kafka client's options), on the Dioxus markup, or when I'm still learning a library's API. For those I write a throwaway spike, keep what I learned, delete the code, and then start the list. And plain declarations, like an error enum or a config struct, have no behaviour to drive: the first test that needs them pulls them in. The type system already removes a whole class of tests you'd write in Java (null arguments, wrong types, a forgotten enum case), so spend yours on behaviour.</p></div>
+
 <h2 id="event-core">Step 3: event-core, the shared vocabulary</h2>
 <p><code>event-core</code> is the crate everyone depends on: the <code>CustomerEvent</code> type matching the backend's JSON, error types, JWT validation, config loading, telemetry and metrics. It has one twist: a <code>server</code> feature (on by default) gates everything that can't compile to WebAssembly, so the Dioxus dashboard can reuse the plain serde types.</p>
 <figure class="code"><figcaption>rust/crates/event-core/Cargo.toml (features, trimmed)</figcaption>
@@ -488,9 +509,120 @@ server = [
 ]</code></pre></figure>
 
 <ol class="steps">
-<li><h4>The event type: a tolerant reader of the backend's JSON</h4>
-<p>The backend's outbox publishes <code>{"eventId","type","customerId","name","email","occurredAt"}</code>. Two details matter. The payload is stored as Postgres <strong>JSONB</strong>, which re-orders keys. And next year the backend may add a <code>CUSTOMER_SUSPENDED</code> type. We want to keep working in both cases.</p>
-<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (trimmed: helper methods <code>index()</code>/<code>as_str()</code> omitted)</figcaption>
+<li><h4>The errors first, with thiserror</h4>
+<p>Parsing can fail, so <code>from_json</code> needs an error type to return. This enum is a declaration with no behaviour, so there's nothing to test-drive yet; the tests below will use it.</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/error.rs</figcaption>
+<pre><code class="language-rust">use thiserror::Error;
+
+/// Anything that can go wrong turning bytes into a [`crate::CustomerEvent`].
+#[derive(Debug, Error)]
+pub enum EventError {
+    /// The Kafka record had no value at all (a tombstone).
+    #[error("record has no payload (tombstone?)")]
+    EmptyPayload,
+
+    /// Not JSON, or JSON that doesn't match the contract (missing field, bad
+    /// uuid, bad timestamp...). We keep the serde error as the `source()`.
+    #[error("payload is not a valid CustomerEvent: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+
+    /// A protobuf message that can't be turned back into a domain event.
+    #[error("invalid protobuf event: {0}")]
+    InvalidProto(String),
+}</code></pre></figure>
+<div class="callout theory"><p class="t">Theory: thiserror for libraries, anyhow for applications</p><p>Rust has no exceptions; errors are values in <code>Result&lt;T, E&gt;</code>. The question is what <code>E</code> should be. <strong>Libraries define errors</strong>: callers need a precise enum they can <code>match</code> on (is it a poison pill or a tombstone?), so we derive them with <code>thiserror</code>, which writes the <code>Display</code> and <code>Error</code> impls and, with <code>#[from]</code>, the <code>From</code> conversion that makes <code>?</code> work. <strong>Applications report errors</strong>: <code>main()</code> and <code>start()</code> just need to bubble failures up with context, so they return <code>anyhow::Result</code> and write <code>.context("binding HTTP on 0.0.0.0:8083")</code>. Printing an <code>anyhow::Error</code> with <code>{:#}</code> shows the whole chain: "binding HTTP on 0.0.0.0:8083: Address already in use". In this workspace: <code>EventError</code>, <code>AuthError</code>, <code>ApiError</code>, <code>ActorGone</code>, <code>PushClosed</code> are thiserror; every <code>start()</code> and <code>main()</code> is anyhow.</p></div>
+</li>
+<li><h4 id="tdd-event">TDD cycle 1: a tolerant reader of the backend's JSON</h4>
+<p>The backend's outbox publishes <code>{"eventId","type","customerId","name","email","occurredAt"}</code>. Two details matter. The payload is stored as Postgres <strong>JSONB</strong>, which re-orders keys. And next year the backend may add a <code>CUSTOMER_SUSPENDED</code> type. We want to keep working in both cases. That gives us a test list:</p>
+<ol>
+<li>Parse exactly what the backend sends.</li>
+<li>Tolerate an unknown type, unknown fields and a missing name.</li>
+<li>Bad input is a precise <code>Err</code>, never a panic. An empty record is its own case.</li>
+<li>Key order doesn't matter, and encoding then decoding loses nothing.</li>
+</ol>
+<p><strong>RED 1: it doesn't compile.</strong> <code>event.rs</code> contains only this:</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (the first version of the file: a test and nothing else)</figcaption>
+<pre><code class="language-rust">#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BACKEND_JSON: &amp;str = r#"{"eventId":"0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11","type":"CUSTOMER_REGISTERED","customerId":1,"name":"Jamila","email":"jamila@amigoscode.com","occurredAt":"2026-12-13T10:15:30Z"}"#;
+
+    #[test]
+    fn parses_the_backend_contract() {
+        let event = CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap();
+        assert_eq!(event.r#type, EventType::CustomerRegistered);
+        assert_eq!(event.customer_id, 1);
+        assert_eq!(event.name.as_deref(), Some("Jamila"));
+        assert_eq!(event.occurred_at.to_rfc3339(), "2026-12-13T10:15:30+00:00");
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed: an unused-import warning)</figcaption>
+<pre><code class="language-bash">$ cargo test -q -p event-core --lib event::
+error[E0433]: cannot find type `CustomerEvent` in this scope
+ --&gt; crates/event-core/src/event.rs:9:21
+  |
+9 |         let event = CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap();
+  |                     ^^^^^^^^^^^^^ use of undeclared type `CustomerEvent`
+
+error[E0433]: cannot find type `EventType` in this scope
+...
+error: could not compile `event-core` (lib test) due to 2 previous errors; 1 warning emitted</code></pre></figure>
+<p>Right failure: the compiler is asking for exactly the two types we invented in the test. Give it the two types, <code>EventType</code> with its three known variants and <code>CustomerEvent</code> with six fields, and stub the behaviour:</p>
+<figure class="code"><figcaption>event.rs (for now: the stub)</figcaption>
+<pre><code class="language-rust">pub fn from_json(_payload: &amp;[u8]) -&gt; Result&lt;Self, EventError&gt; {
+    todo!("parse the Kafka record value")
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">event::tests::parses_the_backend_contract --- FAILED
+
+thread 'event::tests::parses_the_backend_contract' panicked at crates/event-core/src/event.rs:93:9:
+not yet implemented: parse the Kafka record value
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p><strong>GREEN 1.</strong> Derive <code>Deserialize</code> with the two <code>rename_all</code> attributes, and make the body <code>Ok(serde_json::from_slice(payload)?)</code>. One line of logic, and <code>1 passed; 0 failed</code>.</p>
+<p><strong>RED 2: the type we haven't met yet.</strong> Next on the list:</p>
+<figure class="code"><figcaption>event.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
+fn unknown_type_and_extra_fields_are_tolerated() {
+    let json = r#"{"eventId":"0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11","type":"CUSTOMER_SUSPENDED",
+        "customerId":7,"occurredAt":"2026-12-13T10:15:30.123456789Z","tenant":"eu-1"}"#;
+    let event = CustomerEvent::from_json(json.as_bytes()).unwrap();
+    assert_eq!(event.r#type, EventType::Unknown);
+    assert_eq!(event.name, None, "missing name becomes None");
+    // nanosecond precision from Java's Instant survives
+    assert_eq!(event.occurred_at.timestamp_subsec_nanos(), 123_456_789);
+}</code></pre></figure>
+<p>First it fails to compile (<code>no variant ... named `Unknown` found for enum</code>), so we add a plain <code>Unknown</code> variant. Now we get the red that matters:</p>
+<figure class="code"><figcaption>Terminal: real output (trimmed, and wrapped to fit)</figcaption>
+<pre><code class="language-bash">thread 'event::tests::unknown_type_and_extra_fields_are_tolerated' panicked at crates/event-core/src/event.rs:134:63:
+called `Result::unwrap()` on an `Err` value: InvalidJson(Error("unknown variant `CUSTOMER_SUSPENDED`,
+expected one of `CUSTOMER_REGISTERED`, `CUSTOMER_UPDATED`, `CUSTOMER_DELETED`, `UNKNOWN`", line: 1, column: 77))
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>Read that message as a production incident: the backend team ships a new event type, and every one of those records is rejected here. Adding the variant wasn't enough, because serde only maps the literal string <code>"UNKNOWN"</code> to it. <strong>GREEN 2</strong> is one attribute, <code>#[serde(other)]</code>: <code>2 passed</code>. The unknown <code>tenant</code> field and the missing <code>name</code> never went red on their own. serde ignores extra fields by default, and <code>#[serde(default)]</code> on the <code>Option</code>s was already there.</p>
+<p><strong>RED 3: poison pills.</strong></p>
+<figure class="code"><figcaption>event.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
+fn poison_pills_are_errors_not_panics() {
+    assert!(matches!(CustomerEvent::from_json(b""), Err(EventError::EmptyPayload)));
+    assert!(matches!(
+        CustomerEvent::from_json(b"not json at all"),
+        Err(EventError::InvalidJson(_))
+    ));
+    // valid JSON, wrong shape: a missing required field is also a poison pill
+    let missing_id =
+        br#"{"type":"CUSTOMER_UPDATED","customerId":1,"occurredAt":"2026-12-13T10:15:30Z"}"#;
+    let err = CustomerEvent::from_json(missing_id).unwrap_err();
+    assert!(err.to_string().contains("eventId"), "{err}");
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">thread 'event::tests::poison_pills_are_errors_not_panics' panicked at crates/event-core/src/event.rs:144:9:
+assertion failed: matches!(CustomerEvent::from_json(b""), Err(EventError::EmptyPayload))
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>An empty record is already an <code>Err</code>, but the wrong one: serde calls it invalid JSON, while a Kafka record with no value is a tombstone, and an operator reading the log deserves to know which. <strong>GREEN 3</strong> is the <code>is_empty()</code> guard: <code>3 passed</code>. Here's where the three cycles leave the file:</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (this now matches the repo; trimmed: helper methods <code>index()</code>/<code>as_str()</code> omitted)</figcaption>
 <pre><code class="language-rust">use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -545,85 +677,32 @@ impl CustomerEvent {
         serde_json::to_string(self).expect("CustomerEvent is always serializable")
     }
 }</code></pre></figure>
-<p>serde binds JSON by <em>field name</em>, so key order never mattered; the test below proves it anyway, because the day someone switches to a hand-rolled parser for "performance", that test is what stops them.</p>
-</li>
-<li><h4>Its errors, with thiserror</h4>
-<figure class="code"><figcaption>rust/crates/event-core/src/error.rs</figcaption>
-<pre><code class="language-rust">use thiserror::Error;
+<p>Every unusual line in there has a red test behind it: <code>#[serde(other)]</code> came from red 2, the guard from red 3.</p>
+<p><strong>REFACTOR.</strong> Nothing to tidy in <code>from_json</code>: it's two statements. The last item on the list gets its tests now:</p>
+<figure class="code"><figcaption>event.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
+fn field_order_does_not_matter_jsonb_reorders_keys() {
+    // This is what Postgres JSONB hands back: keys sorted by length, then bytes.
+    let reordered = r#"{"name": "Jamila", "type": "CUSTOMER_REGISTERED", "email": "jamila@amigoscode.com",
+        "eventId": "0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11", "customerId": 1, "occurredAt": "2026-12-13T10:15:30Z"}"#;
+    assert_eq!(
+        CustomerEvent::from_json(reordered.as_bytes()).unwrap(),
+        CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap()
+    );
+}
 
-/// Anything that can go wrong turning bytes into a [`crate::CustomerEvent`].
-#[derive(Debug, Error)]
-pub enum EventError {
-    /// The Kafka record had no value at all (a tombstone).
-    #[error("record has no payload (tombstone?)")]
-    EmptyPayload,
-
-    /// Not JSON, or JSON that doesn't match the contract (missing field, bad
-    /// uuid, bad timestamp...). We keep the serde error as the `source()`.
-    #[error("payload is not a valid CustomerEvent: {0}")]
-    InvalidJson(#[from] serde_json::Error),
-
-    /// A protobuf message that can't be turned back into a domain event.
-    #[error("invalid protobuf event: {0}")]
-    InvalidProto(String),
+#[test]
+fn json_round_trip_is_lossless() {
+    let event = CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap();
+    let json = event.to_json();
+    assert!(json.contains(r#""customerId":1"#), "camelCase on the way out too: {json}");
+    assert_eq!(CustomerEvent::from_json(json.as_bytes()).unwrap(), event);
 }</code></pre></figure>
-<div class="callout theory"><p class="t">Theory: thiserror for libraries, anyhow for applications</p><p>Rust has no exceptions; errors are values in <code>Result&lt;T, E&gt;</code>. The question is what <code>E</code> should be. <strong>Libraries define errors</strong>: callers need a precise enum they can <code>match</code> on (is it a poison pill or a tombstone?), so we derive them with <code>thiserror</code>, which writes the <code>Display</code> and <code>Error</code> impls and, with <code>#[from]</code>, the <code>From</code> conversion that makes <code>?</code> work. <strong>Applications report errors</strong>: <code>main()</code> and <code>start()</code> just need to bubble failures up with context, so they return <code>anyhow::Result</code> and write <code>.context("binding HTTP on 0.0.0.0:8083")</code>. Printing an <code>anyhow::Error</code> with <code>{:#}</code> shows the whole chain: "binding HTTP on 0.0.0.0:8083: Address already in use". In this workspace: <code>EventError</code>, <code>AuthError</code>, <code>ApiError</code>, <code>ActorGone</code>, <code>PushClosed</code> are thiserror; every <code>start()</code> and <code>main()</code> is anyhow.</p></div>
-</li>
-<li><h4>Test the contract the moment it exists</h4>
-<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (tests module, trimmed to the four that matter most)</figcaption>
-<pre><code class="language-rust">#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BACKEND_JSON: &amp;str = r#"{"eventId":"0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11","type":"CUSTOMER_REGISTERED","customerId":1,"name":"Jamila","email":"jamila@amigoscode.com","occurredAt":"2026-12-13T10:15:30Z"}"#;
-
-    #[test]
-    fn field_order_does_not_matter_jsonb_reorders_keys() {
-        // This is what Postgres JSONB hands back: keys sorted by length, then bytes.
-        let reordered = r#"{"name": "Jamila", "type": "CUSTOMER_REGISTERED", "email": "jamila@amigoscode.com",
-            "eventId": "0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11", "customerId": 1, "occurredAt": "2026-12-13T10:15:30Z"}"#;
-        assert_eq!(
-            CustomerEvent::from_json(reordered.as_bytes()).unwrap(),
-            CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap()
-        );
-    }
-
-    #[test]
-    fn unknown_type_and_extra_fields_are_tolerated() {
-        let json = r#"{"eventId":"0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11","type":"CUSTOMER_SUSPENDED",
-            "customerId":7,"occurredAt":"2026-12-13T10:15:30.123456789Z","tenant":"eu-1"}"#;
-        let event = CustomerEvent::from_json(json.as_bytes()).unwrap();
-        assert_eq!(event.r#type, EventType::Unknown);
-        assert_eq!(event.name, None, "missing name becomes None");
-        // nanosecond precision from Java's Instant survives
-        assert_eq!(event.occurred_at.timestamp_subsec_nanos(), 123_456_789);
-    }
-
-    #[test]
-    fn json_round_trip_is_lossless() {
-        let event = CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap();
-        let json = event.to_json();
-        assert!(json.contains(r#""customerId":1"#), "camelCase on the way out too: {json}");
-        assert_eq!(CustomerEvent::from_json(json.as_bytes()).unwrap(), event);
-    }
-
-    #[test]
-    fn poison_pills_are_errors_not_panics() {
-        assert!(matches!(CustomerEvent::from_json(b""), Err(EventError::EmptyPayload)));
-        assert!(matches!(
-            CustomerEvent::from_json(b"not json at all"),
-            Err(EventError::InvalidJson(_))
-        ));
-        // valid JSON, wrong shape: a missing required field is also a poison pill
-        let missing_id =
-            br#"{"type":"CUSTOMER_UPDATED","customerId":1,"occurredAt":"2026-12-13T10:15:30Z"}"#;
-        let err = CustomerEvent::from_json(missing_id).unwrap_err();
-        assert!(err.to_string().contains("eventId"), "{err}");
-    }
-}</code></pre></figure>
+<p>The round trip needs <code>to_json</code>, which is one <code>serde_json</code> call. The key-order test passes the first time you run it, because serde binds JSON by <em>field name</em>. So it isn't a TDD step, it's a <strong>characterization test</strong>: it pins behaviour we rely on but didn't write. Keep it anyway. The day someone switches to a hand-rolled parser for "performance", that test is what stops them.</p>
 <p><strong>What kind of tests?</strong> These are <strong>contract tests</strong> written as unit tests: the input is a literal copy of what the <em>other team's</em> service produces, and the assertions are about compatibility, not about our logic. They're cheap (microseconds) and they encode three agreements: JSONB key order is irrelevant, unknown types and extra fields are tolerated, and bad input is an <code>Err</code>, never a panic. That last one matters more than it looks: a panic inside the Kafka loop would kill the consumer; an <code>Err</code> lets us dead-letter the record and move on. Note <code>matches!</code>: it's the idiomatic way to assert on an enum variant without implementing <code>PartialEq</code> on errors.</p>
 </li>
 <li><h4>Then let proptest look for the cases you didn't think of</h4>
+<p>The examples are green, so now we widen the net. This property goes green immediately; in step 4 we'll meet one that doesn't.</p>
 <figure class="code"><figcaption>rust/crates/event-core/src/event.rs (proptests module)</figcaption>
 <pre><code class="language-rust">#[cfg(test)]
 mod proptests {
@@ -928,9 +1007,136 @@ fn explicit_nulls_are_none_but_a_null_type_is_rejected() {
 <p>The service answers questions like "how many sign-ups in the last five minutes?" and "how many distinct customers did something today?" without keeping every event. Three data-structure ideas carry it: a ring buffer of time buckets, a HyperLogLog, and an actor that owns both.</p>
 
 <ol class="steps">
-<li><h4>A sliding window as a ring buffer of buckets</h4>
+<li><h4 id="tdd-window">TDD cycle 2: a sliding window, with a property test as the red step</h4>
 <div class="callout theory"><p class="t">Theory: bucketed sliding windows</p><p>Counting events in the last 15 minutes exactly means remembering every timestamp. Instead, chop time into fixed buckets (1 second wide) and keep only the last N counters in a circular array. An event at Unix second <code>ts</code> goes to slot <code>ts / width</code>, stored at index <code>slot % N</code>. Each cell remembers <em>which</em> slot it currently holds; when a newer slot lands on a cell holding an older one, the cell is stale and gets reset. Memory is O(N) whatever the event rate, inserts are O(1), and the window "slides" for free. The price is granularity: a 1-minute window with 1-second buckets is accurate to the second, which is plenty for a dashboard.</p></div>
-<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (trimmed: <code>capacity_secs</code>/<code>width_secs</code> omitted)</figcaption>
+<p>The test list, smallest behaviour first:</p>
+<ol>
+<li>Count inside a window, and forget what slid out.</li>
+<li>Give a zero-filled series per minute, oldest first, for the sparkline.</li>
+<li>Put timestamps before 1970 in the right bucket.</li>
+<li>Give the right total for <em>any</em> events in <em>any</em> order.</li>
+</ol>
+<p><strong>RED 1.</strong> Write the struct, stub the three methods with <code>todo!()</code>, and write the first test:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (tests module)</figcaption>
+<pre><code class="language-rust">#[test]
+fn counts_within_window_and_forgets_older_events() {
+    let mut w = SlidingWindow::&lt;2&gt;::new(1, 60);
+    w.record(1000, 0);
+    w.record(1000, 0);
+    w.record(1030, 1);
+    w.record(1059, 0);
+    assert_eq!(w.sum(1059, 60), [3, 1]);
+    assert_eq!(w.sum(1059, 30), [1, 1], "only 1030..=1059");
+    // one minute later the first two fall out
+    assert_eq!(w.sum(1060, 60), [1, 1]);
+    assert_eq!(w.sum(2000, 60), [0, 0]);
+}</code></pre></figure>
+<p>It panics with <code>not yet implemented</code>. Swap the stub bodies for the dullest values that type-check, <code>true</code> for <code>record</code> and <code>[0; K]</code> for <code>sum</code>, and you reach a real assertion failure:</p>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">$ cargo test -q -p event-analytics --lib window
+thread 'window::tests::counts_within_window_and_forgets_older_events' panicked at crates/event-analytics/src/window.rs:107:9:
+assertion `left == right` failed
+  left: [0, 0]
+ right: [3, 1]</code></pre></figure>
+<p><strong>GREEN 1.</strong> The obvious ring buffer: if the cell holds a different slot, reset it, then count. Keep this version in mind, because it has a bug:</p>
+<figure class="code"><figcaption>window.rs (for now: the first <code>record</code>)</figcaption>
+<pre><code class="language-rust">pub fn record(&amp;mut self, ts_secs: i64, k: usize) -&gt; bool {
+    let slot = ts_secs / self.width;
+    let idx = (slot % self.buckets.len() as i64) as usize;
+    let bucket = &amp;mut self.buckets[idx];
+    if bucket.slot != slot {
+        *bucket = Bucket { slot, counts: [0; K] };
+    }
+    bucket.counts[k] += 1;
+    true
+}</code></pre></figure>
+<p>Write <code>sum</code> as you'll see it below, except with the same plain <code>/</code>, and that's <code>1 passed</code>.</p>
+<p><strong>RED 2.</strong> The next two tests cover the series and a negative timestamp. The series test (<code>minute_series_is_oldest_first_and_zero_filled</code>) drives the <code>series</code> method. The other one bites:</p>
+<figure class="code"><figcaption>window.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
+fn negative_timestamps_use_euclidean_division() {
+    let mut w = SlidingWindow::&lt;1&gt;::new(60, 5);
+    w.record(-1, 0); // belongs to the minute starting at -60
+    assert_eq!(w.series(-1, 1, 0), vec![(-60, 1)]);
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">assertion `left == right` failed
+  left: [(0, 1)]
+ right: [(-60, 1)]
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>Rust's <code>/</code> rounds towards zero, so one second before 1970 lands in the minute <em>after</em> it. <strong>GREEN 2</strong>: <code>div_euclid</code> and <code>rem_euclid</code> everywhere instead of <code>/</code> and <code>%</code>. <code>3 passed</code>.</p>
+<p><strong>RED 3: let a property choose the example.</strong> Three green examples, and the code looks finished. But they're scenarios I thought of, and window code is exactly where off-by-one errors hide in the ones you <em>didn't</em> think of. The last item on the list says "any events, any order", and that's a <strong>property</strong>, not an example:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (proptests module)</figcaption>
+<pre><code class="language-rust">#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// THE property: whatever order events arrive in, the window total
+        /// equals a brute-force count of events inside the window.
+        #[test]
+        fn sum_matches_brute_force(
+            mut events in proptest::collection::vec((0i64..3_000, 0usize..3), 0..500),
+            window in 1i64..=900,
+            shuffle in any::&lt;bool&gt;(),
+        ) {
+            if !shuffle { events.sort_unstable(); }
+            let mut w = SlidingWindow::&lt;3&gt;::new(1, 900);
+            for &amp;(ts, k) in &amp;events { w.record(ts, k); }
+
+            let now = events.iter().map(|e| e.0).max().unwrap_or(0);
+            let mut expected = [0u64; 3];
+            for &amp;(ts, k) in &amp;events {
+                if ts &gt; now - window &amp;&amp; ts &lt;= now { expected[k] += 1; }
+            }
+            prop_assert_eq!(w.sum(now, window), expected);
+        }
+
+        /// With wider buckets the same holds at bucket granularity, and the
+        /// series adds up to the sum over the same span.
+        #[test]
+        fn series_total_equals_sum(
+            events in proptest::collection::vec(0i64..10_000, 0..300),
+            n in 1usize..=30,
+        ) {
+            let mut w = SlidingWindow::&lt;1&gt;::new(60, 30);
+            for &amp;ts in &amp;events { w.record(ts, 0); }
+            let now = events.iter().copied().max().unwrap_or(0);
+            let series_total: u64 = w.series(now, n, 0).iter().map(|(_, c)| c).sum();
+            prop_assert_eq!(series_total, w.sum(now, n as i64 * 60)[0]);
+            prop_assert_eq!(w.series(now, n, 0).len(), n);
+        }
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output against the GREEN 2 code (trimmed)</figcaption>
+<pre><code class="language-bash">window::proptests::sum_matches_brute_force --- FAILED
+
+proptest: Saving this and future failures in .../event-analytics/proptest-regressions/window.txt
+Test failed: assertion failed: `(left == right)`
+  left: `[0, 0, 0]`,
+ right: `[1, 0, 0]` at crates/event-analytics/src/window.rs:178.
+minimal failing input: mut events = [
+    (2621, 0),
+    (1721, 0),
+], window = 1, shuffle = true
+	successes: 5
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>It passed five random cases, failed the next, then <strong>shrank</strong> the input from up to 500 events down to two. Do the subtraction: 2621 − 1721 = 900, exactly the capacity, so both seconds share a cell. The late event (1721) arrives second, finds a "different" slot, and wipes out the newer count. One slow event erases a live one. I wouldn't have written that example by hand, and that's the argument for a property as the red step.</p>
+<p>Before fixing it, turn the counterexample into a small named test that a human can read:</p>
+<figure class="code"><figcaption>window.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
+fn recycles_stale_cells_and_rejects_too_old_events() {
+    let mut w = SlidingWindow::&lt;1&gt;::new(1, 10);
+    assert!(w.record(5, 0));
+    assert!(w.record(15, 0)); // same cell (index 5), newer slot: recycled
+    assert_eq!(w.sum(15, 10), [1]);
+    assert!(!w.record(5, 0), "slot 5 is older than what cell 5 now holds");
+}</code></pre></figure>
+<p>It's red too, with <code>slot 5 is older than what cell 5 now holds</code>. <strong>GREEN 3</strong>: <code>!=</code> becomes <code>&lt;</code>, and an older slot is refused with <code>return false</code>. Now <code>6 passed; 0 failed</code>, and this is the finished code:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (this now matches the repo; trimmed: <code>capacity_secs</code>/<code>width_secs</code> omitted)</figcaption>
 <pre><code class="language-rust">/// Marks a never-used bucket. Any real slot is greater.
 const EMPTY: i64 = i64::MIN;
 
@@ -1004,74 +1210,34 @@ impl&lt;const K: usize&gt; SlidingWindow&lt;K&gt; {
     }
 }</code></pre></figure>
 <p><code>K</code> is a <strong>const generic</strong>: the number of counters per bucket (4 event types for the main window, 1 for sign-ups). <code>[u64; K]</code> lives inline in each bucket, so there's no heap allocation per bucket, and the compiler generates a specialised version for each <code>K</code>.</p>
-<p>The unit tests come first, one per behaviour you'd draw on a whiteboard:</p>
-<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (tests module, two of four)</figcaption>
-<pre><code class="language-rust">#[test]
-fn counts_within_window_and_forgets_older_events() {
-    let mut w = SlidingWindow::&lt;2&gt;::new(1, 60);
-    w.record(1000, 0);
-    w.record(1000, 0);
-    w.record(1030, 1);
-    w.record(1059, 0);
-    assert_eq!(w.sum(1059, 60), [3, 1]);
-    assert_eq!(w.sum(1059, 30), [1, 1], "only 1030..=1059");
-    // one minute later the first two fall out
-    assert_eq!(w.sum(1060, 60), [1, 1]);
-    assert_eq!(w.sum(2000, 60), [0, 0]);
-}
-
-#[test]
-fn negative_timestamps_use_euclidean_division() {
-    let mut w = SlidingWindow::&lt;1&gt;::new(60, 5);
-    w.record(-1, 0); // belongs to the minute starting at -60
-    assert_eq!(w.series(-1, 1, 0), vec![(-60, 1)]);
-}</code></pre></figure>
-<p>Those are example-based: four scenarios I thought of. But window code is exactly where off-by-one errors hide in the scenarios you <em>didn't</em> think of: events out of order, windows that don't divide evenly, the boundary second. So we add a <strong>property</strong>: whatever the events and their order, the ring buffer's sum must equal a brute-force count.</p>
-<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (proptests module)</figcaption>
-<pre><code class="language-rust">#[cfg(test)]
-mod proptests {
-    use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        /// THE property: whatever order events arrive in, the window total
-        /// equals a brute-force count of events inside the window.
-        #[test]
-        fn sum_matches_brute_force(
-            mut events in proptest::collection::vec((0i64..3_000, 0usize..3), 0..500),
-            window in 1i64..=900,
-            shuffle in any::&lt;bool&gt;(),
-        ) {
-            if !shuffle { events.sort_unstable(); }
-            let mut w = SlidingWindow::&lt;3&gt;::new(1, 900);
-            for &amp;(ts, k) in &amp;events { w.record(ts, k); }
-
-            let now = events.iter().map(|e| e.0).max().unwrap_or(0);
-            let mut expected = [0u64; 3];
-            for &amp;(ts, k) in &amp;events {
-                if ts &gt; now - window &amp;&amp; ts &lt;= now { expected[k] += 1; }
-            }
-            prop_assert_eq!(w.sum(now, window), expected);
-        }
-
-        /// With wider buckets the same holds at bucket granularity, and the
-        /// series adds up to the sum over the same span.
-        #[test]
-        fn series_total_equals_sum(
-            events in proptest::collection::vec(0i64..10_000, 0..300),
-            n in 1usize..=30,
-        ) {
-            let mut w = SlidingWindow::&lt;1&gt;::new(60, 30);
-            for &amp;ts in &amp;events { w.record(ts, 0); }
-            let now = events.iter().copied().max().unwrap_or(0);
-            let series_total: u64 = w.series(now, n, 0).iter().map(|(_, c)| c).sum();
-            prop_assert_eq!(series_total, w.sum(now, n as i64 * 60)[0]);
-            prop_assert_eq!(w.series(now, n, 0).len(), n);
-        }
-    }
-}</code></pre></figure>
+<p><strong>REFACTOR.</strong> I'd tidy names and comments here and leave the logic alone. The <code>div_euclid</code> comment earns its place: without it, someone will "simplify" it back to <code>/</code>, and now a test will tell them why not.</p>
 <p>Dissect <code>sum_matches_brute_force</code>. The <strong>oracle</strong> is the dumbest possible implementation: loop over every event, count the ones in <code>(now - window, now]</code>. The <strong>generator</strong> produces up to 500 events over 3,000 seconds (more than three times the 900-second capacity, so cells really get recycled), and <code>shuffle</code> decides whether they arrive sorted or in random order. Why does out-of-order still work? An event older than what its cell holds is older than the whole capacity, so it can't be inside any window we query; dropping it is correct. The property says that in one line, and proptest checks it 256 times per run. The second property ties two functions together (series and sum must agree), which catches a bug in either.</p>
+<div class="callout tip"><p class="t">What to do with the regression file</p><p>On that failure, proptest wrote a seed to <code>proptest-regressions/window.txt</code> and will replay it before any new random case. If you don't write a named example, commit that file. We did write one, and the repo has no regression files.</p></div>
 <div class="callout senior"><p class="t">Senior's note</p><p>The brute-force oracle is the trick to remember. Whenever you write a clever data structure (a ring buffer, a cache, an index), keep the naive version around as a test oracle and let a property test compare them. The naive version is too slow for production and too simple to be wrong. I've caught more bugs this way than with any amount of hand-written edge cases.</p></div>
+<div class="exercise" id="tdd-exercise"><p class="t">Exercise: do it test-first, the busiest second</p><p>The dashboard wants "peak: 3 sign-ups at 10:14:07". Add <code>peak(now_secs, window_secs, k) -&gt; Option&lt;(i64, u64)&gt;</code> to <code>SlidingWindow</code>: the busiest bucket inside the window as <code>(bucket_start, count)</code>, <code>None</code> when there are no events, and the newest bucket on a tie. Write the test first and see an assertion fail before you write the body.</p>
+<details><summary>Hint</summary><p>Stub it with <code>None</code> rather than <code>todo!()</code> and the "no events" line already passes, so the red points at the first real behaviour. For the code, <code>series()</code> does most of the work, and <code>Iterator::max_by_key</code> returns the <em>last</em> of several equal maximums.</p></details>
+<details><summary>Solution</summary><p>The test:</p><pre><code class="language-rust">#[test]
+fn peak_is_the_busiest_bucket_inside_the_window() {
+    let mut w = SlidingWindow::&lt;1&gt;::new(1, 60);
+    assert_eq!(w.peak(100, 60, 0), None, "no events, no peak");
+    for ts in [70, 70, 70, 95, 95, 99] {
+        w.record(ts, 0);
+    }
+    assert_eq!(w.peak(100, 60, 0), Some((70, 3)));
+    assert_eq!(w.peak(100, 10, 0), Some((95, 2)), "70 is outside 91..=100");
+    w.record(99, 0);
+    assert_eq!(w.peak(100, 10, 0), Some((99, 2)), "a tie goes to the newest");
+}</code></pre><p>Red with the <code>None</code> stub:</p><pre><code class="language-text">assertion `left == right` failed
+  left: None
+ right: Some((70, 3))</code></pre><p>A tempting first version searches the whole ring and forgets <code>window_secs</code>. The third assertion catches it:</p><pre><code class="language-text">assertion `left == right` failed: 70 is outside 91..=100
+  left: Some((70, 3))
+ right: Some((95, 2))</code></pre><p>Green:</p><pre><code class="language-rust">pub fn peak(&amp;self, now_secs: i64, window_secs: i64, k: usize) -&gt; Option&lt;(i64, u64)&gt; {
+    let n = (window_secs / self.width).clamp(1, self.buckets.len() as i64) as usize;
+    self.series(now_secs, n, k)
+        .into_iter()
+        .filter(|&amp;(_, count)| count &gt; 0)
+        .max_by_key(|&amp;(_, count)| count)
+}</code></pre><p>Refactor: the <code>clamp</code> line now exists in both <code>sum</code> and <code>peak</code>, so pull it into a private <code>buckets_in(window_secs)</code> while the tests are green. I ran the test and the two reds, but <code>peak</code> isn't in the repo and isn't counted in the 62.</p></details></div>
 </li>
 
 <li><h4>The aggregator: plain, synchronous, boring on purpose</h4>
@@ -1592,7 +1758,7 @@ impl GatewayConfig {
 <p><code>for_tests()</code> plus struct-update syntax (<code>..GatewayConfig::for_tests()</code>) is the Rust equivalent of a test-data builder: each test states only what's different about it. You'll see <code>GatewayConfig { max_clients: 1, ..GatewayConfig::for_tests() }</code> and immediately know what that test is about.</p>
 </li>
 
-<li><h4>The hub: two channels, two promises</h4>
+<li><h4 id="tdd-hub">TDD cycle 3: the hub, two channels and two promises</h4>
 <p>One event comes in; it must reach N browsers and one analytics pipeline. Those two audiences want opposite things, so they get different channels.</p>
 <figure class="diagram">
 <svg viewBox="0 0 760 320" role="img" aria-label="Backpressure versus lossy fan-out. Top lane: the Kafka loop publishes into a broadcast ring of 4096 frames; a fast browser reads every frame; a slow browser falls more than 4096 behind and receives Lagged(n), then a resync frame, without slowing anyone. Bottom lane: the same publish sends into a bounded mpsc queue of 8192 events read by the gRPC pusher. When analytics is slow, the pusher stops reading, the queue fills, publish waits, the Kafka loop stops polling, and the backlog stays in Kafka on disk.">
@@ -1630,7 +1796,69 @@ impl GatewayConfig {
 </svg>
 <figcaption>Two channels, two promises. Browsers get a lossy broadcast so one slow tab can't hurt the rest; analytics gets a bounded queue so slowness propagates back to Kafka instead of into our RAM.</figcaption>
 </figure>
-<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (trimmed: module doc and accessor methods shortened)</figcaption>
+<p>A <code>tokio::sync::broadcast</code> channel is a ring buffer every subscriber reads independently. If a subscriber falls more than <code>capacity</code> frames behind, its next <code>recv()</code> returns <code>RecvError::Lagged(n)</code> and it skips ahead to the oldest frame still kept. The sender never waits. A bounded <code>mpsc</code> is the opposite: <code>send().await</code> waits when the queue is full. That wait is <strong>backpressure</strong>: it propagates to the Kafka loop, which stops polling, and the backlog stays in Kafka, durable and on disk, instead of in our heap. An <em>unbounded</em> channel would hide the problem until the process is OOM-killed.</p>
+<p>And frames are serialized <strong>once</strong>, into a <code>ByteString</code> (a <code>Bytes</code> guaranteed to be UTF-8). Cloning it for 10,000 subscribers is 10,000 reference-count bumps, not 10,000 copies of the JSON.</p>
+<p>Every one of those claims goes on the test list <em>before</em> the code:</p>
+<ol>
+<li>Every subscriber gets the same frame, without copying it.</li>
+<li>A full analytics queue makes <code>publish</code> wait.</li>
+<li>A slow browser lags; it never blocks the publisher.</li>
+<li>The resync frame has exactly the JSON the browser expects.</li>
+</ol>
+<p>Can you test-drive async code? Yes, and the loop is the same. <code>#[tokio::test]</code> gives each test its own small runtime, and the only new skill is asserting that something <em>hasn't</em> happened yet.</p>
+<p><strong>RED 1.</strong></p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (tests module)</figcaption>
+<pre><code class="language-rust">#[tokio::test]
+async fn every_subscriber_gets_the_same_shared_frame() {
+    let hub = Hub::new(16, None);
+    let mut a = hub.subscribe();
+    let mut b = hub.subscribe();
+    hub.publish(CustomerEvent::new(EventType::CustomerRegistered, 1, "A", "a@x.io")).await.unwrap();
+    let (fa, fb) = (a.recv().await.unwrap(), b.recv().await.unwrap());
+    assert_eq!(fa, fb);
+    // same allocation: the clone was a refcount bump, not a copy
+    assert_eq!(fa.as_bytes().as_ptr(), fb.as_bytes().as_ptr());
+    let json: serde_json::Value = serde_json::from_str(&amp;fa).unwrap();
+    assert_eq!(json["kind"], "event");
+    assert_eq!(json["event"]["type"], "CUSTOMER_REGISTERED");
+}</code></pre></figure>
+<p>The least code that looks right uses <code>type Frame = String</code>, a broadcast channel, and a <code>publish</code> that ignores the push queue for now. The content assertions would pass, but the pointer one doesn't:</p>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">$ cargo test -q -p event-gateway --lib hub
+thread 'hub::tests::every_subscriber_gets_the_same_shared_frame' panicked at crates/event-gateway/src/hub.rs:124:9:
+assertion `left == right` failed
+  left: 0x10580ddb0
+ right: 0x10580dfb0</code></pre></figure>
+<p>Two addresses, two copies: <code>broadcast</code> clones the value for every receiver, and cloning a <code>String</code> copies its bytes. With 10,000 browsers that's 10,000 copies per event. <strong>GREEN 1</strong>: <code>type Frame = ByteString</code>, where a clone is a reference-count bump. <code>1 passed</code>.</p>
+<p><strong>RED 2: prove that it waits.</strong></p>
+<figure class="code"><figcaption>hub.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[tokio::test]
+async fn bounded_push_queue_applies_backpressure() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let hub = Hub::new(4, Some(tx));
+    hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 1, "n", "e")).await.unwrap();
+    // queue (capacity 1) is full: the second publish must wait...
+    let second = hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 2, "n", "e"));
+    let mut second = std::pin::pin!(second);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), second.as_mut())
+            .await
+            .is_err(),
+        "publish should block while the queue is full"
+    );
+    // ...until the consumer makes room.
+    assert_eq!(rx.recv().await.unwrap().customer_id, 1);
+    second.await.unwrap();
+    assert_eq!(rx.recv().await.unwrap().customer_id, 2);
+}</code></pre></figure>
+<p>The tempting implementation is <code>push.try_send(event).map_err(|_| PushClosed)?</code>: no waiting, and it compiles on the first go.</p>
+<figure class="code"><figcaption>Terminal: real output with <code>try_send</code> (trimmed)</figcaption>
+<pre><code class="language-bash">thread 'hub::tests::bounded_push_queue_applies_backpressure' panicked at crates/event-gateway/src/hub.rs:144:9:
+publish should block while the queue is full
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>That's the right failure. <code>try_send</code> returns at once with "full", which we'd have reported as "closed", and an event would have been dropped under load. You'd never see it in a demo. <strong>GREEN 2</strong>: <code>push.send(event).await</code>, plus the queue-depth gauge. <code>2 passed; finished in 0.05s</code>, and nearly all of that is the 50 ms the test spends checking that nothing happens.</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (this now matches the repo; trimmed: module doc and accessor methods shortened)</figcaption>
 <pre><code class="language-rust">use std::sync::Arc;
 
 use bytestring::ByteString;
@@ -1700,26 +1928,9 @@ impl Hub {
         Ok(())
     }
 }</code></pre></figure>
-<p>A <code>tokio::sync::broadcast</code> channel is a ring buffer every subscriber reads independently. If a subscriber falls more than <code>capacity</code> frames behind, its next <code>recv()</code> returns <code>RecvError::Lagged(n)</code> and it skips ahead to the oldest frame still kept. The sender never waits. A bounded <code>mpsc</code> is the opposite: <code>send().await</code> waits when the queue is full. That wait is <strong>backpressure</strong>: it propagates to the Kafka loop, which stops polling, and the backlog stays in Kafka, durable and on disk, instead of in our heap. An <em>unbounded</em> channel would hide the problem until the process is OOM-killed.</p>
-<p>And frames are serialized <strong>once</strong>, into a <code>ByteString</code> (a <code>Bytes</code> guaranteed to be UTF-8). Cloning it for 10,000 subscribers is 10,000 reference-count bumps, not 10,000 copies of the JSON.</p>
-<p>Every one of those claims gets a test, right below the code:</p>
-<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (tests module)</figcaption>
+<p><strong>A test that's green on arrival.</strong> Add the third item on the list:</p>
+<figure class="code"><figcaption>hub.rs (tests module, added)</figcaption>
 <pre><code class="language-rust">#[tokio::test]
-async fn every_subscriber_gets_the_same_shared_frame() {
-    let hub = Hub::new(16, None);
-    let mut a = hub.subscribe();
-    let mut b = hub.subscribe();
-    hub.publish(CustomerEvent::new(EventType::CustomerRegistered, 1, "A", "a@x.io")).await.unwrap();
-    let (fa, fb) = (a.recv().await.unwrap(), b.recv().await.unwrap());
-    assert_eq!(fa, fb);
-    // same allocation: the clone was a refcount bump, not a copy
-    assert_eq!(fa.as_bytes().as_ptr(), fb.as_bytes().as_ptr());
-    let json: serde_json::Value = serde_json::from_str(&amp;fa).unwrap();
-    assert_eq!(json["kind"], "event");
-    assert_eq!(json["event"]["type"], "CUSTOMER_REGISTERED");
-}
-
-#[tokio::test]
 async fn slow_subscriber_lags_instead_of_blocking_the_publisher() {
     let hub = Hub::new(4, None);
     let mut slow = hub.subscribe();
@@ -1731,35 +1942,23 @@ async fn slow_subscriber_lags_instead_of_blocking_the_publisher() {
     // after the lag notice, the receiver continues with the oldest kept frame
     let next: serde_json::Value = serde_json::from_str(&amp;slow.recv().await.unwrap()).unwrap();
     assert_eq!(next["event"]["customerId"], 6);
-}
+}</code></pre></figure>
+<p>It passes straight away, because <code>broadcast</code> already works like this. A test you've never seen fail might not be able to, so break the code on purpose. I changed the channel size to <code>broadcast_capacity.max(4096)</code>, which silently ignores a small configured value:</p>
+<figure class="code"><figcaption>Terminal: real output with the sabotage (trimmed)</figcaption>
+<pre><code class="language-bash">thread 'hub::tests::slow_subscriber_lags_instead_of_blocking_the_publisher' panicked at crates/event-gateway/src/hub.rs:146:9:
+assertion failed: matches!(slow.recv().await, Err(RecvError::Lagged(6)))
 
-#[tokio::test]
-async fn bounded_push_queue_applies_backpressure() {
-    let (tx, mut rx) = mpsc::channel(1);
-    let hub = Hub::new(4, Some(tx));
-    hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 1, "n", "e")).await.unwrap();
-    // queue (capacity 1) is full: the second publish must wait...
-    let second = hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 2, "n", "e"));
-    let mut second = std::pin::pin!(second);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), second.as_mut())
-            .await
-            .is_err(),
-        "publish should block while the queue is full"
-    );
-    // ...until the consumer makes room.
-    assert_eq!(rx.recv().await.unwrap().customer_id, 1);
-    second.await.unwrap();
-    assert_eq!(rx.recv().await.unwrap().customer_id, 2);
-}
-
-#[test]
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out</code></pre></figure>
+<p>Good, it has teeth. Undo the sabotage. The last test pins the wire format literally:</p>
+<figure class="code"><figcaption>hub.rs (tests module, added)</figcaption>
+<pre><code class="language-rust">#[test]
 fn resync_frame_shape() {
     assert_eq!(&amp;*resync_frame(3), r#"{"kind":"resync","missed":3}"#);
 }</code></pre></figure>
+<p><code>4 passed; 0 failed</code>. <strong>REFACTOR</strong>: nothing worth changing. <code>Hub</code> is one <code>Arc</code> around two senders, and each method is a few lines.</p>
 <p>Look closely at these, because they test <em>properties of concurrency</em> without any threads or sleeps-and-hope:</p>
 <ul>
-<li><strong>Same pointer</strong>: <code>as_ptr()</code> equality proves zero-copy fan-out. A performance claim, turned into an assertion. If someone "simplifies" the hub to <code>String</code>, this goes red.</li>
+<li><strong>Same pointer</strong>: <code>as_ptr()</code> equality proves zero-copy fan-out. A performance claim, turned into an assertion. If someone "simplifies" the hub back to <code>String</code>, you've seen what happens.</li>
 <li><strong>Lagged(6)</strong>: 10 frames into a ring of 4 is deterministic. No timing involved, because nothing reads until all ten are sent.</li>
 <li><strong>Backpressure</strong> is the clever one. How do you test that something <em>waits</em>? Pin the second publish future with <code>std::pin::pin!</code> so we can poll it by <code>&amp;mut</code> (via <code>as_mut()</code>) without consuming it, give it 50 ms under <code>timeout</code>, and assert it's still pending. Then drain one item and <code>.await</code> the very same future, which now completes. Pinning is what lets one future be polled, abandoned by <code>timeout</code>, and resumed later: <code>timeout</code> drops only the reference.</li>
 <li><strong>Resync shape</strong> is a plain <code>#[test]</code>: it's a string, no runtime needed. That exact JSON is the wire contract with browsers, so it's pinned literally.</li>
@@ -3196,7 +3395,7 @@ tests/optional_services.tftest.hcl... pass
 
 Success! 5 passed, 0 failed.</code></pre></figure>
 <p><code>infra/scripts/test.sh</code> runs this plus fmt, validate and the module tests. A mocked full plan of <code>envs/localstack</code> (a throw-away harness, not committed) counted <strong>85</strong> resources with both flags off, the same as before the change, and <strong>104</strong> with <code>enable_realtime=true</code>: +19, which is per Rust service an ECR repo, lifecycle policy, log group, task definition, service, target group and listener rule (14), the Cloud Map namespace and service (2), and three security-group rules (8083 and 8084 from the ALB, 50051 internal). To turn it on for real: <code>TF_VAR_enable_realtime=true infra/scripts/up.sh</code>.</p></div>
-<div class="callout warn"><p class="t">What is not verified</p><p>LocalStack wasn't running when this was built, so there's been <strong>no live apply</strong> with the flag on. Unverified: Cloud Map on LocalStack, whether LocalStack ECS registers task IPs in it, and DNS resolution of <code>event-analytics.&lt;name&gt;.internal</code> from inside a task; any ECS task actually running (same Docker-disk reason as Chapter 12, and no Rust images were built or pushed); <code>envs/aws</code> with the flag on beyond <code>validate</code> and the mocked tests. Also a known quirk that predates this chapter: in LocalStack the tasks get <code>KAFKA_BOOTSTRAP_SERVERS=localhost:19092</code>, and inside a task container <code>localhost</code> is the task itself, so ECS tasks wouldn't reach Kafka there. And a design limit: the gateway holds one HTTP/2 connection, so Cloud Map's DNS round-robin won't spread load over several analytics tasks. That's fine at <code>desired_count = 1</code>; scaling it needs ECS Service Connect or an internal load balancer.</p></div>
+<div class="callout warn"><p class="t">What is not verified</p><p>A live apply with the flag on was tried on LocalStack and <strong>stopped at Cloud Map</strong>: <code>the servicediscovery service is not included within your LocalStack license</code> (HTTP 501). If your licence is like ours, leave <code>enable_realtime</code> off there and run the Rust services with compose; the mocked tests still check the wiring. So these are unverified: Cloud Map itself, and DNS resolution of <code>event-analytics.&lt;name&gt;.internal</code> from inside a task; any ECS task actually running (same Docker-disk reason as Chapter 12, and no Rust images were built or pushed); <code>envs/aws</code> with the flag on beyond <code>validate</code> and the mocked tests. Also a known quirk that predates this chapter: in LocalStack the tasks get <code>KAFKA_BOOTSTRAP_SERVERS=localhost:19092</code>, and inside a task container <code>localhost</code> is the task itself, so ECS tasks wouldn't reach Kafka there. And a design limit: the gateway holds one HTTP/2 connection, so Cloud Map's DNS round-robin won't spread load over several analytics tasks. That's fine at <code>desired_count = 1</code>; scaling it needs ECS Service Connect or an internal load balancer.</p></div>
 <div class="callout vim"><p class="t">In nvim</p><ul>
 <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>enable_realtime</code> finds every place the flag flows through: variables, stack locals, both envs, the test</li>
 <li>In the <code>.tftest.hcl</code>, <kbd>*</kbd> on <code>app_ingress_sources</code>, then <kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> the same word to land on the network module output it reads</li>
@@ -3231,8 +3430,9 @@ Success! 5 passed, 0 failed.</code></pre></figure>
 <div class="tile"><b>5</b><span>terraform test runs, 50051 proven internal</span></div>
 </div>
 <p>You built a Rust workspace from <code>cargo new</code>: a pinned 1.100.1 toolchain with workspace-wide lints; a protobuf contract with a vendored <code>protoc</code>; <code>event-core</code> with a tolerant serde reader of the backend's JSON, thiserror errors, JWT validation that accepts a token Java actually signed, and figment config; <code>event-analytics</code> with a bucketed sliding window proven against a brute-force oracle, a HyperLogLog, an actor, a tonic bidi stream and an axum SSE API; <code>event-gateway</code> with a hub that's lossy for browsers and lossless for analytics, a Kafka loop that stores offsets after hand-off, authenticated WebSocket and SSE, a pusher that batches, reconnects with jittered backoff and replays unacked batches, and a graceful shutdown; a Dioxus dashboard; and a load generator that showed zero loss up to 50,000 events per second through Kafka and 200,000 per second straight into analytics.</p>
+<p>You also did TDD in a language where the compiler joins in: a compile error, then a <code>todo!()</code> panic, then an assertion failure, then green. The parser's <code>#[serde(other)]</code>, the window's "refuse older slots" rule and the hub's <code>send().await</code> each exist because a test failed without them, and one of those failures was found by a property, not by you or me.</p>
 <p>On testing, you've now seen the whole Rust toolbox and when to reach for each: plain unit tests next to the code, <code>#[tokio::test]</code> for async units, proptest for anything with arithmetic or ordering, recorded fixtures for cross-language contracts, insta for JSON contracts, in-process servers on port 0 for real-socket tests that cost milliseconds, a fake gRPC server for fault injection, testcontainers for the one thing that needs a real broker, and criterion and clippy for what tests can't express.</p>
-<p>What's verified: all 62 tests (run for this chapter, including the Kafka test in Docker), fmt and clippy, the dashboard build, the load numbers, and the five <code>terraform test</code> runs. What isn't: the Docker images, any ECS task running the Rust services, Cloud Map on LocalStack, and the CI workflow on GitHub.</p>
+<p>What's verified: all 62 tests (run for this chapter, including the Kafka test in Docker), fmt and clippy, the dashboard build, the load numbers, and the five <code>terraform test</code> runs. The TDD failures are real too: I rebuilt the three pieces step by step in a scratch copy and pasted what it printed. What isn't verified: the Docker images, any ECS task running the Rust services, Cloud Map (our LocalStack licence doesn't include it), and the CI workflow on GitHub.</p>
 <p>Next, in <a href="24-cicd.html">Chapter 24</a>, every workflow in the repo, <code>rust-ci.yml</code> included, gets its final form: continuous delivery, least-privilege tokens, injection-safe steps, caching and matrices.</p>
 
 </article>

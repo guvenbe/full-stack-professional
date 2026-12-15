@@ -190,7 +190,7 @@ python3 -c 'import sys,base64; p=sys.argv[1].split(".")[1]; print(base64.urlsafe
 <ul>
   <li>Add Spring Security and jjwt 0.13 to the pom.</li>
   <li>Make <code>Customer</code> a <code>UserDetails</code>, add <code>CustomerUserDetailsService</code>, hash passwords with BCrypt.</li>
-  <li>Write <code>JWTUtil</code> (issue and verify HS256 tokens) and its unit test, <code>JWTUtilTest</code>.</li>
+  <li>Write <code>JWTUtilTest</code>, and drive <code>JWTUtil</code> (issue and verify HS256 tokens) out of it by <strong>TDD</strong>.</li>
   <li>Write <code>JWTAuthenticationFilter</code> and the <code>SecurityFilterChain</code> with the lambda DSL.</li>
   <li>Configure CORS, and decide what 401 and 403 mean for us.</li>
   <li>Add the login endpoint; make sign-up return a token.</li>
@@ -473,7 +473,8 @@ void addCustomer() {
 </li>
 </ol>
 
-<h2 id="build-jwt">Build: JWTUtil and its unit test</h2>
+<h2 id="build-jwt">Build: JWTUtil by TDD (Red / Green / Refactor)</h2>
+<p>A token is a string with rules: who it's for, who issued it, how long it lives, how it's signed, and when to refuse it. Every one of those is checkable without Spring, so we let tests lead. (The method itself is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>.)</p>
 <ol class="steps">
 <li><h4>Put the secret in configuration, not in code</h4>
 <figure class="code"><figcaption>backend/src/main/resources/application.yml (excerpt)</figcaption>
@@ -484,7 +485,86 @@ jwt:
 <p><code>${JWT_SECRET:default}</code> reads the environment variable and falls back to the default. The default exists so <code>mvn spring-boot:run</code> and the tests work with zero setup; it's public in our repo, so it must never be what production uses. Terraform will generate the real one at the end of this chapter.</p>
 </li>
 
-<li><h4>Write <code>JWTUtil</code></h4>
+<li><h4 id="tdd-jwt">The test list, and the first red</h4>
+<p>What must be true of our tokens? In the order we'll drive it:</p>
+<ol>
+  <li>A token carries subject, issuer, scopes and a 15-day expiry.</li>
+  <li>It's signed with HS256, whatever the key length.</li>
+  <li>We can read the subject back.</li>
+  <li>It's valid only for its own user.</li>
+  <li>Forged (other secret), expired: rejected.</li>
+  <li>A secret under 256 bits: refused at startup.</li>
+</ol>
+<p>Half of that list is about saying <em>no</em>. Writing it before the code is how you make sure the "no" cases exist at all. These are <strong>pure unit tests</strong>: no Spring, no database, no mocks even. <code>JWTUtil</code> is a function of its secret, so we just construct it.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/jwt/JWTUtilTest.java (the class and its first test)</figcaption>
+<pre><code class="language-java">package com.amigoscode.jwt;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import io.jsonwebtoken.security.SignatureException;
+import org.junit.jupiter.api.Test;
+
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JWTUtilTest {
+
+    private static final String SECRET =
+            "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
+    private static final SecretKey KEY = Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
+
+    private final JWTUtil underTest = new JWTUtil(SECRET);
+
+    @Test
+    void issuedTokenCarriesSubjectIssuerScopesAndExpiry() {
+        String token = underTest.issueToken("alex@amigoscode.com", "ROLE_USER");
+
+        // parse it independently with the jjwt 0.12+ API, as the notification-service would
+        Claims claims = Jwts.parser().verifyWith(KEY).build().parseSignedClaims(token).getPayload();
+        assertThat(claims.getSubject()).isEqualTo("alex@amigoscode.com");
+        assertThat(claims.getIssuer()).isEqualTo("https://amigoscode.com");
+        assertThat(claims.get("scopes", List.class)).containsExactly("ROLE_USER");
+        assertThat(claims.getExpiration()).isAfter(Date.from(Instant.now().plusSeconds(14 * 24 * 3600)));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output of mvn -B -ntp test -Dtest=JWTUtilTest (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] COMPILATION ERROR :
+[ERROR] .../JWTUtilTest.java:[25,19] cannot find symbol
+  symbol:   class JWTUtil</code></pre></figure>
+<p>With stubs that return <code>null</code>, it compiles and fails inside the test's own parser: <code>IllegalArgument CharSequence cannot be null or empty.</code> There's no token yet. Fair enough.</p>
+</li>
+
+<li><h4>RED again: HS256, not "whatever the library likes"</h4>
+<p>My first green was the natural code: build the claims and end with <code>.signWith(signingKey).compact()</code>. <code>Tests run: 1, Failures: 0</code>. Looks finished. Now item 2:</p>
+<figure class="code"><figcaption>JWTUtilTest.java</figcaption>
+<pre><code class="language-java">@Test
+void tokenIsSignedWithHs256() {
+    String token = underTest.issueToken("alex@amigoscode.com");
+
+    String algorithm = Jwts.parser().verifyWith(KEY).build()
+            .parseSignedClaims(token).getHeader().getAlgorithm();
+    assertThat(algorithm).isEqualTo("HS256");
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest='JWTUtilTest#issuedTokenCarriesSubjectIssuerScopesAndExpiry+tokenIsSignedWithHs256'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] JWTUtilTest.tokenIsSignedWithHs256 -- &lt;&lt;&lt; FAILURE!
+expected: "HS256"
+ but was: "HS512"
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>There's the trap from the theory section, caught in half a second instead of in another service's logs. The first test couldn't see it, because a parser holding the same key accepts either algorithm. That's the right red: one fact wrong, named precisely.</p>
+</li>
+
+<li><h4>GREEN: <code>JWTUtil</code></h4>
+<p>Name the algorithm: <code>.signWith(signingKey, Jwts.SIG.HS256)</code>. Two green. The remaining items each pull in one small method, and the class ends up here:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java</figcaption>
 <pre><code class="language-java">package com.amigoscode.jwt;
 
@@ -564,6 +644,7 @@ public class JWTUtil {
         return getClaims(jwt).getExpiration().before(new Date());
     }
 }</code></pre></figure>
+<p><strong>REFACTOR.</strong> The overloads of <code>issueToken</code> all funnel into the one that takes a <code>Map</code>, and both readers share the private <code>getClaims</code>. That's the tidying you do while green; the public behaviour didn't move.</p>
 <p>Walk through it like a reviewer would:</p>
 <ul>
   <li><strong>Constructor injection of a <code>@Value</code></strong>: no field injection (ArchUnit will enforce that later in this chapter), and it makes the class trivially unit-testable: <code>new JWTUtil("secret…")</code>.</li>
@@ -571,7 +652,7 @@ public class JWTUtil {
   <li><strong>The builder</strong> is the Builder pattern in its natural habitat. jjwt 0.12 renamed <code>setSubject</code>/<code>setIssuer</code> to plain <code>subject</code>/<code>issuer</code>, and parsing changed from <code>parserBuilder().setSigningKey(k).build().parseClaimsJws(t).getBody()</code> to <code>parser().verifyWith(k).build().parseSignedClaims(t).getPayload()</code>. If an older blog post doesn't compile, that's why.</li>
   <li><strong><code>parseSignedClaims</code></strong> does the real security work: it checks the signature and the expiry, and throws if either is wrong. Our <code>isTokenExpired</code> is belt and braces on top.</li>
 </ul>
-<div class="callout warn"><p class="t">Small honesty note</p><p>The comment in the repo says "a 68-byte key". The default secret is actually 67 bytes, as <code>wc -c</code> showed (the notification-service's comment gets it right). Doesn't change anything, 67 is still over 64, but it's a nice reminder that comments rot and tests don't: the HS256 assertion below is what actually protects us.</p></div>
+<div class="callout warn"><p class="t">Small honesty note</p><p>The comment in the repo says "a 68-byte key". The default secret is actually 67 bytes, as <code>wc -c</code> showed (the notification-service's comment gets it right). Doesn't change anything, 67 is still over 64, but it's a nice reminder that comments rot and tests don't: the HS256 assertion above is what actually protects us.</p></div>
 <div class="callout vim"><p class="t">In nvim</p><ul>
   <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in <code>JWTUtil.java</code> lists the methods; jump straight to <code>getClaims</code></li>
   <li><kbd>K</kbd> on <code>parseSignedClaims</code> shows jjwt's Javadoc, including the exceptions it throws</li>
@@ -579,107 +660,61 @@ public class JWTUtil {
 </ul></div>
 </li>
 
-<li><h4>Prove it with a unit test</h4>
-<p>This is a <strong>pure unit test</strong>: no Spring, no database, no mocks even. <code>JWTUtil</code> is a function of its secret, so we just construct it. That makes it the fastest, most precise test we'll write in this chapter, and it's where every edge case belongs (expired, forged, weak key) because here they cost microseconds.</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/jwt/JWTUtilTest.java</figcaption>
-<pre><code class="language-java">package com.amigoscode.jwt;
+<li><h4>The rest of the list, as tests</h4>
+<p>Edge cases belong here (expired, forged, weak key) because here they cost milliseconds:</p>
+<figure class="code"><figcaption>JWTUtilTest.java (the other five; the class now matches the repo)</figcaption>
+<pre><code class="language-java">@Test
+void getSubjectReturnsTheSubject() {
+    String token = underTest.issueToken("jamila@amigoscode.com", List.of("ROLE_USER"));
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.ExpiredJwtException;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
-import io.jsonwebtoken.security.SignatureException;
-import org.junit.jupiter.api.Test;
+    assertThat(underTest.getSubject(token)).isEqualTo("jamila@amigoscode.com");
+}
 
-import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.util.Date;
-import java.util.List;
+@Test
+void tokenIsValidOnlyForItsOwnUser() {
+    String token = underTest.issueToken("alex@amigoscode.com");
 
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+    assertThat(underTest.isTokenValid(token, "alex@amigoscode.com")).isTrue();
+    assertThat(underTest.isTokenValid(token, "someone.else@amigoscode.com")).isFalse();
+}
 
-class JWTUtilTest {
+@Test
+void tokenSignedWithAnotherSecretIsRejected() {
+    JWTUtil otherIssuer = new JWTUtil("another_secret_another_secret_another_secret_1234");
+    String forged = otherIssuer.issueToken("alex@amigoscode.com");
 
-    private static final String SECRET =
-            "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
-    private static final SecretKey KEY = Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
+    assertThatThrownBy(() -&gt; underTest.getSubject(forged))
+            .isInstanceOf(SignatureException.class);
+}
 
-    private final JWTUtil underTest = new JWTUtil(SECRET);
+@Test
+void expiredTokenIsRejected() {
+    String expired = Jwts.builder()
+            .subject("alex@amigoscode.com")
+            .issuedAt(Date.from(Instant.now().minusSeconds(120)))
+            .expiration(Date.from(Instant.now().minusSeconds(60)))
+            .signWith(KEY, Jwts.SIG.HS256)
+            .compact();
 
-    @Test
-    void issuedTokenCarriesSubjectIssuerScopesAndExpiry() {
-        String token = underTest.issueToken("alex@amigoscode.com", "ROLE_USER");
+    assertThatThrownBy(() -&gt; underTest.isTokenValid(expired, "alex@amigoscode.com"))
+            .isInstanceOf(ExpiredJwtException.class);
+}
 
-        // parse it independently with the jjwt 0.12+ API, as the notification-service would
-        Claims claims = Jwts.parser().verifyWith(KEY).build().parseSignedClaims(token).getPayload();
-        assertThat(claims.getSubject()).isEqualTo("alex@amigoscode.com");
-        assertThat(claims.getIssuer()).isEqualTo("https://amigoscode.com");
-        assertThat(claims.get("scopes", List.class)).containsExactly("ROLE_USER");
-        assertThat(claims.getExpiration()).isAfter(Date.from(Instant.now().plusSeconds(14 * 24 * 3600)));
-    }
-
-    @Test
-    void tokenIsSignedWithHs256() {
-        String token = underTest.issueToken("alex@amigoscode.com");
-
-        String algorithm = Jwts.parser().verifyWith(KEY).build()
-                .parseSignedClaims(token).getHeader().getAlgorithm();
-        assertThat(algorithm).isEqualTo("HS256");
-    }
-
-    @Test
-    void getSubjectReturnsTheSubject() {
-        String token = underTest.issueToken("jamila@amigoscode.com", List.of("ROLE_USER"));
-
-        assertThat(underTest.getSubject(token)).isEqualTo("jamila@amigoscode.com");
-    }
-
-    @Test
-    void tokenIsValidOnlyForItsOwnUser() {
-        String token = underTest.issueToken("alex@amigoscode.com");
-
-        assertThat(underTest.isTokenValid(token, "alex@amigoscode.com")).isTrue();
-        assertThat(underTest.isTokenValid(token, "someone.else@amigoscode.com")).isFalse();
-    }
-
-    @Test
-    void tokenSignedWithAnotherSecretIsRejected() {
-        JWTUtil otherIssuer = new JWTUtil("another_secret_another_secret_another_secret_1234");
-        String forged = otherIssuer.issueToken("alex@amigoscode.com");
-
-        assertThatThrownBy(() -&gt; underTest.getSubject(forged))
-                .isInstanceOf(SignatureException.class);
-    }
-
-    @Test
-    void expiredTokenIsRejected() {
-        String expired = Jwts.builder()
-                .subject("alex@amigoscode.com")
-                .issuedAt(Date.from(Instant.now().minusSeconds(120)))
-                .expiration(Date.from(Instant.now().minusSeconds(60)))
-                .signWith(KEY, Jwts.SIG.HS256)
-                .compact();
-
-        assertThatThrownBy(() -&gt; underTest.isTokenValid(expired, "alex@amigoscode.com"))
-                .isInstanceOf(ExpiredJwtException.class);
-    }
-
-    @Test
-    void secretShorterThan256BitsIsRefused() {
-        // HMAC-SHA keys must be at least 256 bits; jjwt enforces it (RFC 7518)
-        assertThatThrownBy(() -&gt; new JWTUtil("too-short"))
-                .isInstanceOf(io.jsonwebtoken.security.WeakKeyException.class);
-    }
+@Test
+void secretShorterThan256BitsIsRefused() {
+    // HMAC-SHA keys must be at least 256 bits; jjwt enforces it (RFC 7518)
+    assertThatThrownBy(() -&gt; new JWTUtil("too-short"))
+            .isInstanceOf(io.jsonwebtoken.security.WeakKeyException.class);
 }</code></pre></figure>
 <p>Dissect it:</p>
 <ul>
   <li><strong>Arrange</strong> happens once, in fields: the same secret as <code>application.yml</code>'s default, and an independent <code>KEY</code> built from it. Using an independent parser (not <code>underTest.getSubject</code>) in the first two tests matters: it checks the token the way an <em>outsider</em> (the notification-service) would see it, so a bug that's symmetric inside <code>JWTUtil</code> can't hide.</li>
-  <li><strong><code>tokenIsSignedWithHs256</code></strong> is the guard for the pinning story. Remove <code>Jwts.SIG.HS256</code> from <code>JWTUtil</code> and this one fails with <code>expected "HS256" but was "HS512"</code>.</li>
+  <li><strong><code>tokenIsSignedWithHs256</code></strong> is the guard for the pinning story. You saw it red, so you know it can fail: if someone "simplifies" the <code>signWith</code> call next year, it will again.</li>
   <li><strong>The negative tests</strong> (forged, expired, weak key) are where security tests earn their money. A login that works is easy; a login that refuses correctly is the job. <code>expiredTokenIsRejected</code> builds a token by hand with an <code>exp</code> in the past, because waiting 15 days for a test is a bit much.</li>
   <li><strong>Test names are sentences</strong>. When one fails in CI, the name alone tells you what broke.</li>
+  <li><strong>Born green.</strong> Some of these pass the moment you write them: jjwt already rejects bad signatures, expired tokens and short keys. They aren't TDD steps, they're guards on a library we depend on. Check that such a test <em>can</em> fail by breaking something on purpose: give <code>otherIssuer</code> the <em>same</em> secret and the forged-token test should go red.</li>
 </ul>
+<div class="callout senior"><p class="t">Senior's note: TDD and security code</p><p>Test-first fits token logic, authorization rules ("no token means 403") and every security bug you ever fix. It fits poorly for discovering how Spring Security's filter chain behaves: I explore that with a running app and <code>curl</code>, then pin what I learned with slice tests, which is how the next sections go. And TDD never tells you that you're <em>secure</em>. It proves the refusals you thought of; threat modelling and review are for the ones you didn't.</p></div>
 <div class="checkpoint"><p class="t">Checkpoint: run the unit test</p><p>No Docker needed.</p>
 <figure class="code"><figcaption>Terminal</figcaption>
 <pre><code class="language-bash">cd backend
@@ -690,17 +725,33 @@ mvn -B -ntp test -Dtest=JWTUtilTest
 </li>
 </ol>
 
-<div class="exercise"><p class="t">See HS512 happen with your own eyes</p><p>Write a throwaway test that signs with the default secret but <em>without</em> naming an algorithm, and print the header's algorithm. Then delete it.</p>
-<details><summary>Hint</summary><p><code>Jwts.builder().subject("x").signWith(KEY).compact()</code>, then parse it with <code>verifyWith(KEY)</code> and read <code>getHeader().getAlgorithm()</code>.</p></details>
-<details><summary>Solution</summary><pre><code class="language-java">@Test
-void unpinnedSigningPicksTheAlgorithmFromTheKeyLength() {
-    String token = Jwts.builder().subject("x").signWith(KEY).compact();   // no algorithm!
+<div class="exercise"><p class="t">Do it test-first: refuse another issuer's tokens</p><p>Our tokens say <code>iss: https://amigoscode.com</code>, but <code>JWTUtil</code> never checks it. Suppose staging shares the signing key by accident (it happens): its tokens would work in production. Write the failing test first, then the one-line fix.</p>
+<details><summary>Hint</summary><p>Build a token by hand like <code>expiredTokenIsRejected</code> does, signed with <code>KEY</code>, with a future expiry and a different <code>issuer(...)</code>. jjwt's parser builder has <code>requireIssuer</code>.</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>JWTUtilTest.java (import io.jsonwebtoken.IncorrectClaimException)</figcaption>
+<pre><code class="language-java">@Test
+void tokenFromAnotherIssuerIsRejected() {
+    String foreign = Jwts.builder()
+            .subject("alex@amigoscode.com")
+            .issuer("https://staging.amigoscode.com")
+            .expiration(Date.from(Instant.now().plusSeconds(60)))
+            .signWith(KEY, Jwts.SIG.HS256)
+            .compact();
 
-    String algorithm = Jwts.parser().verifyWith(KEY).build()
-            .parseSignedClaims(token).getHeader().getAlgorithm();
-
-    assertThat(algorithm).isEqualTo("HS512");   // 67-byte key, &gt;= 64 bytes
-}</code></pre><p>That's exactly the mismatch the notification-service would have hit. A test like this is a good way to document a library behaviour you rely on (or, here, actively avoid).</p></details></div>
+    assertThatThrownBy(() -&gt; underTest.getSubject(foreign))
+            .isInstanceOf(IncorrectClaimException.class);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] JWTUtilTest.tokenFromAnotherIssuerIsRejected -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 8, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<figure class="code"><figcaption>JWTUtil.getClaims, green</figcaption>
+<pre><code class="language-java">return Jwts.parser()
+        .verifyWith(signingKey)
+        .requireIssuer(ISSUER)
+        .build()
+        .parseSignedClaims(token)
+        .getPayload();</code></pre></figure>
+<p>8 green. The red matters here: it's proof that the hole was real, not a theory. The notification-service in Chapter 18 does validate the issuer; the backend in the repo doesn't, so this is an improvement to keep on a branch if you want to match the repo exactly.</p></details></div>
 
 <h2 id="filter-chain">Build: the filter chain and the JWT filter</h2>
 <div class="callout theory"><p class="t">Theory: Chain of Responsibility</p>
@@ -1842,6 +1893,7 @@ class BadTokenTest {
   <li><strong>BCrypt</strong> at cost 10: salted, slow on purpose, 60 characters starting <code>$2a$10$</code>.</li>
   <li><strong>The filter chain</strong> is a Chain of Responsibility; our <code>JWTAuthenticationFilter</code> is one link that only ever <em>adds</em> authentication.</li>
   <li><strong>Our status contract</strong>: no token → 403, bad credentials → 401. Junk tokens currently take a detour through <code>/error</code> (mission fixes it).</li>
+  <li><strong>TDD</strong>: <code>JWTUtil</code> grew from a test list, and a red <code>HS512</code> is why the algorithm is pinned.</li>
   <li><strong>Tests</strong>: unit for token logic, slice with the real security config for rules, integration for BCrypt + both DAOs + HTTP together.</li>
   <li><strong>Terraform</strong>: the <code>secrets</code> module generates the key into Secrets Manager and publishes config to SSM; the app only ever sees <code>JWT_SECRET</code>.</li>
   <li><strong>Known gap</strong>: the customer ↔ jwt package cycle, one constructor parameter away from fixed.</li>

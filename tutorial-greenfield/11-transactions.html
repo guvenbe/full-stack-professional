@@ -352,7 +352,7 @@ ROLLBACK;</code></pre><p>Real run, final state <code>bob | t</code>, <code>alice
   <li>Understand <code>@Transactional</code>: proxies, self-invocation, rollback rules, <code>readOnly</code>.</li>
   <li>Make <code>CustomerService</code> transactional.</li>
   <li>Add <code>audit_log</code> (V4) and <code>AuditLogService</code> with <code>REQUIRES_NEW</code>; look ahead at <code>MANDATORY</code>.</li>
-  <li>Add a <code>version</code> column (V5), check it in the JDBC DAO, map conflicts to 409.</li>
+  <li>Add a <code>version</code> column (V5), check it in the JDBC DAO, map conflicts to 409. Both by <strong>TDD</strong>: the lost update as a failing test first.</li>
   <li>Prove atomicity, propagation, <code>readOnly</code> and optimistic locking in <code>CustomerTransactionsIT</code> against real Postgres.</li>
 </ul>
 <p><strong>Done means</strong>: a failed sign-up leaves no customer but keeps its audit row, two concurrent updates produce exactly one success and one <code>OptimisticLockingFailureException</code> (409 over HTTP), and the IT is green.</p>
@@ -643,7 +643,7 @@ public void insert(OutboxMessage message) {
 </ul>
 <div class="callout senior"><p class="t">Senior's note: on a real team</p><p>Once a migration number has been applied to any shared database (staging, prod, a colleague's), treat the sequence as append-only. Never slot a new file below the high-water mark; give it the next free number. We're bending that rule knowingly, for a learning project whose only "shared" databases are throwaway containers. Out-of-order migrations in production are how two environments quietly end up with different schemas.</p></div>
 
-<h2 id="optimistic">Optimistic locking: the version column</h2>
+<h2 id="optimistic">Optimistic locking by TDD (Red / Green / Refactor): the version column</h2>
 <div class="callout theory"><p class="t">Theory: optimistic versus pessimistic</p><p><strong>Pessimistic</strong> locking assumes conflict: lock the row when you read it (<code>SELECT … FOR UPDATE</code>), make others wait. Safe, but locks held during slow work hurt throughput and invite deadlocks. <strong>Optimistic</strong> locking assumes conflict is rare: don't lock on read, but when you write, check nobody changed the row since you read it. If they did, fail and let the caller reload. Edits to a customer profile are rare and short, the textbook case for optimistic.</p></div>
 <ol class="steps">
 <li><h4>Add the column</h4>
@@ -692,7 +692,75 @@ public class CustomerRowMapper implements RowMapper&lt;Customer&gt; {
 }</code></pre></figure>
 <p>…and the JDBC DAO's <code>SELECT_COLUMNS</code> constant gains <code>version</code>: <code>"SELECT id, name, email, password, age, gender, profile_image_id, version FROM customer"</code>. Also add <code>version</code> to <code>toString()</code>; it's very handy when debugging a 409. For JPA, <code>@Version</code> is all it takes: Hibernate adds <code>AND version = ?</code> to every UPDATE, bumps the value, and throws <code>ObjectOptimisticLockingFailureException</code> on zero rows.</p>
 </li>
-<li><h4>Check it in the JDBC update</h4>
+<li><h4 id="tdd-stale">RED: reproduce the lost update</h4>
+<p>We know the bug from Demo 4. Before fixing it in Java, write it down as a failing test. This is TDD at its most useful: the test <em>is</em> the bug report. (Method: <a href="03-testing-mindset.html#tdd">Chapter 3</a>.) The list:</p>
+<ol>
+  <li>A DAO update based on a stale version is refused, and the first writer's data survives.</li>
+  <li>A successful update bumps the version, in the row and in the object we hold.</li>
+  <li>Over HTTP, the refusal is a 409.</li>
+  <li>The 409's message tells the client what to do, not what our database thinks.</li>
+</ol>
+<p>Two users, no threads: two stale copies, one after the other, are enough to show the logic. The <code>version</code> field exists from the previous step; <code>updateCustomer</code> is still the Chapter 6 version that ignores them.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (add)</figcaption>
+<pre><code class="language-java">@Test
+void updateWithStaleVersionThrowsOptimisticLockingFailure() {
+    // Given two users who both loaded the customer at version 0
+    Integer id = underTest.insertCustomer(new Customer(
+            FAKER.name().fullName(),
+            FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID(),
+            "password", 20, Gender.MALE));
+    Customer userA = underTest.selectCustomerById(id).orElseThrow();
+    Customer userB = underTest.selectCustomerById(id).orElseThrow();
+
+    // When user A saves first
+    userA.setName("A");
+    underTest.updateCustomer(userA);
+
+    // Then user B's update, based on version 0, is rejected...
+    userB.setName("B");
+    assertThatThrownBy(() -&gt; underTest.updateCustomer(userB))
+            .isInstanceOf(OptimisticLockingFailureException.class)
+            .hasMessageContaining("expected version 0");
+
+    // ...and A's change is not overwritten (no "lost update")
+    assertThat(underTest.selectCustomerById(id))
+            .hasValueSatisfying(c -&gt; assertThat(c.getName()).isEqualTo("A"));
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest='CustomerJDBCDataAccessServiceTest#updateWithStaleVersionThrowsOptimisticLockingFailure'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerJDBCDataAccessServiceTest.updateWithStaleVersionThrowsOptimisticLockingFailure -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>"Expecting code to raise a throwable" sounds dull. Translate it: B's stale save <em>succeeded</em>, and A's name is gone. That's the lost update, reproduced on real Postgres.</p>
+</li>
+<li><h4>GREEN: check the version in the UPDATE</h4>
+<p>Add <code>AND version = ?</code>, bump it in the same statement, and throw when no row matched. That turns item 1 green, and item 2's test red for a moment:</p>
+<figure class="code"><figcaption>CustomerJDBCDataAccessServiceTest.java (add)</figcaption>
+<pre><code class="language-java">@Test
+void updateIncrementsVersion() {
+    // Given
+    Integer id = underTest.insertCustomer(new Customer(
+            FAKER.name().fullName(),
+            FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID(),
+            "password", 20, Gender.MALE));
+    Customer loaded = underTest.selectCustomerById(id).orElseThrow();
+
+    // When
+    loaded.setName("new name");
+    underTest.updateCustomer(loaded);
+
+    // Then
+    assertThat(loaded.getVersion()).isEqualTo(1);
+    assertThat(underTest.selectCustomerById(id))
+            .hasValueSatisfying(c -&gt; assertThat(c.getVersion()).isEqualTo(1));
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerJDBCDataAccessServiceTest.updateIncrementsVersion -- &lt;&lt;&lt; FAILURE!
+expected: 1
+ but was: 0
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>The row was at version 1, but the object in our hands still said 0, so saving it twice would have conflicted with <em>ourselves</em>. One more line, the last one in the method:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (excerpt)</figcaption>
 <pre><code class="language-java">/**
  * Optimistic locking, done by hand: one UPDATE that only matches the row if
@@ -727,6 +795,9 @@ public void updateCustomer(Customer update) {
     }
     update.setVersion(update.getVersion() + 1);
 }</code></pre></figure>
+<figure class="code"><figcaption>Output: the whole CustomerJDBCDataAccessServiceTest (real)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 17, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> Nothing to tidy: one statement, one check, one throw.</p>
 <p>One statement does the check <em>and</em> the write, so there's no gap between them for another transaction to sneak into. <code>jdbcTemplate.update</code> returns the affected row count; zero means "the version I read is gone". We throw Spring's <code>OptimisticLockingFailureException</code>, the same type (a superclass of Hibernate's) the JPA strategy produces, so callers handle both strategies identically. That's what a good Strategy interface looks like: the <code>CustomerDao</code> Javadoc even declares it with <code>@throws</code>.</p>
 </li>
 </ol>
@@ -746,7 +817,61 @@ COMMIT;
 SELECT balance, version FROM account WHERE id = 1;   --  110 | 1</code></pre></figure>
 <p><code>UPDATE 0</code> is the whole trick. B's UPDATE waited for A's row lock, then re-checked its <code>WHERE</code> clause against the newly committed version, found <code>version = 1</code>, and matched nothing. In Java, that zero becomes an exception instead of a silent overwrite.</p>
 
-<h3>Mapping the conflict to HTTP 409</h3>
+<h3 id="tdd-409">The same cycle one layer up: the conflict becomes a 409</h3>
+<p><strong>RED.</strong> The DAO throws. What does the client see? The slice test from Chapter 9 gets its sixth test:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (the new test; the class now matches the repo)</figcaption>
+<pre><code class="language-java">@Test
+@WithMockUser
+void concurrentModificationIsMappedTo409() {
+    doThrow(new OptimisticLockingFailureException("stale version"))
+            .when(customerService).updateCustomer(eq(1), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"New name"}
+                    """))
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.statusCode").isEqualTo(409);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.concurrentModificationIsMappedTo409 -- &lt;&lt;&lt; FAILURE!
+[HTTP status code]
+expected: 409
+ but was: 500
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Our old friend the catch-all. Without this test, the DAO would be correct and every conflict would still be reported as a server bug.</p>
+<p><strong>GREEN</strong>, the least code: add the exception to Chapter 5's conflict handler, <code>@ExceptionHandler({OptimisticLockingFailureException.class, DuplicateResourceException.class})</code>, and change nothing else. All 6 slice tests pass. 409 Conflict means "your request conflicts with the current state of the resource; resolve and retry". Exactly right.</p>
+<p>A <strong>slice test</strong> is the right tool: the question is purely "does the web layer translate this exception into this status and body?". The service is a mock told to throw. No database, no threads, 100% deterministic. The DAO-level tests prove the exception actually gets thrown; this one proves what the client sees.</p>
+
+<div class="exercise"><p class="t">Do it test-first: a message that helps</p><p>Item 4 is still open, and the repo's test doesn't cover it. The minimal handler sends <code>e.getMessage()</code> to the client. Write a slice test that demands <code>customer was modified concurrently, please reload and retry</code>, watch it fail, then fix the handler without changing what a duplicate email says.</p>
+<details><summary>Hint</summary><p>Copy <code>concurrentModificationIsMappedTo409</code>, throw the DAO's real message, and assert on <code>$.message</code>. The handler receives a <code>RuntimeException</code>: which of the two is it?</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>CustomerControllerTest.java (extra test, not in the repo)</figcaption>
+<pre><code class="language-java">@Test
+@WithMockUser
+void concurrentModificationTellsTheClientWhatToDo() {
+    doThrow(new OptimisticLockingFailureException(
+            "customer [1] was updated or deleted by another transaction (expected version 0)"))
+            .when(customerService).updateCustomer(eq(1), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"New name"}
+                    """))
+            .bodyJson()
+            .extractingPath("$.message")
+            .isEqualTo("customer was modified concurrently, please reload and retry");
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.concurrentModificationTellsTheClientWhatToDo -- &lt;&lt;&lt; FAILURE!
+expected: "customer was modified concurrently, please reload and retry"
+ but was: "customer [1] was updated or deleted by another transaction (expected version 0)"
+[ERROR] Tests run: 7, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Green is the conditional message in the handler right below this box: 7 tests, 0 failures. Without the test, someone could delete that conditional and the repo's suite would stay green, because it only asserts the status.</p></details></div>
+
+<p>With the exercise done (or skipped), this is the handler we keep:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (the conflict handler; the class now matches the repo)</figcaption>
 <pre><code class="language-java">/**
  * Optimistic locking: someone else updated the row since we read it
@@ -769,51 +894,10 @@ public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
     );
     return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
 }</code></pre></figure>
-<p>409 Conflict means "your request conflicts with the current state of the resource; resolve and retry". Exactly right. And note the message: we don't leak the internal exception text ("expected version 0") to clients; we tell them what to do.</p>
-<p>The slice test from Chapter 9 gets its sixth test:</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (the new test; the class now matches the repo)</figcaption>
-<pre><code class="language-java">@Test
-@WithMockUser
-void concurrentModificationIsMappedTo409() {
-    doThrow(new OptimisticLockingFailureException("stale version"))
-            .when(customerService).updateCustomer(eq(1), any());
+<p>Note the message: we don't leak the internal exception text ("expected version 0") to clients; we tell them what to do.</p>
+<div class="callout senior"><p class="t">Senior's note: TDD and concurrency</p><p>Test-first works for the <em>rule</em> (stale version, refuse) because you can stage it without threads. It's a poor fit for the race itself: a test that fails one run in fifty isn't a red, it's a rumour. So drive the logic with sequential tests, then add one integration test that forces the overlap, as we do next. The same goes for isolation levels: explore them in two <code>psql</code> windows first, then pin what you learned. To keep the loop short, use the slice (<code>-Dtest='CustomerControllerTest#concurrentModificationIsMappedTo409'</code>, no Docker) for the mapping, and start Postgres only for the DAO laps. <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> in nvim repeats whichever you ran last.</p></div>
 
-    assertThat(mvc.put().uri("/api/v1/customers/1")
-            .contentType(MediaType.APPLICATION_JSON)
-            .content("""
-                    {"name":"New name"}
-                    """))
-            .hasStatus(409)
-            .bodyJson()
-            .extractingPath("$.statusCode").isEqualTo(409);
-}</code></pre></figure>
-<p>A <strong>slice test</strong> is the right tool: the question is purely "does the web layer translate this exception into this status and body?". The service is a mock told to throw. No database, no threads, 100% deterministic. The DAO-level tests prove the exception actually gets thrown; this one proves what the client sees.</p>
-<p>And the DAO layer has its own proof, one per strategy (both run against Testcontainers Postgres):</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (excerpt)</figcaption>
-<pre><code class="language-java">void updateWithStaleVersionThrowsOptimisticLockingFailure() {
-    // Given two users who both loaded the customer at version 0
-    Integer id = underTest.insertCustomer(new Customer(
-            FAKER.name().fullName(),
-            FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID(),
-            "password", 20, Gender.MALE));
-    Customer userA = underTest.selectCustomerById(id).orElseThrow();
-    Customer userB = underTest.selectCustomerById(id).orElseThrow();
-
-    // When user A saves first
-    userA.setName("A");
-    underTest.updateCustomer(userA);
-
-    // Then user B's update, based on version 0, is rejected...
-    userB.setName("B");
-    assertThatThrownBy(() -&gt; underTest.updateCustomer(userB))
-            .isInstanceOf(OptimisticLockingFailureException.class)
-            .hasMessageContaining("expected version 0");
-
-    // ...and A's change is not overwritten (no "lost update")
-    assertThat(underTest.selectCustomerById(id))
-            .hasValueSatisfying(c -&gt; assertThat(c.getName()).isEqualTo("A"));
-}</code></pre></figure>
-<p>…and <code>CustomerRepositoryTest.jpaVersionAttributeDetectsConcurrentUpdates</code> does the same through Spring Data JPA (with <code>entityManager.clear()</code> between loads so Hibernate can't cheat by handing back the same cached instance). Both are sequential: two stale copies, one after the other. They prove the <em>logic</em>. Proving it under real concurrency is the integration test's job.</p>
+<p>The JPA strategy needs the same proof as the JDBC one: <code>CustomerRepositoryTest.jpaVersionAttributeDetectsConcurrentUpdates</code> stages the two stale copies through Spring Data JPA (with <code>entityManager.clear()</code> between loads so Hibernate can't cheat by handing back the same cached instance). Both are sequential: two stale copies, one after the other. They prove the <em>logic</em>. Proving it under real concurrency is the integration test's job.</p>
 <div class="checkpoint"><p class="t">Checkpoint: the optimistic locking tests at each layer</p>
 <figure class="code"><figcaption>Terminal: real output</figcaption>
 <pre><code class="language-bash">cd backend
@@ -1087,6 +1171,7 @@ public void updateCustomer(@PathVariable("customerId") Integer customerId,
   <li><strong><code>@Transactional</code> is a proxy</strong>: public methods called from other beans; self-invocation is ignored; checked exceptions commit unless you say otherwise; <code>readOnly</code> is enforced by Postgres.</li>
   <li><strong>Propagation</strong>: <code>REQUIRED</code> joins, <code>REQUIRES_NEW</code> escapes (the audit log, at the cost of a second connection), <code>MANDATORY</code> insists (the outbox in Chapter 17).</li>
   <li><strong>Optimistic locking</strong>: <code>WHERE id = ? AND version = ?</code>, zero rows → <code>OptimisticLockingFailureException</code> → 409. It protects concurrent requests; the ETag mission extends it to stale forms.</li>
+  <li><strong>TDD for a bug</strong>: the lost update was a red test before it was a fixed DAO, and the 409 was a red 500 before it was a handler.</li>
   <li><strong>Tests</strong>: slice for the 409 mapping, Testcontainers DAO tests for the version logic, one integration test with real threads for atomicity, propagation, readOnly and races.</li>
   <li><strong>Flyway</strong>: V4 and V5 now, V3 in Chapter 17; gaps are fine, filling them later needs care.</li>
 </ul>

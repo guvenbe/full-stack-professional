@@ -313,7 +313,21 @@ k = 0:   Y = 1/3 + 1/3   = 0.667      X = b = 1/1  = 1.0       -&gt; X (or b) wi
   <li>The React Ask page and its tests.</li>
   <li>A retrieval eval with a quality gate. Terraform behind <code>enable_assistant</code>.</li>
 </ul>
+<p>Two pieces are driven by TDD, test before code: the RRF maths (step 5) and the Claude adapter (step 6), with a short third cycle for "nothing found" (step 7). The other tests are written right after the code they prove. Retrieval quality gets its own version of the loop, driven by the eval (step 10).</p>
 <p><strong>Done</strong> means: <code>mvn -B verify</code> green (92 tests, 1 skipped on purpose), the React Ask tests green, the eval above its threshold, <code>terraform test</code> green for the optional-services runs, and a streamed answer in your browser.</p>
+
+<h2 id="tdd">TDD for an AI feature: Red / Green / Refactor, plus evals</h2>
+<p>"You can't do TDD on AI" is half right. You can't write <code>assertEquals</code> for what a model will say. But look at how little of this service <em>is</em> the model: a formula, a chunker, a parser, SQL, an HTTP adapter, a controller. All of that is ordinary, deterministic code, and the loop from <a href="03-testing-mindset.html#tdd">Chapter 3</a> works on it unchanged: <strong>red</strong>, <strong>green</strong>, <strong>refactor</strong>. The trick is to draw the line in the right place.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Part</th><th>What drives it</th><th>"Red" looks like</th></tr></thead>
+<tbody>
+<tr><td>Pure logic: RRF, chunker, citations</td><td>Classic TDD, unit tests</td><td>An assertion with two numbers in it</td></tr>
+<tr><td>The edge of the model: request JSON, refusals, truncation, streaming</td><td>TDD against a fake HTTP server with canned replies</td><td><code>expected: REFUSED but was: ANSWERED</code></td></tr>
+<tr><td>Retrieval quality</td><td><a href="#eval-driven">Eval-driven development</a></td><td>A labelled question that misses, or a score under the gate</td></tr>
+<tr><td>Wording and reasoning of the answer</td><td>Answer evals, people, the opt-in live test</td><td>A judgement, not an assertion</td></tr>
+</tbody></table></div>
+<div class="callout senior"><p class="t">Senior's note: where TDD fits here, and where it doesn't</p><p>I spike first and test second when I'm learning: what does the SDK's stream look like, which <code>ef_search</code> is sane, how does pgvector's SQL read. Throw the spike away, then go test-first on the version you keep. I don't test-drive prompts word by word either: a test that pins a sentence of the system prompt only tells you that you edited the sentence. What I always go test-first on is the model's <em>unhappy</em> replies. A refusal or a cut-off answer may not turn up once in a week of manual testing, and the canned version takes two minutes to write.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: a loop of seconds</p><p><code>mvn -o -q test -Djacoco.skip=true -Dtest=RrfFusionTest</code> runs one class: <code>-o</code> skips the network, <code>-q</code> hides everything except failures, so silence means green. Add <code>#methodName</code> for one method (quote it in zsh). These unit classes need no Docker and no model. In your editor it's faster still, because Maven's startup disappears: <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> in nvim for the test under the cursor, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> to rerun the last one.</p></div>
 
 <h2 id="scaffold">Step 1: scaffold the service and give Postgres vectors</h2>
 <ol class="steps">
@@ -1019,8 +1033,68 @@ private &lt;T&gt; T inTx(int efSearch, Supplier&lt;T&gt; query) {
 </li>
 </ol>
 
-<h3>RRF in Java, and the unit test that pins the math</h3>
-<p><code>RrfFusion</code> is the same formula as the <code>fused</code> CTE, as a pure generic function. Production doesn't call it (the SQL does the fusion); it exists so the math is readable and testable on its own, and so an integration test can check that SQL and Java agree.</p>
+<h3 id="tdd-rrf">TDD cycle 1: the RRF maths, Red / Green / Refactor</h3>
+<p><code>RrfFusion</code> is the same formula as the <code>fused</code> CTE, as a pure generic function. Production doesn't call it (the SQL does the fusion); it exists so the maths is readable and testable on its own, and so an integration test can check that SQL and Java agree. A formula with a worked example is the friendliest place there is to practise TDD, because you did the arithmetic before you wrote any code. The test list:</p>
+<ol>
+<li>The worked example from the theory section: order, scores, and each item's rank per list.</li>
+<li>Agreement between lists beats one lucky first place.</li>
+<li><code>k</code> is really used: with <code>k = 0</code>, first place dominates.</li>
+<li>Empty lists and a single list.</li>
+</ol>
+<p><strong>RED.</strong> The test first. <code>RrfFusion</code> doesn't exist yet:</p>
+<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/course/RrfFusionTest.java (the first test)</figcaption>
+<pre><code class="language-java">@Test
+void workedExample() {
+    var fused = RrfFusion.fuse(60, List.of("A", "B", "C"), List.of("C", "A", "D"));
+
+    assertThat(fused).extracting(RrfFusion.Fused::item).containsExactly("A", "C", "B", "D");
+    assertThat(fused.get(0).score()).isCloseTo(1.0 / 61 + 1.0 / 62, within(1e-12));
+    assertThat(fused.get(1).score()).isCloseTo(1.0 / 63 + 1.0 / 61, within(1e-12));
+    assertThat(fused.get(2).score()).isCloseTo(1.0 / 62, within(1e-12));
+    assertThat(fused.get(3).score()).isCloseTo(1.0 / 63, within(1e-12));
+    assertThat(fused.get(0).ranks()).containsExactly(1, 2);
+    assertThat(fused.get(3).ranks()).containsExactly(null, 3);
+}</code></pre></figure>
+<p>It doesn't compile (<code>cannot find symbol: variable RrfFusion</code>). That's a red, but no test has run. Create the class and the <code>Fused&lt;T&gt;(item, score, ranks)</code> record, let <code>fuse</code> return <code>List.of()</code>, and run it again:</p>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">$ mvn -o -q test -Djacoco.skip=true -Dtest=RrfFusionTest
+[ERROR]   RrfFusionTest.workedExample:26
+Expecting actual:
+  []
+to contain exactly (and in same order):
+  ["A", "C", "B", "D"]</code></pre></figure>
+<p>Now it fails on behaviour. Add the least code that could work, summing <code>1.0 / (60 + i)</code> over each list. The order comes out right, and the next assertion complains:</p>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR]   RrfFusionTest.workedExample:27
+Expecting actual:
+  0.03306010928961749
+to be close to:
+  0.03252247488101534
+by less than 1.0E-12 but difference was 5.3763440860215E-4.</code></pre></figure>
+<p>That's a classic off-by-one: ranks start at 1, list indexes at 0. Notice that the <em>order</em> was already correct. If the test only checked order, this bug would have survived, and the Java scores would never have matched the SQL's. <code>60 + i + 1</code> fixes the scores, the <code>ranks</code> assertion goes red next (<code>[]</code> instead of <code>[1, 2]</code>), and recording one rank per list makes the test <strong>GREEN</strong>.</p>
+<p><strong>RED again: did you spot the cheat?</strong> "The least code that passes" has 60 hard-coded; the parameter <code>k</code> is ignored. That's allowed, and it's the next test's job to force it out:</p>
+<figure class="code"><figcaption>RrfFusionTest.java (added)</figcaption>
+<pre><code class="language-java">@Test
+void agreementBeatsASingleFirstPlace() {
+    // X is first in one list only; Y is third in both
+    var fused = RrfFusion.fuse(60, List.of("X", "a", "Y"), List.of("b", "c", "Y"));
+    assertThat(fused.getFirst().item()).isEqualTo("Y");
+}
+
+@Test
+void smallKMakesTheTopRankDominate() {
+    // same input, k = 0: rank 1 is worth 1.0, two third places only 2/3
+    var fused = RrfFusion.fuse(0, List.of("X", "a", "Y"), List.of("b", "c", "Y"));
+    assertThat(fused.getFirst().item()).isIn("X", "b");
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR]   RrfFusionTest.smallKMakesTheTopRankDominate:46
+Expecting actual:
+  "Y"
+to be in:
+  ["X", "b"]
+[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>The agreement test passed at once; with <code>k = 60</code> it follows from the formula. The second one needs the parameter, so <code>60</code> becomes <code>k</code>: <strong>GREEN</strong>. Using a second example to push out a hard-coded value has a name, <em>triangulation</em>. The finished method:</p>
 <figure class="code"><figcaption>assistant-service/src/main/java/com/amigoscode/assistant/course/RrfFusion.java (excerpt)</figcaption>
 <pre><code class="language-java">@SafeVarargs
 public static &lt;T&gt; List&lt;Fused&lt;T&gt;&gt; fuse(int k, List&lt;T&gt;... rankings) {
@@ -1039,31 +1113,13 @@ public static &lt;T&gt; List&lt;Fused&lt;T&gt;&gt; fuse(int k, List&lt;T&gt;... 
             .sorted(Comparator.comparingDouble((Fused&lt;T&gt; f) -&gt; f.score()).reversed())
             .toList();
 }</code></pre></figure>
-<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/course/RrfFusionTest.java (excerpt: 2 of 4 tests)</figcaption>
-<pre><code class="language-java">@Test
-void workedExample() {
-    var fused = RrfFusion.fuse(60, List.of("A", "B", "C"), List.of("C", "A", "D"));
-
-    assertThat(fused).extracting(RrfFusion.Fused::item).containsExactly("A", "C", "B", "D");
-    assertThat(fused.get(0).score()).isCloseTo(1.0 / 61 + 1.0 / 62, within(1e-12));
-    assertThat(fused.get(1).score()).isCloseTo(1.0 / 63 + 1.0 / 61, within(1e-12));
-    assertThat(fused.get(2).score()).isCloseTo(1.0 / 62, within(1e-12));
-    assertThat(fused.get(3).score()).isCloseTo(1.0 / 63, within(1e-12));
-    assertThat(fused.get(0).ranks()).containsExactly(1, 2);
-    assertThat(fused.get(3).ranks()).containsExactly(null, 3);
-}
-
-@Test
-void agreementBeatsASingleFirstPlace() {
-    // X is first in one list only; Y is third in both
-    var fused = RrfFusion.fuse(60, List.of("X", "a", "Y"), List.of("b", "c", "Y"));
-    assertThat(fused.getFirst().item()).isEqualTo("Y");
-}</code></pre></figure>
+<p><strong>REFACTOR.</strong> The elided lines are the rank bookkeeping and a guard against a negative <code>k</code>. Scores live in a one-element <code>double[]</code> so they can be added to in place; swapping that in is a safe change, because the tests already pin every score.</p>
 <ul>
   <li><strong>Expected values written as formulas</strong> (<code>1.0 / 61 + 1.0 / 62</code>), not as <code>0.032522</code>. The test documents <em>why</em> the number is what it is. That's the diagram from the theory section, executable.</li>
   <li><strong><code>within(1e-12)</code></strong> because floating-point addition isn't exact; never compare doubles with <code>isEqualTo</code>.</li>
   <li><strong>Behavioural tests next to the arithmetic.</strong> <code>agreementBeatsASingleFirstPlace</code> states the <em>property</em> we chose RRF for, so if someone "simplifies" the formula and breaks it, the failure message says what was lost.</li>
 </ul>
+
 <figure class="code"><figcaption>Terminal: from the same run</figcaption>
 <pre><code class="language-bash">Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.270 s -- in com.amigoscode.assistant.course.RrfFusionTest</code></pre></figure>
 
@@ -1315,7 +1371,97 @@ public final class PromptBuilder {
 </ul>
 </li>
 
-<li><h4>The Claude adapter</h4>
+<li><h4 id="tdd-claude">TDD cycle 2: the Claude adapter, against a fake server</h4>
+<p>How do you test-drive a class whose whole job is calling Claude, without calling Claude? You could mock <code>AnthropicClient</code> with Mockito, but then you'd be testing your guesses about a deep builder API, and you'd never see the actual JSON. Instead the test starts a real HTTP server, the JDK's built-in <code>com.sun.net.httpserver.HttpServer</code>, on a random local port and points the real SDK at it.</p>
+<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/rag/ClaudeAnswerGeneratorTest.java (the fake, trimmed: fields and the <code>respondJson</code>, <code>message</code> and <code>sse</code> helpers that build canned replies)</figcaption>
+<pre><code class="language-java">@BeforeEach
+void startFakeApi() throws IOException {
+    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext("/", exchange -&gt; {
+        requestPaths.add(exchange.getRequestURI().toString());
+        requestHeaders.add(Map.of(
+                "anthropic-beta", String.valueOf(exchange.getRequestHeaders().getFirst("anthropic-beta")),
+                "credential", String.valueOf(exchange.getRequestHeaders().getFirst("x-api-key"))
+                        + " " + exchange.getRequestHeaders().getFirst("Authorization")));
+        requestBodies.add(JSON.readTree(exchange.getRequestBody().readAllBytes()));
+        byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", responseContentType);
+        exchange.sendResponseHeaders(200, body.length);
+        exchange.getResponseBody().write(body);
+        exchange.close();
+    });
+    server.start();
+
+    AnthropicClient client = AnthropicOkHttpClient.builder()
+            .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
+            .apiKey("test-key")
+            .maxRetries(0)
+            .build();
+    var settings = new AssistantProperties.Llm(AssistantProperties.Provider.CLAUDE,
+            "claude-opus-5-5", "medium", 16000, 64000);
+    generator = new ClaudeAnswerGenerator(client, settings);
+}</code></pre></figure>
+<p>The test list is every way a reply can end, not only the good one:</p>
+<ol>
+<li>A normal answer: return its text, ignore the thinking block.</li>
+<li>A refusal: never shown as an answer.</li>
+<li><code>max_tokens</code>: marked as cut off.</li>
+<li>A stream: forward the pieces in order. A refusal in the middle of one: tell the caller to discard what it showed.</li>
+</ol>
+<p><strong>RED 1.</strong></p>
+<figure class="code"><figcaption>ClaudeAnswerGeneratorTest.java (the first test)</figcaption>
+<pre><code class="language-java">@Test
+void returnsTheTextOfANormalAnswer() {
+    respondJson(message("claude-opus-5-5",
+            "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig\"},{\"type\":\"text\",\"text\":\"Use rollbackFor [1].\"}]",
+            "end_turn", ""));
+
+    GeneratedAnswer answer = generator.answer("q", TestHits.twoHits());
+
+    assertThat(answer.outcome()).isEqualTo(GeneratedAnswer.Outcome.ANSWERED);
+    assertThat(answer.text()).isEqualTo("Use rollbackFor [1].");
+    assertThat(answer.model()).isEqualTo("claude-opus-5-5");
+}</code></pre></figure>
+<p>Java's answer to a stub is <code>throw new UnsupportedOperationException("not written yet")</code>. With that in both methods the test fails with <code>UnsupportedOperation not written yet</code>, so it compiles and reaches our code. <strong>GREEN 1</strong>: build the request, call the API, join the text blocks, return <code>ANSWERED</code>. It passes, and on a good day it would pass a demo too.</p>
+<p><strong>RED 2: the reply nobody demos.</strong></p>
+<figure class="code"><figcaption>ClaudeAnswerGeneratorTest.java (added)</figcaption>
+<pre><code class="language-java">@Test
+void refusalIsCheckedBeforeContent() {
+    respondJson(message("claude-opus-5-5", "[]", "refusal",
+            ",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":null}"));
+
+    GeneratedAnswer answer = generator.answer("q", TestHits.twoHits());
+
+    assertThat(answer.outcome()).isEqualTo(GeneratedAnswer.Outcome.REFUSED);
+    assertThat(answer.text()).isEqualTo(ClaudeAnswerGenerator.REFUSAL_MESSAGE);
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">$ mvn -o -q test -Djacoco.skip=true -Dtest=ClaudeAnswerGeneratorTest
+[ERROR]   ClaudeAnswerGeneratorTest.refusalIsCheckedBeforeContent:109
+expected: REFUSED
+ but was: ANSWERED
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>This is the bug you'd have shipped: a refusal is an HTTP 200, so the happy-path code reports a successful, <em>empty</em> answer. <strong>GREEN 2</strong>: look at <code>stop_reason</code> before touching the content. The <code>max_tokens</code> test goes the same way, <code>expected: TRUNCATED but was: ANSWERED</code>, and brings in the little <code>outcome(stop)</code> helper.</p>
+<p><strong>RED 3: the same question, streaming.</strong> Write <code>stream()</code> to forward each text delta as it arrives, and <code>streamsTextDeltasInOrder</code> passes. Then:</p>
+<figure class="code"><figcaption>ClaudeAnswerGeneratorTest.java (added)</figcaption>
+<pre><code class="language-java">@Test
+void midStreamRefusalReplacesThePartialText() {
+    responseContentType = "text/event-stream";
+    responseBody = sse("refusal", "Partial ");
+    List&lt;String&gt; deltas = new ArrayList&lt;&gt;();
+
+    GeneratedAnswer answer = generator.stream("q", TestHits.twoHits(), deltas::add);
+
+    assertThat(deltas).containsExactly("Partial ");          // the client did see it...
+    assertThat(answer.outcome()).isEqualTo(GeneratedAnswer.Outcome.REFUSED); // ...and is told to discard it
+    assertThat(answer.text()).isEqualTo(ClaudeAnswerGenerator.REFUSAL_MESSAGE);
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output (trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR]   ClaudeAnswerGeneratorTest.midStreamRefusalReplacesThePartialText:208
+expected: REFUSED
+ but was: ANSWERED
+[ERROR] Tests run: 7, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>When streaming, the stop reason comes <em>last</em>, after text has already reached the user. <strong>GREEN 3</strong> remembers it from <code>message_delta</code> and checks it once the stream ends. All 7 pass, and here's the class they leave behind:</p>
 <figure class="code"><figcaption>assistant-service/src/main/java/com/amigoscode/assistant/rag/ClaudeAnswerGenerator.java (trimmed: imports, logUsage)</figcaption>
 <pre><code class="language-java">public class ClaudeAnswerGenerator implements AnswerGenerator {
 
@@ -1407,7 +1553,7 @@ public final class PromptBuilder {
                 : GeneratedAnswer.Outcome.ANSWERED;
     }
 }</code></pre></figure>
-<p>Line by line, the decisions:</p>
+<p><strong>REFACTOR.</strong> <code>params(...)</code> is shared by both methods, and <code>isRefusal</code> and <code>outcome</code> are the two rules the tests forced out, each with one home. Line by line, the decisions:</p>
 <ul>
   <li><strong>Model <code>claude-opus-5-5</code></strong> from config (<code>assistant.llm.model</code>), so it can change without a rebuild.</li>
   <li><strong>Adaptive thinking.</strong> Claude decides how much to think per question. On Opus 5.5 thinking can't be switched off anyway; the dial you get is <strong>effort</strong>.</li>
@@ -1503,37 +1649,9 @@ void detectsAnAntLoginProfile(@TempDir Path home) throws Exception {
 <pre><code class="language-bash">Tests run: 10, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.320 s -- in com.amigoscode.assistant.rag.AnswerGeneratorSelectionTest</code></pre></figure>
 
 <h4>2. The adapter against a fake Claude API</h4>
-<p>How do you test <code>ClaudeAnswerGenerator</code> without Claude? You could mock <code>AnthropicClient</code> with Mockito, but then you'd be testing your guesses about a deep builder API, and you'd never see the actual JSON. Instead the test starts a real HTTP server, the JDK's built-in <code>com.sun.net.httpserver.HttpServer</code>, on a random local port and points the real SDK at it.</p>
-<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/rag/ClaudeAnswerGeneratorTest.java (excerpt: setup and 3 of 7 tests)</figcaption>
-<pre><code class="language-java">@BeforeEach
-void startFakeApi() throws IOException {
-    server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    server.createContext("/", exchange -&gt; {
-        requestPaths.add(exchange.getRequestURI().toString());
-        requestHeaders.add(Map.of(
-                "anthropic-beta", String.valueOf(exchange.getRequestHeaders().getFirst("anthropic-beta")),
-                "credential", String.valueOf(exchange.getRequestHeaders().getFirst("x-api-key"))
-                        + " " + exchange.getRequestHeaders().getFirst("Authorization")));
-        requestBodies.add(JSON.readTree(exchange.getRequestBody().readAllBytes()));
-        byte[] body = responseBody.getBytes(StandardCharsets.UTF_8);
-        exchange.getResponseHeaders().add("Content-Type", responseContentType);
-        exchange.sendResponseHeaders(200, body.length);
-        exchange.getResponseBody().write(body);
-        exchange.close();
-    });
-    server.start();
-
-    AnthropicClient client = AnthropicOkHttpClient.builder()
-            .baseUrl("http://127.0.0.1:" + server.getAddress().getPort())
-            .apiKey("test-key")
-            .maxRetries(0)
-            .build();
-    var settings = new AssistantProperties.Llm(AssistantProperties.Provider.CLAUDE,
-            "claude-opus-5-5", "medium", 16000, 64000);
-    generator = new ClaudeAnswerGenerator(client, settings);
-}
-
-@Test
+<p>You've already met this class: it drove the adapter in <a href="#tdd-claude">TDD cycle 2</a>. One test is left to show, the one that pins the <em>request</em>:</p>
+<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/rag/ClaudeAnswerGeneratorTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@Test
 void sendsTheRequestTheSkillAsksFor() {
     respondJson(message("claude-opus-5-5", "[{\"type\":\"text\",\"text\":\"Use rollbackFor [1].\"}]", "end_turn", ""));
 
@@ -1553,34 +1671,10 @@ void sendsTheRequestTheSkillAsksFor() {
     assertThat(body.at("/system/0/text").asString()).isEqualTo(PromptBuilder.SYSTEM_PROMPT);
     assertThat(body.at("/system/0/cache_control/type").asString()).isEqualTo("ephemeral");
     ...
-}
-
-@Test
-void refusalIsCheckedBeforeContent() {
-    respondJson(message("claude-opus-5-5", "[]", "refusal",
-            ",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":null}"));
-
-    GeneratedAnswer answer = generator.answer("q", TestHits.twoHits());
-
-    assertThat(answer.outcome()).isEqualTo(GeneratedAnswer.Outcome.REFUSED);
-    assertThat(answer.text()).isEqualTo(ClaudeAnswerGenerator.REFUSAL_MESSAGE);
-}
-
-@Test
-void midStreamRefusalReplacesThePartialText() {
-    responseContentType = "text/event-stream";
-    responseBody = sse("refusal", "Partial ");
-    List&lt;String&gt; deltas = new ArrayList&lt;&gt;();
-
-    GeneratedAnswer answer = generator.stream("q", TestHits.twoHits(), deltas::add);
-
-    assertThat(deltas).containsExactly("Partial ");          // the client did see it...
-    assertThat(answer.outcome()).isEqualTo(GeneratedAnswer.Outcome.REFUSED); // ...and is told to discard it
-    assertThat(answer.text()).isEqualTo(ClaudeAnswerGenerator.REFUSAL_MESSAGE);
 }</code></pre></figure>
 <ul>
   <li><strong>Kind:</strong> a component test with a fake <em>server</em> (a "stub at the HTTP boundary"). The real SDK serialises a real request over real HTTP to localhost. We assert on the wire format: the exact JSON body and headers. That's the contract with Anthropic's API, and it's what would break on an SDK upgrade.</li>
-  <li><strong>Canned responses</strong> for every outcome: a normal answer (with a <code>thinking</code> block that must be ignored), a refusal, a fallback model answering (<code>reportsTheFallbackModelWhenOneAnswered</code>), <code>max_tokens</code>, a full SSE stream, and a mid-stream refusal. Testing the unhappy paths is the point; the happy path is the one you'd notice anyway.</li>
+  <li><strong>Canned responses</strong> for every outcome: the ones you saw go red, plus a fallback model answering (<code>reportsTheFallbackModelWhenOneAnswered</code>). Testing the unhappy paths is the point; the happy path is the one you'd notice anyway.</li>
   <li><strong><code>maxRetries(0)</code></strong> so a broken test fails fast instead of the SDK politely retrying twice.</li>
 </ul>
 <p>The real run prints the fake usage numbers from <code>logUsage</code> and the refusal warning, which is a nice confirmation that those log lines work:</p>
@@ -1627,7 +1721,23 @@ class ClaudeLiveTest {
 
 <h2 id="api">Step 7: RAG in three lines, served over SSE</h2>
 <ol class="steps">
-<li><h4>The service: retrieve, generate, attach sources</h4>
+<li><h4 id="tdd-not-covered">The service, with a short TDD cycle 3: "nothing found" costs nothing</h4>
+<p>The simplest "not covered" is when retrieval comes back empty. Here the model is behind our own <code>AnswerGenerator</code> port, so the double is a one-line Mockito mock. The rule comes first, as a test:</p>
+<figure class="code"><figcaption>assistant-service/src/test/java/com/amigoscode/assistant/rag/AskServiceTest.java (one of 4 tests)</figcaption>
+<pre><code class="language-java">@Test
+void noHitsMeansNoLlmCall() {
+    given(retrieval.retrieve("q")).willReturn(List.of());
+
+    AskResponse response = service.ask("q");
+
+    assertThat(response.answer()).isEqualTo(AskService.NOTHING_FOUND);
+    assertThat(response.sources()).isEmpty();
+    verify(generator, never()).answer(any(), anyList());
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: real output without the empty check (trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR]   AskServiceTest.noHitsMeansNoLlmCall:46 » NullPointer
+Cannot invoke "com.amigoscode.assistant.rag.GeneratedAnswer.text()" because "answer" is null</code></pre></figure>
+<p><strong>RED</strong>, but read it before you trust it. A <code>NullPointerException</code> is often the wrong failure, a sign of a badly set-up test. Here it's the right one: <code>answer</code> is null because the unstubbed mock <em>was called</em>, and that's exactly what the rule forbids. <strong>GREEN</strong> is the <code>hits.isEmpty()</code> check, in <code>ask</code> and in its streaming twin:</p>
 <figure class="code"><figcaption>assistant-service/src/main/java/com/amigoscode/assistant/rag/AskService.java (excerpt)</figcaption>
 <pre><code class="language-java">public AskResponse askStreaming(String question, Consumer&lt;String&gt; onDelta) {
     List&lt;SearchHit&gt; hits = retrieval.retrieve(question);
@@ -1652,7 +1762,28 @@ private AskResponse response(String question, GeneratedAnswer answer, List&lt;Se
             generator.llmBacked(), sources);
 }</code></pre></figure>
 <p><code>RetrievalService.retrieve</code> is two lines: embed the question once, call <code>repository.hybrid(...)</code> with the configured top-k, candidates, rrf-k and ef-search. <code>CitationParser</code> finds <code>[2]</code>, <code>[1][3]</code>, <code>[1, 4]</code> and <code>[2-3]</code> and drops numbers outside 1..sourceCount: a citation to a source that doesn't exist is a hallucinated citation. <code>CitationParserTest</code> (9 tests) covers each form plus the junk cases.</p>
-<p><code>AskServiceTest</code> (4 tests) is a classic Mockito unit test, and the place where the answer generator really is a test double: a mocked <code>AnswerGenerator</code> returns <code>"Use rollbackFor [1]. Also see [7]."</code>, and the test checks that source 1 is marked cited, source 2 isn't, and the bogus <code>[7]</code> is ignored. Another test checks that <em>no hits means no LLM call</em> (<code>verify(generator, never()).answer(...)</code>), which is both a correctness rule and a cost rule: never pay for a model call with nothing to ground it. A third stubs <code>stream(...)</code> with <code>willAnswer</code> to push two deltas through the <code>Consumer</code> and checks they arrive in order.</p>
+<p><code>AskServiceTest</code> (4 tests) is a classic Mockito unit test, and the place where the answer generator really is a test double: a mocked <code>AnswerGenerator</code> returns <code>"Use rollbackFor [1]. Also see [7]."</code>, and the test checks that source 1 is marked cited, source 2 isn't, and the bogus <code>[7]</code> is ignored. The test you just saw, <em>no hits means no LLM call</em>, is both a correctness rule and a cost rule: never pay for a model call with nothing to ground it. A third stubs <code>stream(...)</code> with <code>willAnswer</code> to push two deltas through the <code>Consumer</code> and checks they arrive in order.</p>
+<div class="callout senior"><p class="t">Senior's note: know which "not covered" you've tested</p><p>Nearest-neighbour search always returns <em>something</em>, however far away it is. So with an ingested course, an off-topic question still produces five passages, and the empty case mostly means "nobody ran the ingest". The interesting case, five passages that don't answer the question, is handled by rule 3 of the system prompt, and no unit test can prove that the model obeys it. That needs an answer-quality eval. Don't let a green test with a similar name convince you otherwise.</p></div>
+<div class="exercise" id="tdd-exercise"><p class="t">Do it test-first: the streaming path has no such test</p><p><code>askStreaming</code> has the same empty check, but no test in the repo pins it. Pretend it isn't written: delete the <code>onDelta.accept(NOTHING_FOUND)</code> line, write the test, watch it fail, and put the line back.</p>
+<details><summary>Hint</summary><p>Collect the deltas in a list, as <code>streamingForwardsDeltasAndReturnsSourcesAtTheEnd</code> does. What does the user see if nothing is ever sent to <code>onDelta</code>? And which method must never be called on the generator this time?</p></details>
+<details><summary>Solution</summary><p>The test:</p><pre><code class="language-java">@Test
+void streamingWithNoHitsSaysSoAndNeverCallsTheModel() {
+    given(retrieval.retrieve("q")).willReturn(List.of());
+    List&lt;String&gt; deltas = new ArrayList&lt;&gt;();
+
+    AskResponse response = service.askStreaming("q", deltas::add);
+
+    assertThat(deltas).containsExactly(AskService.NOTHING_FOUND);
+    assertThat(response.sources()).isEmpty();
+    verify(generator, never()).stream(any(), anyList(), any());
+}</code></pre><p>Red, with the line deleted:</p><pre><code class="language-text">Expecting actual:
+  []
+to contain exactly (and in same order):
+  ["I couldn't find anything in the course about that yet."]</code></pre><p>Green, with the line back in place:</p><pre><code class="language-java">if (hits.isEmpty()) {
+    onDelta.accept(NOTHING_FOUND);
+    return new AskResponse(question, NOTHING_FOUND, GeneratedAnswer.Outcome.ANSWERED, null,
+            generator.llmBacked(), List.of());
+}</code></pre><p>I ran it both ways: 5 tests, 1 failure, then 5 green. This is how you add a test to code that already exists: break the code first, so you know the test can fail. It isn't in the repo, so the totals in this chapter don't include it.</p></details></div>
 </li>
 <li><h4>The controller: plain JSON and Server-Sent Events</h4>
 <figure class="code"><figcaption>assistant-service/src/main/java/com/amigoscode/assistant/rag/AskController.java (excerpt)</figcaption>
@@ -2180,6 +2311,18 @@ Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 32.10 s -- in co
   <li><strong>Hybrid is worse than vector-only on the idempotency question</strong> (@4 instead of @2), because the design-patterns chapter discusses idempotent consumers too, and honestly that's not a wrong passage, just not in the expected set. Evals have judgement baked into their labels.</li>
   <li><strong>The numbers moved over time, and that's the point.</strong> When this test first ran (19 files, 799 chunks) it printed <code>vector 1.00 / 0.92   keyword 0.92 / 0.74   hybrid 1.00 / 0.94</code>. Since then a chapter was added to Course 1 (now 20 files including <code>index.html</code>, 914 chunks), the extra material competes for the top five, and hybrid MRR dipped from 0.94 to 0.90. Recall stayed at 1.00, so the gate (≥ 0.75) still passes. A good eval doesn't stop the corpus from changing; it tells you what the change did.</li>
 </ul>
+<h3 id="eval-driven">Eval-driven development: the TDD loop for quality</h3>
+<p>This is the loop you already know, with a score where the assertion was:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>TDD</th><th>Eval-driven</th><th>In this project</th></tr></thead>
+<tbody>
+<tr><td>Test list</td><td>Labelled questions, written before you tune anything</td><td>The 12 <code>CASES</code></td></tr>
+<tr><td>Red</td><td>A question misses, or the score is under the gate</td><td>Keyword only: <code>MISS How do I wait for an async Kafka listener…</code></td></tr>
+<tr><td>Green</td><td>The smallest retrieval change that fixes it <em>without sinking the others</em></td><td>Adding the vector half: the same question is found at @1, recall@5 goes from 0.92 to 1.00</td></tr>
+<tr><td>Refactor</td><td>Simplify or make it cheaper while the score holds</td><td>Lower <code>ef_search</code>, fewer candidates, smaller chunks, then rerun</td></tr>
+</tbody></table></div>
+<p>Say a learner reports a bad answer. Add their question to <code>CASES</code> with the chapter that should have been found, run the eval and <em>see it miss</em>. Only then change the chunker, the SQL or a parameter. Without that red, you can't tell whether your tweak fixed anything or whether the question already worked.</p>
+<p>Two differences matter. An eval is <strong>statistical</strong>: you accept that one question drops a place while the total improves, which you'd never accept from a unit test. So the gate alone is a weak red. Keyword-only search scores 0.92 and would sail past our 0.75 while missing a question completely, so during development you read the per-question rows, and leave the gate to CI. And you can <strong>overfit</strong>: tune against the same 12 questions for a week and you'll be great at those 12. Keep a few questions aside that you don't look at while tuning, and grow the list from real user questions.</p>
 <div class="callout theory"><p class="t">Theory: why the gate is 0.75 and not 1.00</p><p>A quality gate is a regression alarm, not a trophy. Set it at today's perfect score and the first harmless new chapter that pushes one question to rank 6 breaks the build, and people learn to ignore the test. Set it with headroom below the current value, and it fires when something genuinely degrades: a chunker change that splits sections badly, an SQL edit that drops the keyword half, a model swap with a dimension mismatch. Track the printed numbers over time (CI logs are enough to start); tighten the gate when you've earned it.</p></div>
 <div class="callout warn"><p class="t">Gotcha: the eval must not read the chapter that explains it</p><p>Course 1's Chapter 17 explains this eval and quotes all twelve questions word for word. Ingested, it would "answer" every question by literally containing it and recall would look perfect for the wrong reason: test data leaking into the corpus, the search version of training on the test set. Hence <code>EXCLUDED</code>. (This greenfield chapter isn't in the eval's corpus at all, since the eval reads <code>../tutorial</code>; if you ever point it at <code>tutorial-greenfield/</code>, exclude this file too.)</p></div>
 <p>Why measure retrieval on its own, without the model? Because in RAG the model can only be as good as the passages it's handed. If the right section isn't in the top 5, no prompt engineering will save the answer. Retrieval evals are also deterministic, take seconds, and cost nothing, so they run on every build (the CI workflow even triggers on changes to <code>tutorial/**</code>, because the corpus is an input). <strong>Answer</strong>-quality evals (is the answer correct, grounded, well cited?) are the next layer: they need the LLM, they're slower and noisier, and they're graded by a rubric, a person, or another model acting as judge. Do the cheap, sharp one first.</p>
@@ -2505,7 +2648,7 @@ aws secretsmanager put-secret-value --secret-id fsp-localstack/anthropic-api-key
 aws ecs update-service --cluster fsp-localstack-cluster --service assistant --force-new-deployment
 infra/scripts/down.sh</code></pre></figure>
 <p>The smoke script checks that the <code>assistant</code> database exists, that the <code>assistant_svc</code> role can log in, that <code>pg_extension</code> contains <code>vector</code>, that the Anthropic secret exists and that the ECS service is ACTIVE.</p>
-<p>Honesty section. LocalStack wasn't running when this Terraform was written, so there has been <strong>no live apply, smoke or destroy with the flag on</strong>. Unverified: <code>CREATE EXTENSION vector</code> on LocalStack's RDS (Postgres 18.7; there is evidence LocalStack installs <code>postgresql-18-pgvector</code>, and <code>TF_VAR_enable_pgvector_extension=false</code> is the fallback); whether the extra CONNECT/CREATE grant is exactly what <code>rds_superuser</code> needs on real RDS (reasoned, not tested); Secrets Manager accepting a whitespace-only value and ECS injecting it; any ECS task actually running (as in <a href="12-containers-ecs.html">Chapter 12</a>, images weren't pushed because Docker's disk was full). Two known limitations: the image ships no corpus, so ingest is skipped with a warning until you mount one (EFS at <code>/corpus</code>) or bake the HTML in; and in LocalStack the tasks get <code>KAFKA_BOOTSTRAP_SERVERS=localhost:19092</code>, which inside a task container points at the task itself, a pre-existing quirk that affects api and notification too.</p>
+<p>Honesty section. On 15 December 2026 this flag was applied live to LocalStack for the first time. <strong>Verified:</strong> a 106-resource apply and destroy; every <code>smoke.sh</code> check, including the <code>assistant</code> database, its <code>assistant_svc</code> login and the <code>vector</code> extension (pgvector 1.0.0); the placeholder Anthropic secret; and the real jar, run on the host, against that database. It applied its migration, indexed 973 chunks from Course 1 in about 21 seconds, picked up a sign-up event from Kafka, and answered activity search and <code>/ask</code> in retrieval-only mode. <strong>Not verified:</strong> any ECS task actually running (the apply used <code>ecs_desired_count = 0</code> because Docker's disk was nearly full, as in <a href="12-containers-ecs.html">Chapter 12</a>), so ECS injecting the secret is untested too; live Claude answers; and whether the extra CONNECT/CREATE grant is exactly what <code>rds_superuser</code> needs on real RDS. Two known limitations: the image ships no corpus, so ingest is skipped with a warning until you mount one (EFS at <code>/corpus</code>) or bake the HTML in; and in LocalStack the tasks get <code>KAFKA_BOOTSTRAP_SERVERS=localhost:19092</code>, which inside a task container points at the task itself, a pre-existing quirk that affects api and notification too.</p>
 </li>
 </ol>
 
@@ -2615,6 +2758,7 @@ DROP TABLE bench;</code></pre>
 
 <h2 id="recap">Recap</h2>
 <p>You built a third Spring Boot service from <code>start.spring.io</code> and it's a real one: pgvector in the compose Postgres, a Flyway schema with a vector column, an HNSW index and a generated tsvector; an idempotent ingest pipeline that re-embeds only what changed; local ONNX embeddings behind a Strategy; one hand-written hybrid SQL query that fuses vector and keyword rankings with RRF, with <code>ef_search</code> scoped to a transaction; Claude behind an Adapter with adaptive thinking, explicit effort, streaming, server-side fallback, a refusal check before reading content, and prompt caching, falling back to retrieval-only without credentials; SSE to a React page that renders citations as links and never as HTML; a second Kafka consumer group with two-level idempotency; and Terraform that adds all of it behind one flag without changing a single byte of the default plan.</p>
+<p>You built the deterministic core test-first. A worked example exposed an off-by-one in the RRF scores, canned replies from a fake server forced the refusal and truncation handling into the adapter, and one mock proved that an empty search never costs a model call. For quality, where there's no single right answer to assert, the eval played the same part: red is a missed question, green is a better score. The failures you saw are real output from rebuilding those pieces step by step in a scratch copy.</p>
 <p>The bigger lesson is the testing: unit tests for every pure piece, a fake HTTP server for the third-party API's wire format, slices for HTTP, Testcontainers wherever the real database, broker or model is the question, a retrieval eval with a gate for "is it actually good", and one opt-in live test kept out of the default build. That's how you ship an AI feature with the same confidence as a CRUD endpoint.</p>
 <div class="tiles">
   <div class="tile"><b>1</b><span>hybrid SQL query per question</span></div>

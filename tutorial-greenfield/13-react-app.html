@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chapter 13: The React app from zero · Full Stack Greenfield</title>
-<meta name="claude:search" content="Build the React 19 frontend from npm create vite: Chakra UI 3, react-router 8, an auth context with JWT in localStorage, login and signup, customer cards and drawers, profile image upload. Every piece gets a Vitest + Testing Library + MSW test written right next to it.">
+<meta name="claude:search" content="Build the React 19 frontend from npm create vite: Chakra UI 3, react-router 8, an auth context with JWT in localStorage, login and signup, customer cards and drawers, profile image upload. Vitest + Testing Library + MSW tests grow with the code, and three pieces (the API client, the route guard, the form rules) are built test-first with TDD: red, green, refactor.">
 <link rel="stylesheet" href="assets/course.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
     <p class="part-label">Part C · Frontends</p>
     <p class="kicker">Chapter 13</p>
     <h1>A React app that talks to our API, tested one piece at a time</h1>
-    <p class="lede">We go from an empty folder to a working customer dashboard: log in, sign up, list, create, update, delete, upload a profile picture. Every component gets its test the moment it exists, and you'll know exactly what kind of test each one is.</p>
+    <p class="lede">We go from an empty folder to a working customer dashboard: log in, sign up, list, create, update, delete, upload a profile picture. Three pieces are built test-first, every other one gets its test the moment it exists, and you'll know exactly what kind of test each one is.</p>
     <div class="meta"><span>~2 h</span><span>Vite 8.4</span><span>React 19.3</span><span>Chakra UI 3.38</span><span>react-router 8.5</span><span>Vitest 5.1 + MSW 3</span></div>
   </div>
   <figure>
@@ -191,6 +191,7 @@
 <li>Providers: Chakra UI 3 with a toaster, an auth context, a router.</li>
 <li>Pages: login, signup, dashboard home, customers (cards, create/update drawers, delete dialog, profile picture upload).</li>
 <li>A test harness (Vitest + Testing Library + MSW) and a test next to every piece.</li>
+<li>Three TDD walkthroughs, Red / Green / Refactor: the <a href="#api-client">API client</a>, the <a href="#protected-routes">route guard</a> and the <a href="#form-rules-tdd">form's validation rules</a>. For the rest I show the component first and its test right after, because that's easier to read on a page. You're welcome to flip the order.</li>
 <li><code>npm run test:run</code> green: <b>7 files, 41 tests</b>. The app running against the real API.</li>
 </ul>
 
@@ -666,9 +667,142 @@ export * from '@testing-library/react';</code></pre></figure>
 
 <div class="callout senior"><p class="t">Senior's note</p><p>The harness is the most valuable code in a frontend test suite and the least glamorous. When a new teammate writes their first test, it should take one import and one line to render anything in the app. If it takes twenty lines of mocking, they won't write the test. I've watched that exact thing kill test culture on two teams.</p></div>
 
-<h2 id="api-client">Step 4: the API client and its first test</h2>
+<h2 id="api-client">Step 4: the API client, by TDD (Red / Green / Refactor)</h2>
 
 <p>All HTTP lives in one module. Components call functions like <code>getCustomers()</code>; they never build URLs. That gives us one place to change if the API moves, and one place to test the wire format.</p>
+
+<p>We'll build it test-first. The theory is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>; the practice is three moves on repeat. <b>Red</b>: write one small test and watch it fail for the reason you expected. <b>Green</b>: write the least code that passes. <b>Refactor</b>: tidy up while the tests hold still. An HTTP client is a lovely place to start, because you know exactly what should go over the wire before you've written a line.</p>
+
+<h3>The test list</h3>
+<p>Before any code, a list. Not the tests, just the behaviours, in the order I want to drive them:</p>
+<ol>
+<li><code>getCustomers</code> returns the list <em>and</em> sends the Bearer token</li>
+<li><code>saveCustomer</code> posts the body <em>without</em> a token, because signup is public</li>
+<li><code>updateCustomer</code> PUTs to <code>/customers/:id</code></li>
+<li><code>deleteCustomer</code> DELETEs <code>/customers/:id</code></li>
+<li><code>login</code> hands back the JWT from the response header</li>
+<li><code>login</code> rejects with the server's message on a 401</li>
+<li>the picture upload is real multipart</li>
+<li>the picture URL is built for an <code>&lt;img&gt;</code></li>
+</ol>
+<p>The first one is the thinnest slice that forces the module, the base URL and the token into existence. Pick that kind of test first: it makes you build the skeleton.</p>
+
+<h3>Cycle 1: a GET that carries the token</h3>
+<p><b>Red.</b> Create the test file with one test. There is no <code>client.js</code> yet, and that's the point.</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js (for now: one test)</figcaption>
+<pre><code class="language-javascript">import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { server } from '../test/server.js';
+import { API, customers } from '../test/handlers.js';
+import { getCustomers } from './client.js';
+
+describe('client.js (customer API)', () =&gt; {
+    it('getCustomers returns the list and sends the bearer token', async () =&gt; {
+        localStorage.setItem('access_token', 'abc.def.ghi');
+        let authHeader;
+        server.use(
+            http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
+                authHeader = request.headers.get('Authorization');
+                return HttpResponse.json(customers);
+            })
+        );
+
+        const res = await getCustomers();
+
+        expect(res.status).toBe(200);
+        expect(res.data).toHaveLength(2);
+        expect(authHeader).toBe('Bearer abc.def.ghi');
+    });
+});</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (in frontend/react; output trimmed)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/services/client.test.js
+
+ FAIL  src/services/client.test.js [ src/services/client.test.js ]
+Error: Failed to resolve import "./client.js" from "src/services/client.test.js". Does the file exist?
+
+ Test Files  1 failed (1)
+      Tests  no tests</code></pre></figure>
+
+<p>A missing module is red, but it's the cheap kind. It only proves that the file isn't there. I want to see the <em>assertion</em> fail too, because that's the part that will guard us for years. So give it a client that fetches and forgets the token:</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.js (for now)</figcaption>
+<pre><code class="language-javascript">import axios from 'axios';
+
+export const getCustomers = () =&gt;
+    axios.get('http://localhost:8080/api/v1/customers')</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash"> FAIL  src/services/client.test.js &gt; client.js (customer API) &gt; getCustomers returns the list and sends the bearer token
+AssertionError: expected null to be 'Bearer abc.def.ghi' // Object.is equality
+
+- Expected:
+"Bearer abc.def.ghi"
+
++ Received:
+null
+
+ ❯ src/services/client.test.js:22:28
+
+      Tests  1 failed (1)</code></pre></figure>
+
+<p>That's the right failure. The status and the two customers passed (those assertions come earlier), the request reached our fake server, and the only thing missing is the header. If it had said "Network Error" I'd fix the harness before touching the client.</p>
+
+<p><b>Green.</b> Send the header, and read the address from the env while we're there:</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.js (for now)</figcaption>
+<pre><code class="language-javascript">import axios from 'axios';
+
+const API_BASE_URL = () =&gt; import.meta.env.VITE_API_BASE_URL;
+
+export const getCustomers = () =&gt;
+    axios.get(`${API_BASE_URL()}/api/v1/customers`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem("access_token")}` }
+    })</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash"> Test Files  1 passed (1)
+      Tests  1 passed (1)</code></pre></figure>
+
+<p><b>Refactor.</b> Update, delete and upload will need the same header, so I pull it out into <code>getAuthConfig()</code> and run the test again. Still green. You'll see it in the final file below.</p>
+
+<h3>Cycle 2: signup must not send a token</h3>
+<p><b>Red.</b> Number two on the list is a security rule dressed up as a unit of work. Add <code>saveCustomer</code> to the import, and this test:</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js (add)</figcaption>
+<pre><code class="language-javascript">    it('saveCustomer POSTs the body without auth (signup is public)', async () =&gt; {
+        let received, authHeader;
+        server.use(
+            http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
+                received = await request.json();
+                authHeader = request.headers.get('Authorization');
+                return new HttpResponse(null, { status: 201, headers: { Authorization: 'tok' } });
+            })
+        );
+
+        const res = await saveCustomer({ name: 'Jane', email: 'jane@x.com' });
+
+        expect(res.status).toBe(201);
+        expect(res.headers.authorization).toBe('tok');
+        expect(received).toEqual({ name: 'Jane', email: 'jane@x.com' });
+        expect(authHeader).toBeNull();
+    });</code></pre></figure>
+
+<p>First failure: <code>TypeError: saveCustomer is not a function</code>. Fair enough. Now write it the way we all write the second function, by copying the first one:</p>
+
+<figure class="code"><figcaption>frontend/react/src/services/client.js (the copy-paste version)</figcaption>
+<pre><code class="language-javascript">export const saveCustomer = (customer) =&gt;
+    axios.post(`${API_BASE_URL()}/api/v1/customers`, customer, getAuthConfig())</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash"> FAIL  src/services/client.test.js &gt; client.js (customer API) &gt; saveCustomer POSTs the body without auth (signup is public)
+AssertionError: expected 'Bearer null' to be null</code></pre></figure>
+
+<p><code>'Bearer null'</code>. Nobody is logged in during signup, so <code>localStorage</code> returns <code>null</code> and we'd proudly send that word to the backend, which would try to parse it as a JWT. You'd have found this one in a server log. <b>Green</b> is a deletion: drop <code>getAuthConfig()</code> from the call. <b>Refactor:</b> nothing to tidy, and it's fine to say so.</p>
+
+<h3>The rest of the list, and the final files</h3>
+<p>The other six go the same way: add one test, see <code>… is not a function</code>, write the one-liner, see green. I won't make you read that six times. Here's the finished client, which now matches the repo:</p>
 
 <figure class="code"><figcaption>frontend/react/src/services/client.js</figcaption>
 <pre><code class="language-javascript">import axios from 'axios';
@@ -708,17 +842,9 @@ export const uploadCustomerProfilePicture = (id, formData) =&gt;
 export const customerProfilePictureUrl = (id) =&gt;
     `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;</code></pre></figure>
 
-<p>A few decisions worth saying out loud:</p>
-<ul>
-<li><b>The token is attached per call</b> with <code>getAuthConfig()</code>, and only on calls that need it. <code>saveCustomer</code> (signup) and <code>login</code> are public, so they send no header. Many apps use an axios <em>interceptor</em> instead; we'll compare the two in the exercise below.</li>
-<li><b><code>getAuthConfig</code> reads <code>localStorage</code> at call time</b>, not at import time, so a login that happens after the module loaded is picked up. Same for <code>API_BASE_URL()</code>, a function rather than a constant, so tests and builds always see the current env.</li>
-<li><b>No hand-written <code>Content-Type</code> for the upload.</b> Multipart bodies need a boundary string in the header (<code>multipart/form-data; boundary=…</code>). Pass a <code>FormData</code> and axios/the browser generates both. Set it yourself and you lose the boundary, and Spring rejects the upload.</li>
-<li><b><code>customerProfilePictureUrl</code> is just a URL.</b> The backend's <code>GET /profile-image</code> is public (Chapter 10's <code>permitAll</code>), so an <code>&lt;img src&gt;</code> can load it without a header. Uploading needs the token.</li>
-</ul>
+<p>And the tests that drove the other six. The imports at the top replace the ones from cycle 1:</p>
 
-<p>Now the test. Read it once top to bottom before we dissect it:</p>
-
-<figure class="code"><figcaption>frontend/react/src/services/client.test.js</figcaption>
+<figure class="code"><figcaption>frontend/react/src/services/client.test.js (final imports and tests 3 to 8; the first two are above)</figcaption>
 <pre><code class="language-javascript">import { describe, expect, it } from 'vitest';
 import { File as NodeFile } from 'node:buffer';
 import { http, HttpResponse } from 'msw';
@@ -735,40 +861,7 @@ import {
 } from './client.js';
 
 describe('client.js (customer API)', () =&gt; {
-    it('getCustomers returns the list and sends the bearer token', async () =&gt; {
-        localStorage.setItem('access_token', 'abc.def.ghi');
-        let authHeader;
-        server.use(
-            http.get(`${API}/api/v1/customers`, ({ request }) =&gt; {
-                authHeader = request.headers.get('Authorization');
-                return HttpResponse.json(customers);
-            })
-        );
-
-        const res = await getCustomers();
-
-        expect(res.status).toBe(200);
-        expect(res.data).toHaveLength(2);
-        expect(authHeader).toBe('Bearer abc.def.ghi');
-    });
-
-    it('saveCustomer POSTs the body without auth (signup is public)', async () =&gt; {
-        let received, authHeader;
-        server.use(
-            http.post(`${API}/api/v1/customers`, async ({ request }) =&gt; {
-                received = await request.json();
-                authHeader = request.headers.get('Authorization');
-                return new HttpResponse(null, { status: 201, headers: { Authorization: 'tok' } });
-            })
-        );
-
-        const res = await saveCustomer({ name: 'Jane', email: 'jane@x.com' });
-
-        expect(res.status).toBe(201);
-        expect(res.headers.authorization).toBe('tok');
-        expect(received).toEqual({ name: 'Jane', email: 'jane@x.com' });
-        expect(authHeader).toBeNull();
-    });
+    // ...the two tests from cycles 1 and 2
 
     it('updateCustomer PUTs to /customers/:id', async () =&gt; {
         let params, body;
@@ -842,6 +935,14 @@ describe('client.js (customer API)', () =&gt; {
     });
 });</code></pre></figure>
 
+<p>A few decisions worth saying out loud:</p>
+<ul>
+<li><b>The token is attached per call</b> with <code>getAuthConfig()</code>, and only on calls that need it. <code>saveCustomer</code> (signup) and <code>login</code> are public, so they send no header. Many apps use an axios <em>interceptor</em> instead; we'll compare the two in the exercise below.</li>
+<li><b><code>getAuthConfig</code> reads <code>localStorage</code> at call time</b>, not at import time, so a login that happens after the module loaded is picked up. Same for <code>API_BASE_URL()</code>, a function rather than a constant, so tests and builds always see the current env.</li>
+<li><b>No hand-written <code>Content-Type</code> for the upload.</b> Multipart bodies need a boundary string in the header (<code>multipart/form-data; boundary=…</code>). Pass a <code>FormData</code> and axios/the browser generates both. With plain <code>fetch</code>, setting the header yourself loses the boundary and Spring rejects the upload. Axios is kinder: I tried a hand-written <code>multipart/form-data</code> header on a copy and the upload test stayed green, because for <code>FormData</code> in a browser axios clears it and lets the runtime write the real one. So the rule is good hygiene here, and our test proves the outcome (a boundary is there), not who wrote it.</li>
+<li><b><code>customerProfilePictureUrl</code> is just a URL.</b> The backend's <code>GET /profile-image</code> is public (Chapter 10's <code>permitAll</code>), so an <code>&lt;img src&gt;</code> can load it without a header. Uploading needs the token.</li>
+</ul>
+
 <h3>Dissecting it</h3>
 <ul>
 <li><b>Kind of test:</b> an integration test at the HTTP boundary. The real <code>client.js</code> and the real axios run; only the server is fake. A pure unit test would mock axios (<code>vi.mock('axios')</code>) and assert "axios.get was called with X". That proves you called a function, not that the request is right. Here we look at what actually went over the (fake) wire: method, path, headers, body.</li>
@@ -852,7 +953,7 @@ describe('client.js (customer API)', () =&gt; {
 <li><b>The upload test looks odd</b>, with Node's own <code>File</code> and <code>FormData</code>. That's a workaround for a real Vitest 5.1 + jsdom 31 incompatibility: Vitest can't read the bytes of a jsdom <code>Blob</code> when it goes through Node's <code>fetch</code>. In the browser the app is fine. Chapter 14 reproduces the bug and explains it; for now, trust the comment.</li>
 </ul>
 
-<div class="checkpoint"><p class="t">Checkpoint: the first green tests</p><p>Run just this file. You should see 8 tests pass:</p>
+<div class="checkpoint"><p class="t">Checkpoint: the whole list is green</p><p>Run just this file. You should see 8 tests pass:</p>
 <figure class="code"><figcaption>Terminal (in frontend/react)</figcaption>
 <pre><code class="language-bash">$ npx vitest run src/services/client.test.js --reporter=verbose
 
@@ -865,32 +966,20 @@ describe('client.js (customer API)', () =&gt; {
  ✓ src/services/client.test.js &gt; client.js (customer API) &gt; uploadCustomerProfilePicture sends multipart form data 4ms
  ✓ src/services/client.test.js &gt; client.js (customer API) &gt; customerProfilePictureUrl builds the image URL 0ms</code></pre></figure></div>
 
+<div class="callout shortcut"><p class="t">Shortcut: keep the loop under two seconds</p><p>TDD lives or dies on how fast you see red. Leave <code>npx vitest client</code> running in a split: that's watch mode filtered to files whose path contains "client", and it re-runs on every save. Inside watch mode, press <kbd>t</kbd> to filter by test name, <kbd>f</kbd> to re-run only the failures, <kbd>q</kbd> to quit. For one shot, <code>npx vitest run src/services/client.test.js -t "saveCustomer"</code> runs a single test. On my machine that took about a second, nearly all of it starting jsdom.</p></div>
+
 <div class="callout vim"><p class="t">In nvim: neotest with Vitest</p><ul>
 <li>Add the adapter once: a file <code>lua/plugins/vitest.lua</code> returning <code>{ "nvim-neotest/neotest", dependencies = { "marilari88/neotest-vitest" }, opts = { adapters = { ["neotest-vitest"] = {} } } }</code></li>
 <li>In <code>client.test.js</code>, put the cursor inside the upload test and press <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> to run just that one</li>
+<li>Then jump to <code>client.js</code>, edit, and press <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd>: it re-runs the last test from any buffer, which is the TDD loop in one chord</li>
 <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file; <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the output of the test under the cursor</li>
 <li><kbd>g</kbd><kbd>d</kbd> on <code>uploadCustomerProfilePicture</code> jumps into <code>client.js</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
 </ul></div>
 
-<div class="exercise"><p class="t">Interceptor or per-call header?</p><p>Many tutorials attach the token with an axios request interceptor instead of <code>getAuthConfig()</code>. Write <code>src/services/authAxios.js</code> exporting an axios instance <code>api</code> (with <code>baseURL</code> from the env) whose interceptor adds <code>Authorization: Bearer …</code> when a token is stored. Then write two tests: header present when logged in, absent when logged out. Finally, decide: would you switch the app to it?</p>
-<details><summary>Hint</summary><p><code>axios.create({ baseURL })</code> returns an instance; <code>instance.interceptors.request.use(config =&gt; …)</code> runs before every request made through that instance. Put the interceptor on an instance, not on the global <code>axios</code>.</p></details>
+<div class="exercise"><p class="t">Do it test-first: interceptor or per-call header?</p><p>Many tutorials attach the token with an axios request interceptor instead of <code>getAuthConfig()</code>. Build that version with TDD. The goal is <code>src/services/authAxios.js</code>, exporting an axios instance <code>api</code> (with <code>baseURL</code> from the env) that adds <code>Authorization: Bearer …</code> when a token is stored. Test list: (1) header present when logged in, (2) no header when logged out. Write the tests, see red, then code. Finally, decide: would you switch the app to it?</p>
+<details><summary>Hint</summary><p>Start from a bare <code>export const api = axios.create({ baseURL })</code> so your first red is an assertion and not a missing file. Then <code>instance.interceptors.request.use(config =&gt; …)</code> runs before every request made through that instance. Put the interceptor on an instance, not on the global <code>axios</code>.</p></details>
 <details><summary>Solution</summary>
-<pre><code class="language-javascript">// src/services/authAxios.js  (exercise; not in the repo)
-import axios from 'axios';
-
-// One axios instance for calls that need the JWT. The interceptor runs
-// before every request made through `api` - and ONLY through `api`.
-export const api = axios.create({
-    baseURL: import.meta.env.VITE_API_BASE_URL,
-});
-
-api.interceptors.request.use((config) =&gt; {
-    const token = localStorage.getItem('access_token');
-    if (token) {
-        config.headers.Authorization = `Bearer ${token}`;
-    }
-    return config;
-});</code></pre>
+<p>The tests first:</p>
 <pre><code class="language-javascript">// src/services/authAxios.test.js  (exercise; not in the repo)
 import { describe, expect, it } from 'vitest';
 import { http, HttpResponse } from 'msw';
@@ -924,7 +1013,30 @@ describe('api (axios instance with an auth interceptor)', () =&gt; {
         expect(auth).toBeNull();
     });
 });</code></pre>
-<p>I ran it: <code>2 passed</code>. Should you switch? An interceptor removes repetition and is the right call once you have dozens of endpoints. The per-call version is explicit about which calls are public, which is a nice property for a security-sensitive header. The trap to avoid is putting the interceptor on the <em>global</em> <code>axios</code>: then the token rides along to every URL you ever call, including the notification and assistant services (fine) and any third-party API (not fine). Also note that the instance captures <code>axios.defaults</code> when it's created, so the test's <code>adapter = 'fetch'</code> setting still applies because <code>setup.js</code> runs first.</p>
+<p><b>Red</b>, with the bare instance and no interceptor (trimmed):</p>
+<pre><code class="language-bash"> × ... &gt; adds the bearer token when one is stored
+   → expected null to be 'Bearer abc.def.ghi' // Object.is equality
+ ✓ ... &gt; sends no Authorization header when logged out
+
+      Tests  1 failed | 1 passed (2)</code></pre>
+<p>Test 2 passes on arrival, because an instance that never sends a header passes by accident. Don't trust it yet. Write the interceptor without the <code>if</code> and the two swap places: test 1 goes green and test 2 fails with <code>expected 'Bearer null' to be null</code>. Now you've seen both tests fail for a good reason, and the <code>if</code> has earned its line:</p>
+<pre><code class="language-javascript">// src/services/authAxios.js  (exercise; not in the repo)
+import axios from 'axios';
+
+// One axios instance for calls that need the JWT. The interceptor runs
+// before every request made through `api` - and ONLY through `api`.
+export const api = axios.create({
+    baseURL: import.meta.env.VITE_API_BASE_URL,
+});
+
+api.interceptors.request.use((config) =&gt; {
+    const token = localStorage.getItem('access_token');
+    if (token) {
+        config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+});</code></pre>
+<p>Both green: <code>2 passed</code>. Nothing to refactor. So, should you switch? An interceptor removes repetition and is the right call once you have dozens of endpoints. The per-call version is explicit about which calls are public, which is a nice property for a security-sensitive header. The trap to avoid is putting the interceptor on the <em>global</em> <code>axios</code>: then the token rides along to every URL you ever call, including the notification and assistant services (fine) and any third-party API (not fine). Also note that the instance captures <code>axios.defaults</code> when it's created, so the test's <code>adapter = 'fetch'</code> setting still applies because <code>setup.js</code> runs first.</p>
 </details></div>
 
 <h2 id="auth-context">Step 5: the auth context</h2>
@@ -1128,28 +1240,19 @@ describe('AuthContext', () =&gt; {
 
 <div class="callout fact"><p class="t">Fun fact</p><p>React was open-sourced at JSConf US in May 2013, and the first reaction from much of the audience was horror at JSX: "HTML in my JavaScript?" Thirteen years later, here we are, writing it all day and testing it with a library whose motto is to use it like a human would.</p></div>
 
-<h2 id="protected-routes">Step 6: protected routes</h2>
+<h2 id="protected-routes">Step 6: protected routes, by TDD</h2>
 
-<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx</figcaption>
-<pre><code class="language-jsx">import { Navigate } from "react-router";
-import { useAuth } from "../context/AuthContext.jsx";
+<p>A route guard is tiny and it's easy to get subtly wrong, which makes it a great second TDD exercise. The test list:</p>
+<ol>
+<li>An anonymous visitor to <code>/dashboard</code> lands on the login page and never sees the dashboard</li>
+<li>A logged-in customer sees the page</li>
+<li>Someone whose token has expired counts as anonymous</li>
+</ol>
 
-// Before: useEffect + navigate("/") and render "" meanwhile.
-// After: declarative &lt;Navigate&gt;, which redirects during render (no flash, no effect).
-const ProtectedRoute = ({ children }) =&gt; {
-    const { isCustomerAuthenticated } = useAuth();
+<h3>Cycle 1: anonymous visitors bounce</h3>
+<p><b>Red.</b> Here the custom render earns its keep. We mount the guard at <code>/dashboard</code>, add a fake <code>/</code> route with a "Login page" heading as the landing spot, and assert both on the screen and on <code>router.state.location.pathname</code>. The router is real; only the pages are stand-ins.</p>
 
-    if (!isCustomerAuthenticated()) {
-        return &lt;Navigate to="/" replace /&gt;;
-    }
-    return children;
-};
-
-export default ProtectedRoute;</code></pre></figure>
-
-<p>Declarative and tiny. <code>&lt;Navigate replace&gt;</code> redirects <em>during render</em>, so the protected page never flashes on screen. <code>replace</code> swaps the history entry, so the back button doesn't bounce you into the redirect again. The alternative you'll see in older code, <code>useEffect(() =&gt; navigate("/"))</code>, renders the protected content first and redirects a moment later. That flash is a bug and occasionally a data leak.</p>
-
-<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.test.jsx</figcaption>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.test.jsx (for now: one test)</figcaption>
 <pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
 import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
 import { loginAs, makeJwt } from '../../test/jwt.js';
@@ -1172,8 +1275,49 @@ describe('&lt;ProtectedRoute&gt;', () =&gt; {
         expect(screen.queryByText('Secret dashboard')).not.toBeInTheDocument();
         expect(router.state.location.pathname).toBe('/');
     });
+});</code></pre></figure>
 
-    it('redirects when the token is expired', async () =&gt; {
+<p>With no component, Vitest says <code>Failed to resolve import "./ProtectedRoute.jsx"</code>. Give it the laziest component that could exist, <code>const ProtectedRoute = ({ children }) =&gt; children;</code>, and the failure becomes interesting:</p>
+
+<figure class="code"><figcaption>Terminal (output trimmed: attributes and the toaster region removed)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/components/shared/ProtectedRoute.test.jsx
+
+ FAIL  src/components/shared/ProtectedRoute.test.jsx &gt; &lt;ProtectedRoute&gt; &gt; redirects anonymous users to the login page
+TestingLibraryElementError: Unable to find role="heading" and name "Login page"
+
+&lt;body&gt;
+  &lt;div&gt;
+    &lt;h1&gt;
+      Secret dashboard
+    &lt;/h1&gt;
+  &lt;/div&gt;
+&lt;/body&gt;</code></pre></figure>
+
+<p>Read the DOM dump. An anonymous visitor is looking at "Secret dashboard". That's the bug we're here to prevent, printed in the terminal. Right failure.</p>
+
+<p><b>Green.</b> The auth context already knows who's logged in, so ask it:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx (for now)</figcaption>
+<pre><code class="language-jsx">import { Navigate } from "react-router";
+import { useAuth } from "../context/AuthContext.jsx";
+
+const ProtectedRoute = ({ children }) =&gt; {
+    const { customer } = useAuth();
+
+    if (!customer) {
+        return &lt;Navigate to="/" replace /&gt;;
+    }
+    return children;
+};
+
+export default ProtectedRoute;</code></pre></figure>
+
+<p>Green, and it looks finished. Most people would stop and commit here. The list says we have two to go.</p>
+
+<h3>Cycle 2: the expired token finds a hole</h3>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.test.jsx (add the other two tests)</figcaption>
+<pre><code class="language-jsx">    it('redirects when the token is expired', async () =&gt; {
         localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -1 }));
         renderProtected();
         expect(await screen.findByRole('heading', { name: 'Login page' })).toBeInTheDocument();
@@ -1185,12 +1329,40 @@ describe('&lt;ProtectedRoute&gt;', () =&gt; {
 
         expect(await screen.findByRole('heading', { name: 'Secret dashboard' })).toBeInTheDocument();
         expect(router.state.location.pathname).toBe('/dashboard');
-    });
-});</code></pre></figure>
+    });</code></pre></figure>
 
-<p>Here the custom render earns its keep. We mount the guard at <code>/dashboard</code>, add a fake <code>/</code> route with a "Login page" heading as the landing spot, and assert both on the screen and on <code>router.state.location.pathname</code>. The router is real; only the pages are stand-ins.</p>
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash"> ✓ ... &gt; &lt;ProtectedRoute&gt; &gt; redirects anonymous users to the login page 121ms
+ × ... &gt; &lt;ProtectedRoute&gt; &gt; redirects when the token is expired 1018ms
+   → Unable to find role="heading" and name "Login page"
+ ✓ ... &gt; &lt;ProtectedRoute&gt; &gt; renders the children for an authenticated user 20ms
 
-<div class="callout warn"><p class="t">A warning you'll see, and what it means</p><p>Run this file and the expired-token test prints, on stderr: <code>Cannot update a component (`AuthProvider`) while rendering a different component (`ProtectedRoute`)</code>. The test passes, but React is right to complain: <code>isCustomerAuthenticated()</code> calls <code>logOut()</code>, which calls <code>setCustomer</code>, and <code>ProtectedRoute</code> calls it <em>during render</em>. It works because React re-renders, but it's a side effect in render. The clean fix is to make the check pure and clear the expired token in an effect. It's left as it is in the repo; I'm telling you because a passing test with a warning is still a message worth reading.</p></div>
+      Tests  1 failed | 2 passed (3)</code></pre></figure>
+
+<p><b>Red</b>, and a useful one. <code>customer</code> is whoever the token <em>names</em>. <code>customerFromToken</code> decodes it and never looks at <code>exp</code>, so yesterday's token still produces a customer and the guard waves them through to a page where every API call answers 401. The "logged-in customer" test passed on arrival. That's fine: it isn't driving anything, it's there so nobody "fixes" the guard by always redirecting.</p>
+
+<p><b>Green.</b> Ask the question we actually mean. This is the repo's final file:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx</figcaption>
+<pre><code class="language-jsx">import { Navigate } from "react-router";
+import { useAuth } from "../context/AuthContext.jsx";
+
+// Before: useEffect + navigate("/") and render "" meanwhile.
+// After: declarative &lt;Navigate&gt;, which redirects during render (no flash, no effect).
+const ProtectedRoute = ({ children }) =&gt; {
+    const { isCustomerAuthenticated } = useAuth();
+
+    if (!isCustomerAuthenticated()) {
+        return &lt;Navigate to="/" replace /&gt;;
+    }
+    return children;
+};
+
+export default ProtectedRoute;</code></pre></figure>
+
+<p>All three pass. <b>Refactor:</b> nothing left to remove. Declarative and tiny. <code>&lt;Navigate replace&gt;</code> redirects without ever rendering the protected page, so it never flashes on screen. <code>replace</code> swaps the history entry, so the back button doesn't bounce you into the redirect again. The alternative you'll see in older code, <code>useEffect(() =&gt; navigate("/"))</code>, can render the protected content first and redirect a moment later. That flash is a bug and occasionally a data leak.</p>
+
+<div class="callout warn"><p class="t">A warning you'll see, and what it means</p><p>Run this file and the expired-token test prints, on stderr: <code>Cannot update a component (`AuthProvider`) while rendering a different component (`ProtectedRoute`)</code>. The test passes, but React is right to complain: <code>isCustomerAuthenticated()</code> calls <code>logOut()</code>, which calls <code>setCustomer</code>, and <code>ProtectedRoute</code> calls it <em>during render</em>. It works because React re-renders, but it's a side effect in render. The clean fix is to make the check pure and clear the expired token in an effect. It's left as it is in the repo; I'm telling you because a passing test with a warning is still a message worth reading. Chapter 14 turns this exact warning into <a href="14-react-testing-deploy.html#tdd-bugfix">a failing test and fixes it</a>.</p></div>
 
 <h2 id="login">Step 7: shared form fields and the login page</h2>
 
@@ -1780,6 +1952,71 @@ export default Home;</code></pre></figure>
 
 <p>The same form serves two places: the public signup page, and the "Create customer" drawer on the dashboard. The schema is exported so we can unit-test it without rendering.</p>
 
+<h3 id="form-rules-tdd">The validation rules, by TDD (Red / Green / Refactor)</h3>
+
+<p>Start with the rules, not the form. Rules are the best TDD material a frontend has: pure input and output, no DOM, about a millisecond per test. The test list is the spec you'd get from a product owner, and with <code>it.each</code> the list <em>is</em> the test:</p>
+<ol>
+<li>a valid customer is accepted</li>
+<li>name: required, at most 15 characters</li>
+<li>email: looks like an email</li>
+<li>age: 16 to 100</li>
+<li>password: at least 4 characters</li>
+<li>gender: MALE or FEMALE, nothing else</li>
+</ol>
+
+<p><b>Red.</b> The smallest start is an empty schema in <code>CreateCustomerForm.jsx</code> (<code>export const createCustomerSchema = Yup.object({});</code>) and one row in the table:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.test.jsx (for now)</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { createCustomerSchema } from './CreateCustomerForm.jsx';
+
+const valid = { name: 'Jane', email: 'jane@amigoscode.com', age: 25, password: 'secret', gender: 'FEMALE' };
+
+// Part 1: the Yup schema is plain JS - test it directly, no rendering needed.
+describe('createCustomerSchema (Yup)', () =&gt; {
+    it('accepts a valid customer', async () =&gt; {
+        await expect(createCustomerSchema.validate(valid)).resolves.toEqual(valid);
+    });
+
+    it.each([
+        ['name', '', 'Required'],
+    ])('rejects %s=%j with "%s"', async (field, value, message) =&gt; {
+        await expect(
+            createCustomerSchema.validateAt(field, { ...valid, [field]: value })
+        ).rejects.toThrow(message);
+    });
+});</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/components/shared/CreateCustomerForm.test.jsx
+
+ FAIL  ... &gt; createCustomerSchema (Yup) &gt; rejects name="" with "Required"
+Error: The schema does not contain the path: name. (failed at: undefined which is a type: "object")
+
+      Tests  1 failed | 1 passed (2)</code></pre></figure>
+
+<p>An empty schema accepts anything, so "accepts a valid customer" is already green and the <code>name</code> rule is red because there is no <code>name</code>. <b>Green:</b> add <code>name: Yup.string().required('Required')</code>. Two passed.</p>
+
+<p><b>Red again.</b> Add the second row, <code>['name', 'A very very long name', 'Must be 15 characters or less']</code>. This time the path exists, so we get a proper assertion failure:</p>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash"> FAIL  ... &gt; createCustomerSchema (Yup) &gt; rejects name="A very very long name" with "Must be 15 characters or less"
+AssertionError: promise resolved "'A very very long name'" instead of rejecting
+
+      Tests  1 failed | 2 passed (3)</code></pre></figure>
+
+<p>"Resolved instead of rejecting" is Yup saying "looks fine to me". <b>Green:</b> chain <code>.max(15, 'Must be 15 characters or less')</code>. Keep going, one row and one rule at a time, until the table holds the rest:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.test.jsx (the remaining rows of the table)</figcaption>
+<pre><code class="language-jsx">        ['name', 'A very very long name', 'Must be 15 characters or less'],
+        ['email', 'nope', 'Invalid email address'],
+        ['age', 15, 'Must be at least 16 years of age'],
+        ['age', 101, 'Must be less than 100 years of age'],
+        ['password', 'abc', 'Must be 4 characters or more'],
+        ['gender', 'OTHER', 'Invalid gender'],</code></pre></figure>
+
+<p>Eight tests, green, and the form still doesn't exist. <b>Refactor:</b> put each rule on its own line so the schema reads like the list. Now wrap a form around it. The schema at the top of this file is the one you just drove out:</p>
+
 <figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.jsx</figcaption>
 <pre><code class="language-jsx">import { Form, Formik } from 'formik';
 import * as Yup from 'yup';
@@ -1867,7 +2104,9 @@ export default CreateCustomerForm;</code></pre></figure>
 
 <p>Be honest about what these rules are: a courtesy for fast feedback. Our backend's <code>CustomerRegistrationRequest</code> is a plain record with no Bean Validation annotations; the server only rejects duplicates (409, Chapter 5). Anyone can call the API without our form, so a 200-character name sails straight through <code>curl</code>. In a real team I'd add <code>@Size</code>/<code>@Email</code>/<code>@Min</code> to the record so both sides agree; for now the form is the only gate, and the tests below are what keep it shut. On success, the backend returns 201 with a JWT in the <code>Authorization</code> header (signup logs you in), and the form hands that token to <code>onSuccess</code>. What to do with it is the caller's business.</p>
 
-<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.test.jsx</figcaption>
+<p>Now the second half of the test file, for the form itself:</p>
+
+<figure class="code"><figcaption>frontend/react/src/components/shared/CreateCustomerForm.test.jsx (final imports, and part 2; part 1 is the table above)</figcaption>
 <pre><code class="language-jsx">import { describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { renderWithProviders, screen, waitFor } from '../../test/renderWithProviders.jsx';
@@ -1875,28 +2114,7 @@ import { server } from '../../test/server.js';
 import { API } from '../../test/handlers.js';
 import CreateCustomerForm, { createCustomerSchema } from './CreateCustomerForm.jsx';
 
-const valid = { name: 'Jane', email: 'jane@amigoscode.com', age: 25, password: 'secret', gender: 'FEMALE' };
-
-// Part 1: the Yup schema is plain JS - test it directly, no rendering needed.
-describe('createCustomerSchema (Yup)', () =&gt; {
-    it('accepts a valid customer', async () =&gt; {
-        await expect(createCustomerSchema.validate(valid)).resolves.toEqual(valid);
-    });
-
-    it.each([
-        ['name', '', 'Required'],
-        ['name', 'A very very long name', 'Must be 15 characters or less'],
-        ['email', 'nope', 'Invalid email address'],
-        ['age', 15, 'Must be at least 16 years of age'],
-        ['age', 101, 'Must be less than 100 years of age'],
-        ['password', 'abc', 'Must be 4 characters or more'],
-        ['gender', 'OTHER', 'Invalid gender'],
-    ])('rejects %s=%j with "%s"', async (field, value, message) =&gt; {
-        await expect(
-            createCustomerSchema.validateAt(field, { ...valid, [field]: value })
-        ).rejects.toThrow(message);
-    });
-});
+// ...`valid` and part 1, the schema table you just wrote
 
 // Part 2: the form wiring - labels, error messages, submit.
 describe('&lt;CreateCustomerForm&gt;', () =&gt; {
@@ -1958,10 +2176,12 @@ describe('&lt;CreateCustomerForm&gt;', () =&gt; {
 
 <p>Two halves, two kinds of test, on purpose:</p>
 <ul>
-<li><b>Part 1 is a true unit test.</b> The schema is plain JavaScript. <code>it.each</code> turns a table into seven tests, and <code>validateAt(field, values)</code> checks one rule in isolation. The test names come from the table (<code>%s</code>, <code>%j</code>), so a failure reads like "rejects age=15 with Must be at least 16 years of age". Microseconds each.</li>
+<li><b>Part 1 is a true unit test.</b> The schema is plain JavaScript. <code>it.each</code> turns a table into seven tests, and <code>validateAt(field, values)</code> checks one rule in isolation. The test names come from the table (<code>%s</code>, <code>%j</code>), so a failure reads like "rejects age=15 with Must be at least 16 years of age". Around a millisecond each.</li>
 <li><b>Part 2 tests the wiring</b>: are labels connected, do errors appear, does submit post the right JSON and pass the token up? Note <code>user.clear(age)</code> before typing: the age field starts at <code>0</code>, and typing "25" into it would give "025".</li>
 </ul>
 <p>Why <code>findAllByText('Required')</code> with length 4? Name, email, password and gender are empty; age is <code>0</code>, which fails "min 16" with a different message. The test pins that exact behaviour.</p>
+
+<div class="callout senior"><p class="t">Senior's note: where TDD fits in React, and where it doesn't</p><p>Test-first shines when you can state the answer before you write the code: HTTP clients, hooks, validation rules, route guards, reducers, date formatting, and every single bug fix. It's a poor fit for how things <em>look</em>. I don't write a failing test for a 24 px gap or a drawer's animation; I build those with the browser open and hot reload on, and pin the behaviour afterwards. Same for spikes (learning how Chakra's <code>Drawer</code> wants to be composed), though the deal there is that you throw the spike away. And config isn't TDD territory at all: you don't test-drive <code>vite.config.js</code>, you run the build. If a test needs forty lines of set-up before the first assertion, that's the test telling you the component does too much. Listen to it.</p></div>
 
 <p>Now the signup page. It's thin, on purpose: render the form, and on success store the token, tell the context, go to the dashboard.</p>
 
@@ -2015,7 +2235,7 @@ export default Signup;</code></pre></figure>
 <details><summary>Hint</summary><p><code>'a'.repeat(16)</code> is a 16-character string. The message is in the schema.</p></details>
 <details><summary>Solution</summary>
 <pre><code class="language-javascript">['password', 'a'.repeat(16), 'Must be 15 characters or less'],</code></pre>
-<p>Add it to the table and the suite grows to 12 tests in that file. Boundary values (15 passes, 16 fails) are where off-by-one bugs live; if you have time, add an <code>accepts</code> test with exactly 15 characters too.</p>
+<p>This one is a regression test, not TDD: the rule already exists, so the row is green on arrival. To trust it, delete <code>.max(15, …)</code> from the password rule, watch the row go red, and put it back. The suite grows to 12 tests in that file. Boundary values (15 passes, 16 fails) are where off-by-one bugs live; if you have time, add an <code>accepts</code> test with exactly 15 characters too.</p>
 </details></div>
 
 <h2 id="routes-main">Step 10: routes.jsx and main.jsx</h2>
@@ -2767,6 +2987,14 @@ describe('Settings page', () =&gt; {
         expect(router.state.location.pathname).toBe('/');
     });
 });</code></pre>
+<p><b>Red</b>, before <code>Settings.jsx</code> and its route exist (trimmed):</p>
+<pre><code class="language-bash"> × ... &gt; is reachable from the sidebar and shows the signed-in user 1444ms
+   → Unable to find role="heading" and name "Settings"
+ × ... &gt; is protected 1012ms
+   → Unable to find role="heading" and name `/sign in to your account/i`
+
+      Tests  2 failed (2)</code></pre>
+<p>The stderr above it explains both: <code>No route matches URL "/dashboard/settings"</code>. Right failure, right reason. <b>Green</b> takes a page and a route:</p>
 <pre><code class="language-jsx">// src/Settings.jsx  (mission; not in the repo)
 import { Heading, Text } from "@chakra-ui/react";
 import SidebarWithHeader from "./components/shared/SideBar.jsx";
@@ -2787,12 +3015,14 @@ export default Settings;</code></pre>
 import Settings from "./Settings.jsx";
 // ...
     { path: "/dashboard/settings", element: &lt;ProtectedRoute&gt;&lt;Settings /&gt;&lt;/ProtectedRoute&gt; },</code></pre>
-<p>I ran this on a copy of the finished repo: both tests fail before the route exists (the first because the link leads nowhere renderable, the second because there's no protected route to redirect from) and pass after, 2 passed. Why <code>getAllByRole(...)[0]</code>? The mobile drawer can render a second "Main navigation"; taking the first keeps the test robust if it's ever mounted. The real repo doesn't have this page, so revert it if you want your tree to match the final code exactly, or keep it and enjoy being one feature ahead.</p>
+<p>I ran this on a copy of the finished repo: 2 failed before, 2 passed after. Why <code>getAllByRole(...)[0]</code>? The mobile drawer can render a second "Main navigation"; taking the first keeps the test robust if it's ever mounted. The real repo doesn't have this page, so revert it if you want your tree to match the final code exactly, or keep it and enjoy being one feature ahead.</p>
 </details></div>
 
 <h2 id="recap">Recap</h2>
 
 <p>You built a React 19 single-page app from <code>npm create vite</code>: Chakra UI 3 with a toaster, react-router 8 with a shared route table and a declarative <code>ProtectedRoute</code>, an auth context that turns a JWT in <code>localStorage</code> into a logged-in customer, login and signup with Formik and Yup, and a customer dashboard with cards, drawers, a delete confirmation, and profile picture upload to our S3-backed endpoint. Next to every piece is a test: a pure unit test where logic is pure, and integration-ish component tests (real components, real client, real router, fake network) everywhere else. 41 tests, all green.</p>
+
+<p>And you worked in the TDD loop three times. The client's second test caught <code>Bearer null</code>, the guard's third test caught an expired session that looked logged in, and the form's rules were finished before the form existed. In each case the test list did the thinking and the red message told you what to type next.</p>
 
 <div class="tiles">
 <div class="tile"><b>7</b><span>test files</span></div>

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chapter 14: React: testing deeper and shipping · Full Stack Greenfield</title>
-<meta name="claude:search" content="Take the React test harness apart: custom render, the MSW server lifecycle, per-test handler overrides, hook tests, the jsdom 31 Blob gotcha and coverage. Add Playwright tests against a mocked backend, a Dockerfile, the frontend CI workflow, and deploy the build to an S3 website on LocalStack with a Terraform module.">
+<meta name="claude:search" content="Take the React test harness apart: custom render, the MSW server lifecycle, per-test handler overrides, hook tests, the jsdom 31 Blob gotcha and coverage. Use TDD to fix a real bug (a failing test first, then the fix) and to build a small feature from the outside in, starting from a red Playwright spec. Add Playwright tests against a mocked backend, a Dockerfile, the frontend CI workflow, and deploy the build to an S3 website on LocalStack with a Terraform module.">
 <link rel="stylesheet" href="assets/course.css">
 </head>
 <body>
@@ -105,6 +105,7 @@
 <ul>
 <li>Dissect the harness: custom render, MSW lifecycle, overrides, the axios adapter, polyfills, act warnings.</li>
 <li>Hook tests with <code>renderHook</code>.</li>
+<li>TDD, round two: <a href="#tdd-bugfix">fix a real bug</a> starting from a failing test, then build a small page <a href="#outside-in">from the outside in</a>, starting from a red Playwright spec.</li>
 <li>Reproduce the jsdom 31 / Vitest Blob gotcha and fix it two ways.</li>
 <li>Coverage: run it, read it, use it to find the untested page.</li>
 <li>Playwright: config, a mocked backend with route interception, the 4 smoke specs.</li>
@@ -198,7 +199,7 @@ An update to Toaster inside a test was not wrapped in act(...).
 
 stderr | src/components/login/Login.test.jsx &gt; &lt;Login&gt; &gt; renders the form
 An update to Formik inside a test was not wrapped in act(...).</code></pre></figure>
-<p>The first is a real (harmless) smell in the app, covered in Chapter 13: a state update during render. The <code>act</code> warnings mean React saw a state update it wasn't told about. Testing Library wraps <code>render</code> and every <code>user.*</code> call in <code>act</code> for you, but the Chakra toaster is a store that updates React from outside (it's the "call it from anywhere" feature), and Formik's <code>validateOnMount</code> validates asynchronously right after the first render, outside any action. The assertions still wait correctly because they use <code>findBy</code>/<code>waitFor</code>. Treat these as noise you understand, not noise you ignore: a <em>new</em> act warning in a test you just wrote usually means you forgot an <code>await</code>.</p>
+<p>The first is a real smell in the app, covered in Chapter 13: a state update during render. We'll <a href="#tdd-bugfix">fix it test-first</a> in a moment. The <code>act</code> warnings mean React saw a state update it wasn't told about. Testing Library wraps <code>render</code> and every <code>user.*</code> call in <code>act</code> for you, but the Chakra toaster is a store that updates React from outside (it's the "call it from anywhere" feature), and Formik's <code>validateOnMount</code> validates asynchronously right after the first render, outside any action. The assertions still wait correctly because they use <code>findBy</code>/<code>waitFor</code>. Treat these as noise you understand, not noise you ignore: a <em>new</em> act warning in a test you just wrote usually means you forgot an <code>await</code>.</p>
 
 <h2 id="hooks">Testing hooks with renderHook</h2>
 
@@ -244,6 +245,152 @@ describe('AuthContext', () =&gt; {
 </ul>
 
 <div class="callout theory"><p class="t">Theory: fake timers, carefully</p><p>Chapter 19's <code>useNotifications</code> polls every 5 seconds. Testing that with real time would take 5 seconds per tick. <code>vi.useFakeTimers()</code> freezes the clock so you can jump with <code>vi.advanceTimersByTimeAsync(5000)</code>. The trap: fake <em>everything</em> and Testing Library's <code>waitFor</code>, user-event and MSW, which use <code>setTimeout</code> internally, stop working and the test hangs. The repo fakes only what it needs: <code>vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })</code>. That one line will save you an afternoon.</p></div>
+
+<h2 id="tdd-bugfix">TDD a bug fix: Red / Green / Refactor on the expired session</h2>
+
+<p>Chapter 13 used <a href="03-testing-mindset.html#tdd">TDD</a> to build new things. Where I'd never skip it, though, is a bug fix. The rule is short: <b>no fix without a test that fails because of the bug</b>. The test proves you've understood the bug, proves the fix works, and stops the bug coming back in March.</p>
+
+<p>We have a real one lying around, the stderr warning from a moment ago: <code>Cannot update a component (`AuthProvider`) while rendering a different component (`ProtectedRoute`)</code>. <code>ProtectedRoute</code> calls <code>isCustomerAuthenticated()</code> while rendering. If the token has expired, that calls <code>logOut()</code>, which sets state in another component, mid-render. React asks for render functions to be pure, and this one isn't.</p>
+
+<div class="callout warn"><p class="t">This fix isn't in the repo</p><p>The finished repo still has the warning. Do this section on a branch (<code>git switch -c fix/expired-session</code>) and switch back afterwards, or keep it and expect two more tests than the totals this course quotes.</p></div>
+
+<h3>The test list</h3>
+<ol>
+<li>An expired session is sent to login, <em>and React has nothing to complain about</em></li>
+<li>If the token expires while the app is open, the next click logs you out for real: login page, token gone</li>
+</ol>
+<p>The first describes the bug. The second describes what works today and what my fix might break. Always write that one down too.</p>
+
+<h3>Red: turn the warning into a failure</h3>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.expiry.test.jsx (not in the repo)</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it, vi } from 'vitest';
+import { renderWithProviders, screen } from '../../test/renderWithProviders.jsx';
+import { loginAs, makeJwt } from '../../test/jwt.js';
+import { routes } from '../../routes.jsx';
+
+const expireSession = () =&gt;
+    localStorage.setItem('access_token', makeJwt({ expiresInSeconds: -1 }));
+
+describe('an expired session', () =&gt; {
+    it('is sent to login without a state update during render', async () =&gt; {
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() =&gt; {});
+        expireSession();
+
+        renderWithProviders(null, { routes, route: '/dashboard' });
+
+        expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+        const messages = consoleError.mock.calls.map(([message]) =&gt; String(message));
+        consoleError.mockRestore();
+        expect(messages.filter((m) =&gt; m.includes('while rendering a different component'))).toEqual([]);
+    });
+
+    it('is logged out for real when the token expires while the app is open', async () =&gt; {
+        loginAs();
+        const { user, router } = renderWithProviders(null, { routes, route: '/dashboard' });
+
+        expireSession();                                              // an hour passes
+        await user.click(screen.getByRole('link', { name: 'Customers' }));
+
+        expect(await screen.findByRole('heading', { name: /sign in/i })).toBeInTheDocument();
+        expect(router.state.location.pathname).toBe('/');
+        expect(localStorage.getItem('access_token')).toBeNull();
+    });
+});</code></pre></figure>
+
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/components/shared/ProtectedRoute.expiry.test.jsx
+
+ × ... &gt; an expired session &gt; is sent to login without a state update during render
+ ✓ ... &gt; an expired session &gt; is logged out for real when the token expires while the app is open
+
+AssertionError: expected [ Array(1) ] to deeply equal []
+
++   "Cannot update a component (`%s`) while rendering a different component (`%s`). To locate the bad setState() call ...",
+
+      Tests  1 failed | 1 passed (2)</code></pre></figure>
+
+<p>One red for the bug, one green for the behaviour we want to keep. The received value is the warning itself, so we know we've caught the right thing. (React logs a format string, hence the <code>%s</code>.)</p>
+
+<div class="callout warn"><p class="t">Gotcha: the reproduction that passes</p><p>My first instinct was to add this test to <code>ProtectedRoute.test.jsx</code>. I tried it, and it <em>passes</em> there, bug and all. React prints this warning only once per component until the module is reloaded, and the older expired-token test in that file uses it up. Vitest gives each test file fresh modules, so a file of its own makes the failure reliable. If you can't make a bug go red, suspect the reproduction before you decide the bug is gone.</p></div>
+
+<h3>Green, attempt one: the obvious fix</h3>
+<p>The check should be a pure question. So add one to <code>AuthContext.jsx</code>, above <code>AuthProvider</code>, and put <code>hasValidToken</code> in the context value:</p>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx (add; not in the repo)</figcaption>
+<pre><code class="language-jsx">// Pure: reads the token, changes nothing. Safe to call while rendering.
+const hasValidToken = () =&gt; {
+    try {
+        const { exp } = jwtDecode(localStorage.getItem(TOKEN_KEY));
+        return !exp || Date.now() &lt;= exp * 1000;
+    } catch {
+        return false; // no token, or garbage
+    }
+};</code></pre></figure>
+<p>Then call <code>hasValidToken()</code> in <code>ProtectedRoute</code> instead of <code>isCustomerAuthenticated()</code>, and run the tests.</p>
+<p>Nothing. No red, no green, no summary. The run just sits there with a busy CPU, and I killed it after 25 seconds. Think about why before you read on.</p>
+<p>Nobody calls <code>logOut()</code> any more, so <code>customer</code> is still set. The guard says "expired, go to <code>/</code>". The login page says "you have a customer, go to <code>/dashboard</code>". The guard says "expired"… That's an infinite redirect, and it would have frozen a user's tab. Running just test 2 hangs the same way. The fix for a console warning was about to ship a much worse bug, and the tests we wrote <em>before</em> the fix are what stopped it.</p>
+
+<h3>Green, attempt two: clean up after render</h3>
+<p>The clean-up was never wrong, only its timing. Side effects belong in an effect:</p>
+<figure class="code"><figcaption>frontend/react/src/components/shared/ProtectedRoute.jsx (not in the repo)</figcaption>
+<pre><code class="language-jsx">import { useEffect } from "react";
+import { Navigate } from "react-router";
+import { useAuth } from "../context/AuthContext.jsx";
+
+const ProtectedRoute = ({ children }) =&gt; {
+    const { hasValidToken, logOut } = useAuth();
+    const authenticated = hasValidToken();
+
+    // Cleaning up is a side effect: it belongs after render, not in it.
+    useEffect(() =&gt; {
+        if (!authenticated) logOut();
+    }, [authenticated]);
+
+    return authenticated ? children : &lt;Navigate to="/" replace /&gt;;
+};
+
+export default ProtectedRoute;</code></pre></figure>
+<p>Both new tests pass, and so do the ten older ones for the guard and the context.</p>
+
+<h3>Refactor: one definition of "valid"</h3>
+<p>Now <code>AuthContext</code> knows what an expired token is in two places. While green, let <code>isCustomerAuthenticated</code> use the new function:</p>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx (replace isCustomerAuthenticated; not in the repo)</figcaption>
+<pre><code class="language-jsx">    const isCustomerAuthenticated = () =&gt; {
+        if (hasValidToken()) {
+            return true;
+        }
+        if (localStorage.getItem(TOKEN_KEY)) {
+            logOut();
+        }
+        return false;
+    };</code></pre></figure>
+<figure class="code"><figcaption>Terminal (output trimmed; on a copy of the finished repo)</figcaption>
+<pre><code class="language-bash">$ npx vitest run
+
+ Test Files  13 passed (13)
+      Tests  73 passed (73)</code></pre></figure>
+<p>That's the finished repo's 12 files and 71 tests plus our two, and the <code>Cannot update a component</code> line is gone from stderr.</p>
+
+<div class="exercise"><p class="t">Do it test-first: the avatar that won't update</p><p>Chapter 13 warned about another real bug. After you upload a new picture, the avatar URL is the same string as before, so the browser may show the cached old one. The API already returns a <code>profileImageId</code> that changes with every upload. Fix the URL builder with TDD: <code>customerProfilePictureUrl(5, 'img-2')</code> should end in <code>?v=img-2</code>, and calling it without a version must behave as today.</p>
+<details><summary>Hint</summary><p>Half of your test list is already written: <code>client.test.js</code> has a test for the URL without a version. It must stay green the whole time. So you need one new test, and it should fail on the URL and not on a missing function.</p></details>
+<details><summary>Solution</summary>
+<p><b>Red.</b> Add to <code>client.test.js</code>:</p>
+<pre><code class="language-javascript">    it('puts the image version in the URL, so a new picture beats the browser cache', () =&gt; {
+        expect(customerProfilePictureUrl(5, 'img-2')).toBe(`${API}/api/v1/customers/5/profile-image?v=img-2`);
+    });</code></pre>
+<pre><code class="language-bash">Expected: "http://localhost:8080/api/v1/customers/5/profile-image?v=img-2"
+Received: "http://localhost:8080/api/v1/customers/5/profile-image"
+
+      Tests  1 failed | 8 passed (9)</code></pre>
+<p>JavaScript ignored the extra argument, which is exactly today's bug. <b>Green:</b></p>
+<pre><code class="language-javascript">// src/services/client.js  (exercise; not in the repo)
+export const customerProfilePictureUrl = (id, version) =&gt; {
+    const url = `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;
+    return version ? `${url}?v=${version}` : url;
+};</code></pre>
+<p>9 passed. <b>Refactor:</b> nothing to do. What remains is the wiring: <code>CustomerCard</code> and <code>UpdateCustomerForm</code> have to accept <code>profileImageId</code> and pass it on. That's the next item on the list, and it deserves its own red test. The update form is the easier place to start, because its picture is a plain <code>&lt;img alt="Profile picture"&gt;</code> whose <code>src</code> you can assert on.</p>
+</details></div>
+
+<div class="callout senior"><p class="t">Senior's note: where TDD pays here, and where it doesn't</p><p>Hooks and bug fixes: always. Everything else in this chapter: mostly no. You don't test-drive a Dockerfile, a CI workflow or a Playwright config; you write it, run it, and read what it says. The harness itself gets tested by every test that uses it. And I wouldn't chase a coverage number with TDD, since tests written to fill a gap come after the code by definition. What you <em>can</em> do is keep the loop fast: <code>npx vitest ProtectedRoute</code> in watch mode for the inner loop, <code>-t "expired"</code> for one test, and the browser suite only when the inner loop is green.</p></div>
 
 <h2 id="blob-gotcha">The jsdom 31 / Vitest Blob gotcha, reproduced</h2>
 
@@ -721,6 +868,110 @@ test('a logged-in user creates a customer from the drawer', async ({ page }) =&g
 
 <h3>Mocked e2e vs the real full-stack e2e (Chapter 20)</h3>
 <p>Mocked Playwright answers "does the app work in a browser, given the API behaves like this?". It can't answer "does the API behave like this?". If the backend renames a field, the mocked suite stays green and production breaks. Two things close that gap later: the shared contract fixture in Chapter 19 (both the React tests and the notification service agree on one JSON file), and the full-stack runs in Chapter 20, where Testcontainers boots Postgres and Kafka, the real API and notification service start, and Playwright for Java and Selenium drive the real UI through the whole event chain. Those take minutes, so there are eight of them, not eighty. The mocked suite runs on every PR in seconds.</p>
+
+<h2 id="outside-in">TDD from the outside in: a red Playwright spec first</h2>
+
+<p>So far our red tests started at the smallest piece. You can also start at the other end: write the journey as a user would see it, watch it fail in a real browser, and let that failure tell you which small pieces you need. That's <em>outside-in</em> TDD, or the double loop. The outer loop is one slow browser test that stays red for a while. The inner loop is the fast Vitest cycle you already know, run as many times as it takes.</p>
+
+<p>Our app has a good candidate. Type a wrong address, or click a link to a page nobody built, and you get react-router's default "Unexpected Application Error!" screen. We want a friendly page with a way back. Like the bug fix, this isn't in the repo, so use a branch.</p>
+
+<ol class="steps">
+<li><h4>Outer red: the journey</h4>
+<figure class="code"><figcaption>frontend/react/e2e/not-found.spec.js (not in the repo)</figcaption>
+<pre><code class="language-javascript">import { expect, test } from '@playwright/test';
+import { mockBackend } from './support/mockBackend.js';
+
+test('a mistyped address offers a way back', async ({ page }) =&gt; {
+    await mockBackend(page);
+    await page.goto('/dashbord');
+
+    await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+    await page.getByRole('link', { name: 'Back to the start' }).click();
+    await expect(page.getByRole('heading', { name: 'Sign in to your account' })).toBeVisible();
+});</code></pre></figure>
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash">$ npx playwright test not-found
+
+  ✘  1 [chromium] › e2e/not-found.spec.js:4:1 › a mistyped address offers a way back (5.6s)
+
+    Error: expect(locator).toBeVisible() failed
+    Locator: getByRole('heading', { name: 'Page not found' })
+    Expected: visible
+    Timeout: 5000ms
+    Error: element(s) not found
+
+  1 failed</code></pre></figure>
+<p>The dev server's log says why: <code>No route matches URL "/dashbord"</code>. Right reason. Notice the price, though: more than five seconds to be told "no", because Playwright keeps retrying until its timeout. You don't want to iterate at that speed. So leave it red and go inside.</p></li>
+
+<li><h4>Inner red: the component</h4>
+<p>What does the journey need? A component that names the bad address and links home.</p>
+<figure class="code"><figcaption>frontend/react/src/NotFound.test.jsx (not in the repo)</figcaption>
+<pre><code class="language-jsx">import { describe, expect, it } from 'vitest';
+import { renderWithProviders, screen } from './test/renderWithProviders.jsx';
+import NotFound from './NotFound.jsx';
+
+describe('&lt;NotFound&gt;', () =&gt; {
+    it('names the address that failed and links back to the start', async () =&gt; {
+        renderWithProviders(&lt;NotFound /&gt;, { route: '/dashbord' });
+
+        expect(screen.getByRole('heading', { name: 'Page not found' })).toBeInTheDocument();
+        expect(screen.getByText(/\/dashbord/)).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: 'Back to the start' })).toHaveAttribute('href', '/');
+    });
+});</code></pre></figure>
+<p>First red: <code>Failed to resolve import "./NotFound.jsx"</code>. With a component that renders only the heading, the first assertion passes and the next one speaks up:</p>
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash">$ npx vitest run src/NotFound.test.jsx
+
+ × names the address that failed and links back to the start
+TestingLibraryElementError: Unable to find an element with the text: /\/dashbord/. ...
+
+      Tests  1 failed (1)</code></pre></figure></li>
+
+<li><h4>Inner green</h4>
+<figure class="code"><figcaption>frontend/react/src/NotFound.jsx (not in the repo)</figcaption>
+<pre><code class="language-jsx">import { Heading, Link, Stack, Text } from "@chakra-ui/react";
+import { Link as RouterLink, useLocation } from "react-router";
+
+const NotFound = () =&gt; {
+    const { pathname } = useLocation();
+    return (
+        &lt;Stack p={8} gap={4}&gt;
+            &lt;Heading as="h1"&gt;Page not found&lt;/Heading&gt;
+            &lt;Text&gt;There is nothing at {pathname}.&lt;/Text&gt;
+            &lt;Link asChild color="blue.500"&gt;
+                &lt;RouterLink to="/"&gt;Back to the start&lt;/RouterLink&gt;
+            &lt;/Link&gt;
+        &lt;/Stack&gt;
+    );
+};
+
+export default NotFound;</code></pre></figure>
+<p><code>Tests  1 passed (1)</code>. Done? Run the browser spec again: <b>still red</b>, with the same "element(s) not found". The component works and no user can reach it. This is why the outer test exists. Component tests render what you hand them; only the journey notices that nobody plugged it in.</p></li>
+
+<li><h4>Outer green</h4>
+<figure class="code"><figcaption>frontend/react/src/routes.jsx (add; not in the repo)</figcaption>
+<pre><code class="language-jsx">import NotFound from "./NotFound.jsx";
+// ... as the last route:
+    { path: "*", element: &lt;NotFound /&gt; },</code></pre></figure>
+<figure class="code"><figcaption>Terminal (output trimmed)</figcaption>
+<pre><code class="language-bash">$ npm run e2e
+
+  ✓  1 [chromium] › e2e/not-found.spec.js:4:1 › a mistyped address offers a way back (1.6s)
+  ... the four smoke specs
+
+  5 passed (4.8s)</code></pre></figure>
+<p>And the Vitest suite on the same copy of the finished repo: 72 passed, the usual 71 plus this one.</p></li>
+
+<li><h4>Refactor, and ask what to keep</h4>
+<p>The code is fine as it is. The tests deserve a look, because they overlap: both check the heading and the link. On a real team I'd keep the component test and fold the browser check into an existing journey, or drop it. An outer test earns its keep while you build; afterwards it has to justify its seconds like everyone else.</p></li>
+</ol>
+
+<div class="callout vim"><p class="t">In nvim: two loops, two terminals</p><ul>
+<li>Inner loop: <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> on the component test, then <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> from <code>NotFound.jsx</code> after every edit</li>
+<li>Outer loop: <kbd>Ctrl</kbd>+<kbd>/</kbd> and <code>npx playwright test not-found</code>, only when the inner loop is green</li>
+<li>Keep <code>npm run dev</code> running in a split: Playwright reuses it, and the outer loop gets seconds faster</li>
+</ul></div>
 
 <h2 id="docker">The Dockerfile</h2>
 
@@ -1207,7 +1458,7 @@ describe('&lt;UpdateCustomerForm&gt; picture upload', () =&gt; {
 
 <h2 id="recap">Recap</h2>
 
-<p>The harness has no magic left in it: a custom render that mirrors <code>main.jsx</code>, an MSW interceptor with per-test overrides and a loud unhandled-request guard, polyfills for Chakra's browser APIs, and a fetch adapter that keeps jsdom's CORS out of tests that aren't about CORS. You know how to test hooks with <code>renderHook</code>, why fake timers must be partial, and how to route around the jsdom 31 Blob bug in two ways. Coverage found an untested page in ten seconds and told you nothing about assertions. Playwright runs four journeys in real Chromium against an in-memory backend that has to speak real CORS. CI builds, tests with coverage and runs the browser suite on every PR. And the app now lives as static files in an S3 website created by a small Terraform module, built with the ALB's address baked in.</p>
+<p>The harness has no magic left in it: a custom render that mirrors <code>main.jsx</code>, an MSW interceptor with per-test overrides and a loud unhandled-request guard, polyfills for Chakra's browser APIs, and a fetch adapter that keeps jsdom's CORS out of tests that aren't about CORS. You fixed a real bug starting from a failing test, and watched that test stop a "fix" that would have looped forever. You built a page from the outside in, with a red browser spec waiting while the fast inner loop did the work. You know how to test hooks with <code>renderHook</code>, why fake timers must be partial, and how to route around the jsdom 31 Blob bug in two ways. Coverage found an untested page in ten seconds and told you nothing about assertions. Playwright runs four journeys in real Chromium against an in-memory backend that has to speak real CORS. CI builds, tests with coverage and runs the browser suite on every PR. And the app now lives as static files in an S3 website created by a small Terraform module, built with the ALB's address baked in.</p>
 
 <div class="tiles">
 <div class="tile"><b>71</b><span>Vitest tests (final repo)</span></div>

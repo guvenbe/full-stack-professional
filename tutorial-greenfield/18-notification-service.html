@@ -14,7 +14,7 @@
     <p class="kicker">Chapter 18</p>
     <h1>A second service that handles every event once, even when it arrives twice</h1>
     <p class="lede">We start a brand-new Spring Boot service from an empty folder. It listens to <code>customer.events</code>, turns each event into a notification exactly once, parks broken messages instead of choking on them, and lets the frontends read the result with the tokens they already have.</p>
-    <div class="meta"><span>~80 min</span><span>Spring Boot 4.2</span><span>Spring Kafka 4.2</span><span>OAuth2 resource server</span><span>Testcontainers</span><span>Terraform db-bootstrap</span></div>
+    <div class="meta"><span>~80 min</span><span>Spring Boot 4.2</span><span>Spring Kafka 4.2</span><span>OAuth2 resource server</span><span>TDD</span><span>Testcontainers</span><span>Terraform db-bootstrap</span></div>
   </div>
   <figure>
     <svg viewBox="0 0 520 320" role="img" aria-label="Kafka delivers the same event twice to the notification service. The first copy inserts a row into processed_event and a notification in one transaction. The second copy finds the event id already in processed_event and is skipped. A broken message goes to the dead letter topic.">
@@ -107,10 +107,10 @@
 <ul>
   <li>Scaffold <code>notification-service/</code> from start.spring.io, port 8081, with its own <code>notification</code> database and Flyway.</li>
   <li>The contract (<code>CustomerEvent</code>, <code>CustomerEventType</code>) and the output (<code>NotificationType</code>: <code>WELCOME</code>, <code>PROFILE_UPDATED</code>, <code>GOODBYE</code>).</li>
-  <li>The idempotent consumer: <code>processed_event</code> + <code>notification</code> in one transaction; templates as a Strategy registry; a sender port.</li>
+  <li>The idempotent consumer: <code>processed_event</code> + <code>notification</code> in one transaction; templates as a Strategy registry; a sender port. The service that ties them together is built by <strong>TDD</strong>.</li>
   <li><code>@KafkaListener</code>, <code>ErrorHandlingDeserializer</code>, <code>DefaultErrorHandler</code> with exponential backoff, dead letters to <code>customer.events.DLT</code>.</li>
   <li>A read-only REST API secured as a JWT resource server, with CORS for both frontends.</li>
-  <li>Tests at every level, then <code>notification-service-ci.yml</code>.</li>
+  <li>The rest of the tests, at every level, then <code>notification-service-ci.yml</code>.</li>
   <li>Terraform: <code>db-bootstrap</code> gives each service its own role, database and secret, and a second ECS service.</li>
   <li>Done = <code>mvn -B -ntp verify</code> is green, and a sign-up in the browser produces a WELCOME notification you can fetch with your token.</li>
 </ul>
@@ -453,7 +453,7 @@ public enum NotificationType {
 </li>
 </ol>
 
-<h2 id="inbox">Step 3: the idempotent consumer</h2>
+<h2 id="inbox">Step 3: the idempotent consumer, with TDD (Red / Green / Refactor)</h2>
 <p>At-least-once delivery means the same event can show up twice: the relay crashed after sending but before committing, or this service crashed after processing but before committing its offset. Either way, the second copy has the same <code>eventId</code>. The <strong>Idempotent Consumer</strong> pattern (also called an <strong>Inbox</strong>) makes processing safe to repeat:</p>
 
 <figure class="diagram">
@@ -800,7 +800,89 @@ public class LoggingNotificationSender implements NotificationSender {
 }</code></pre></figure>
 <p>A <strong>port</strong> in hexagonal-architecture terms: the core says what it needs ("send this"), adapters decide how (log, SMTP, SES, SMS). Tests replace it with a mock to simulate "the mail server is down".</p>
 </li>
-<li><h4>NotificationService: the transaction that makes it all work</h4>
+<li><h4 id="tdd-inbox">NotificationService, test-first: the transaction that makes it all work</h4>
+<p>All the parts exist; the service decides the <em>order</em>, and what to do the second time an event arrives. Those are decisions, so the test goes first (method: <a href="03-testing-mindset.html#tdd">Chapter 3</a>). The list:</p>
+<ol>
+  <li>A new event: inbox row first, then the notification, then the send.</li>
+  <li>A duplicate: nothing is stored, nothing is sent.</li>
+  <li>A failed send isn't swallowed, so the transaction can roll back.</li>
+</ol>
+<p><strong>RED.</strong></p>
+<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationServiceTest.java (excerpt: imports left out)</figcaption>
+<pre><code class="language-java">@ExtendWith(MockitoExtension.class)
+class NotificationServiceTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-13T12:00:00Z");
+
+    @Mock private ProcessedEventRepository processedEvents;
+    @Mock private NotificationRepository notifications;
+    @Mock private NotificationFactory factory;
+    @Mock private NotificationSender sender;
+
+    private NotificationService underTest;
+
+    @BeforeEach
+    void setUp() {
+        underTest = new NotificationService(processedEvents, notifications, factory, sender,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    @Test
+    void newEventIsRecordedStoredAndSent() {
+        CustomerEvent event = event(CustomerEventType.CUSTOMER_REGISTERED);
+        Notification notification = mock(Notification.class);
+        given(factory.create(event)).willReturn(notification);
+        given(notifications.save(notification)).willReturn(notification);
+
+        Optional&lt;Notification&gt; result = underTest.handle(event);
+
+        assertThat(result).containsSame(notification);
+        // inbox row first, then the notification, and only then the side effect
+        InOrder inOrder = inOrder(processedEvents, notifications, sender);
+        ArgumentCaptor&lt;ProcessedEvent&gt; inbox = ArgumentCaptor.forClass(ProcessedEvent.class);
+        inOrder.verify(processedEvents).saveAndFlush(inbox.capture());
+        inOrder.verify(notifications).save(notification);
+        inOrder.verify(sender).send(notification);
+
+        assertThat(inbox.getValue().getId()).isEqualTo(event.eventId());
+        assertThat(inbox.getValue().getProcessedAt()).isEqualTo(NOW);
+        assertThat(inbox.getValue().isNew()).isTrue();
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd notification-service &amp;&amp; mvn -B -ntp test -Dtest=NotificationServiceTest</code></pre></figure>
+<p>First the compiler (<code>cannot find symbol … class NotificationService</code>). With the constructor and a <code>handle</code> that returns <code>Optional.empty()</code>:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] NotificationServiceTest.newEventIsRecordedStoredAndSent -- &lt;&lt;&lt; FAILURE!
+Expecting Optional to contain:
+  Mock for Notification, hashCode: 1487465071
+but was empty.</code></pre></figure>
+<p><strong>GREEN.</strong> Four lines:</p>
+<figure class="code"><figcaption>NotificationService.handle (first green)</figcaption>
+<pre><code class="language-java">processedEvents.saveAndFlush(new ProcessedEvent(event.eventId(), event.type(), Instant.now(clock)));
+Notification saved = notifications.save(factory.create(event));
+sender.send(saved);
+return Optional.of(saved);</code></pre></figure>
+<p><strong>RED</strong>, item 2, the reason this chapter exists. The same event, again:</p>
+<figure class="code"><figcaption>NotificationServiceTest.java (add)</figcaption>
+<pre><code class="language-java">@Test
+void duplicateEventIsIgnored() {
+    CustomerEvent event = event(CustomerEventType.CUSTOMER_UPDATED);
+    given(processedEvents.existsById(event.eventId())).willReturn(true);
+
+    Optional&lt;Notification&gt; result = underTest.handle(event);
+
+    assertThat(result).isEmpty();
+    verify(processedEvents, never()).saveAndFlush(any());
+    verifyNoInteractions(notifications, factory, sender);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] NotificationServiceTest.duplicateEventIsIgnored -- &lt;&lt;&lt; ERROR!
+java.lang.NullPointerException
+    at ...NotificationService.handle(NotificationService.java:54)
+[ERROR] Tests run: 2, Failures: 0, Errors: 1, Skipped: 0</code></pre></figure>
+<p>Is a <code>NullPointerException</code> the right red? Never assume; find out. Line 54 is <code>Optional.of(saved)</code>. The service took no notice of the duplicate, marched through all four lines, and tripped because unstubbed mocks return <code>null</code>. So yes: it fails because it <em>processed</em> a duplicate. An ugly message for the right reason.</p>
+<p><strong>GREEN</strong>: ask the inbox first, and leave early. <strong>REFACTOR</strong>: add the logging and the Javadoc, and one line to the <em>first</em> test, right after its mock is created: <code>given(processedEvents.existsById(event.eventId())).willReturn(false);</code>. It only documents the default, but it says out loud that this event is new. (We couldn't write it earlier: until the code asks the question, strict Mockito rejects the line as <code>UnnecessaryStubbing</code>.) Two green, and the service is done:</p>
 <figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationService.java (for now: Chapter 21 adds NotificationMetrics)</figcaption>
 <pre><code class="language-java">package com.amigoscode.notification.notification;
 
@@ -865,6 +947,7 @@ public class NotificationService {
         return Optional.of(saved);
     }
 }</code></pre></figure>
+<div class="callout fact"><p class="t">What if we'd skipped the second test?</p><p>I removed the <code>existsById</code> check and ran only the Kafka integration test for duplicates from Step 6. It <em>passed</em>. The primary key refused the second inbox row, so the data stayed correct. But the log told another story: <code>duplicate key value violates unique constraint "processed_event_pkey"</code>, three failed delivery attempts, and the harmless duplicate shipped off to the dead letter topic. The key is the safety net; the check is what keeps duplicates boring. Only the unit test notices when it's gone.</p></div>
 <p>The order inside <code>handle</code> is the design:</p>
 <ol>
   <li><code>existsById</code> is the cheap fast path for the common duplicate (a redelivery minutes later).</li>
@@ -873,6 +956,7 @@ public class NotificationService {
   <li>Send <em>last</em>. If sending throws, both inserts roll back, and the retry starts clean.</li>
 </ol>
 <p>The honest trade-off: the send happens before COMMIT. If the commit itself failed after a successful send, the retry would send again. So <em>sending</em> is at-least-once, even though <em>recording</em> is exactly-once. A real email provider would get the <code>eventId</code> as an idempotency key, and most providers support exactly that.</p>
+<div class="callout senior"><p class="t">Senior's note: TDD in a consumer</p><p>Test-first suits the decisions: order, duplicates, mapping an event to a message, the paging rules coming up. It doesn't suit the plumbing. Deserializers, error handlers and back-off settings are configuration; I get them working against a real broker and then pin the behaviour with an integration test that took 11 seconds here, far too slow to think with. So keep the fast loop on the unit test: <code>-Dtest='NotificationServiceTest#duplicateEventIsIgnored'</code>, or <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> once and <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> after every change.</p></div>
 <div class="callout vim"><p class="t">In nvim</p><ul>
   <li>On <code>NotificationTemplate</code>, <kbd>g</kbd><kbd>I</kbd> lists its three implementations</li>
   <li><kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on a template class name renames it everywhere, file included (jdtls)</li>
@@ -1102,6 +1186,41 @@ public record KafkaAppProperties(Topic topic, Retry retry) {
 </ol>
 
 <h2 id="rest">Step 5: the REST API and its security</h2>
+<div class="exercise"><p class="t">Do it test-first: clamp the paging</p>
+<p>The first class of this step is <code>NotificationQueryService</code>, and its <code>findAll(page, size)</code> takes numbers straight from a URL. Before you read on, decide what it should pass to the repository for a negative page, size 0 and size 500, write that as one parameterized test, and run it against the naive <code>PageRequest.of(page, size)</code>.</p>
+<details><summary>Hint</summary><p><code>@ParameterizedTest</code> + <code>@CsvSource</code>, a Mockito mock for the repository, and verify the <code>PageRequest</code> it received. <code>PageRequest</code> has a proper <code>equals</code>.</p></details>
+<details><summary>Solution</summary>
+<figure class="code"><figcaption>NotificationQueryServiceTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@ExtendWith(MockitoExtension.class)
+class NotificationQueryServiceTest {
+
+    @Mock
+    private NotificationRepository repository;
+
+    @InjectMocks
+    private NotificationQueryService underTest;
+
+    @ParameterizedTest(name = "page={0}, size={1} -&gt; PageRequest({2}, {3})")
+    @CsvSource({
+            "0,   20,  0, 20",
+            "2,   5,   2, 5",
+            "-1,  20,  0, 20",   // negative page -&gt; first page
+            "0,   0,   0, 1",    // size at least 1
+            "0,   500, 0, 100"   // size capped
+    })
+    void pagingIsSanitised(int page, int size, int expectedPage, int expectedSize) {
+        underTest.findAll(page, size);
+
+        verify(repository).findAllByOrderBySentAtDescIdDesc(PageRequest.of(expectedPage, expectedSize));
+    }</code></pre></figure>
+<figure class="code"><figcaption>Red with the naive code (real, condensed; the whole class)</figcaption>
+<pre><code class="language-bash">IllegalArgumentException: Page index must not be less than zero
+IllegalArgumentException: Page size must not be less than one
+Argument(s) are different! Wanted: ... Page request [number: 0, size 100, sort: UNSORTED]
+                           Actual: ... Page request [number: 0, size 500, sort: UNSORTED]
+[ERROR] Tests run: 6, Failures: 1, Errors: 2, Skipped: 0</code></pre></figure>
+<p>Three bad inputs, three reds: two would have been 500s for a typo in a URL, and the third lets anyone ask for the whole table. Green takes two lines, <code>Math.max(page, 0)</code> and <code>Math.clamp(size, 1, MAX_PAGE_SIZE)</code>, as you'll see in the listing that follows: 6 run, 0 failures. This is the repo's test: five cases, one method, and the <code>name</code> template makes each case readable in the report. A unit test is right here because the logic is plain arithmetic; a database would add nothing.</p></details></div>
+
 <ol class="steps">
 <li><h4>Read side: query service, DTO, controller</h4>
 <figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationQueryService.java</figcaption>
@@ -1312,35 +1431,6 @@ public record JwtProperties(String secret, String macAlgorithm, String issuer) {
 </li>
 </ol>
 
-<div class="exercise"><p class="t">Prove the clamp</p>
-<p>What does <code>NotificationQueryService.findAll(-1, 500)</code> pass to the repository? Write a parameterized test that covers negative pages, size 0 and size 500.</p>
-<details><summary>Hint</summary><p><code>@ParameterizedTest</code> + <code>@CsvSource</code>, a Mockito mock for the repository, and verify the <code>PageRequest</code> it received. <code>PageRequest</code> has a proper <code>equals</code>.</p></details>
-<details><summary>Solution</summary>
-<figure class="code"><figcaption>NotificationQueryServiceTest.java (excerpt)</figcaption>
-<pre><code class="language-java">@ExtendWith(MockitoExtension.class)
-class NotificationQueryServiceTest {
-
-    @Mock
-    private NotificationRepository repository;
-
-    @InjectMocks
-    private NotificationQueryService underTest;
-
-    @ParameterizedTest(name = "page={0}, size={1} -&gt; PageRequest({2}, {3})")
-    @CsvSource({
-            "0,   20,  0, 20",
-            "2,   5,   2, 5",
-            "-1,  20,  0, 20",   // negative page -&gt; first page
-            "0,   0,   0, 1",    // size at least 1
-            "0,   500, 0, 100"   // size capped
-    })
-    void pagingIsSanitised(int page, int size, int expectedPage, int expectedSize) {
-        underTest.findAll(page, size);
-
-        verify(repository).findAllByOrderBySentAtDescIdDesc(PageRequest.of(expectedPage, expectedSize));
-    }</code></pre></figure>
-<p><code>PageRequest(0, 100)</code>. This is the repo's test: five cases, one method, and the <code>name</code> template makes each case readable in the report. A unit test is right here because the logic is plain arithmetic; a database would add nothing.</p></details></div>
-
 <h2 id="tests">Step 6: the tests, layer by layer</h2>
 <p>This service has every kind of test from <a href="03-testing-mindset.html">Chapter 3</a>, each in the place where it pays. The map first:</p>
 <div class="scroll"><table class="stack">
@@ -1356,75 +1446,22 @@ class NotificationQueryServiceTest {
 <tr><td><code>TransactionalRollbackIntegrationTest</code></td><td>Integration</td><td>app + Postgres + Kafka</td><td><code>@MockitoBean</code> sender</td><td>rollback then retry; retries exhausted → DLT, nothing persisted</td></tr>
 </tbody></table></div>
 <ol class="steps">
-<li><h4>Unit: NotificationServiceTest</h4>
-<figure class="code"><figcaption>notification-service/src/test/java/com/amigoscode/notification/notification/NotificationServiceTest.java (excerpt, for now: Chapter 21 adds a SimpleMeterRegistry and metric assertions)</figcaption>
-<pre><code class="language-java">@ExtendWith(MockitoExtension.class)
-class NotificationServiceTest {
+<li><h4>Unit: NotificationServiceTest, completed</h4>
+<p>Two of its tests drove the service in <a href="#tdd-inbox">Step 3</a>. The third is about what happens when sending fails:</p>
+<figure class="code"><figcaption>NotificationServiceTest.java (add; for now: Chapter 21 adds a SimpleMeterRegistry and metric assertions)</figcaption>
+<pre><code class="language-java">@Test
+void sendFailureIsNotSwallowedSoTheTransactionRollsBackAndKafkaRetries() {
+    CustomerEvent event = event(CustomerEventType.CUSTOMER_DELETED);
+    Notification notification = mock(Notification.class);
+    given(factory.create(event)).willReturn(notification);
+    given(notifications.save(notification)).willReturn(notification);
+    willThrow(new IllegalStateException("SMTP down")).given(sender).send(notification);
 
-    private static final Instant NOW = Instant.parse("2026-12-13T12:00:00Z");
-
-    @Mock private ProcessedEventRepository processedEvents;
-    @Mock private NotificationRepository notifications;
-    @Mock private NotificationFactory factory;
-    @Mock private NotificationSender sender;
-
-    private NotificationService underTest;
-
-    @BeforeEach
-    void setUp() {
-        underTest = new NotificationService(processedEvents, notifications, factory, sender,
-                Clock.fixed(NOW, ZoneOffset.UTC));
-    }
-
-    @Test
-    void newEventIsRecordedStoredAndSent() {
-        CustomerEvent event = event(CustomerEventType.CUSTOMER_REGISTERED);
-        Notification notification = mock(Notification.class);
-        given(processedEvents.existsById(event.eventId())).willReturn(false);
-        given(factory.create(event)).willReturn(notification);
-        given(notifications.save(notification)).willReturn(notification);
-
-        Optional&lt;Notification&gt; result = underTest.handle(event);
-
-        assertThat(result).containsSame(notification);
-        // inbox row first, then the notification, and only then the side effect
-        InOrder inOrder = inOrder(processedEvents, notifications, sender);
-        ArgumentCaptor&lt;ProcessedEvent&gt; inbox = ArgumentCaptor.forClass(ProcessedEvent.class);
-        inOrder.verify(processedEvents).saveAndFlush(inbox.capture());
-        inOrder.verify(notifications).save(notification);
-        inOrder.verify(sender).send(notification);
-
-        assertThat(inbox.getValue().getId()).isEqualTo(event.eventId());
-        assertThat(inbox.getValue().getProcessedAt()).isEqualTo(NOW);
-        assertThat(inbox.getValue().isNew()).isTrue();
-    }
-
-    @Test
-    void duplicateEventIsIgnored() {
-        CustomerEvent event = event(CustomerEventType.CUSTOMER_UPDATED);
-        given(processedEvents.existsById(event.eventId())).willReturn(true);
-
-        Optional&lt;Notification&gt; result = underTest.handle(event);
-
-        assertThat(result).isEmpty();
-        verify(processedEvents, never()).saveAndFlush(any());
-        verifyNoInteractions(notifications, factory, sender);
-    }
-
-    @Test
-    void sendFailureIsNotSwallowedSoTheTransactionRollsBackAndKafkaRetries() {
-        CustomerEvent event = event(CustomerEventType.CUSTOMER_DELETED);
-        Notification notification = mock(Notification.class);
-        given(factory.create(event)).willReturn(notification);
-        given(notifications.save(notification)).willReturn(notification);
-        willThrow(new IllegalStateException("SMTP down")).given(sender).send(notification);
-
-        assertThatThrownBy(() -&gt; underTest.handle(event))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("SMTP down");
-    }
+    assertThatThrownBy(() -&gt; underTest.handle(event))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("SMTP down");
 }</code></pre></figure>
-<p>BDD-style Mockito (<code>given/willReturn</code>, <code>willThrow</code>) reads like Given/When/Then. <code>InOrder</code> pins the order the whole design depends on. <code>isNew()</code> is asserted because forgetting <code>Persistable</code> would break deduplication silently. And the last test is about what must <em>not</em> happen: if someone wraps <code>send</code> in a <code>try/catch</code> that logs and swallows, the transaction commits, the offset moves on, and the email is lost. A test named "send failure is not swallowed" guards against that well-meant refactor. <code>TestEvents.event(type)</code> is a tiny test data builder in <code>src/test/.../support</code>.</p>
+<p>BDD-style Mockito (<code>given/willReturn</code>, <code>willThrow</code>) reads like Given/When/Then. <code>InOrder</code> pins the order the whole design depends on. <code>isNew()</code> is asserted because forgetting <code>Persistable</code> would break deduplication silently. And the last test is about what must <em>not</em> happen: if someone wraps <code>send</code> in a <code>try/catch</code> that logs and swallows, the transaction commits, the offset moves on, and the email is lost. A test named "send failure is not swallowed" guards against that well-meant refactor. It passes the first time you run it, so prove it can fail: I added exactly that <code>try/catch</code> and got <code>Expecting code to raise a throwable.</code> (3 run, 1 failure). Then take it out again. <code>TestEvents.event(type)</code> is a tiny test data builder in <code>src/test/.../support</code>.</p>
 <p><strong>What it can't prove:</strong> that rollback actually happens. Mocks have no transactions. That's <code>TransactionalRollbackIntegrationTest</code>'s job.</p>
 </li>
 <li><h4>Unit: NotificationFactoryTest</h4>
@@ -2287,6 +2324,7 @@ public class PasswordChangedTemplate implements NotificationTemplate {
 <ul>
   <li>A second Spring Boot service from start.spring.io, with its own database, Flyway schema and a <code>Clock</code> you can pin.</li>
   <li>An <strong>idempotent consumer</strong>: inbox row and notification in one transaction, <code>Persistable</code> so the primary key really dedupes, irreversible side effects last.</li>
+  <li><strong>TDD</strong> for the decisions in it: the order of the steps and the duplicate check each began as a red test, and the primary key stays as the safety net.</li>
   <li><strong>Error handling</strong> that never blocks a partition: <code>ErrorHandlingDeserializer</code> for poison pills, <code>DefaultErrorHandler</code> with exponential backoff for transient failures, <code>customer.events.DLT</code> for everything that can't be fixed by waiting.</li>
   <li>A <strong>resource server</strong> that trusts the backend's HS256 tokens, with a contract test that pins the algorithm.</li>
   <li>Tests at every layer (40 for this chapter's code, 43 in the final repo), and a CI workflow of its own.</li>

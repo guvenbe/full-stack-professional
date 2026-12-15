@@ -13,8 +13,8 @@
     <p class="part-label">Part B · The customer API</p>
     <p class="kicker">Chapter 5</p>
     <h1>The customer API: layers, rules and the tests that pin them down</h1>
-    <p class="lede">We turn the skeleton into a real REST API for customers: create, read, update, delete, with 404s and 409s that mean something. Every rule gets a Mockito unit test, every endpoint a slice test, and the layers get an architecture test so they stay layers.</p>
-    <div class="meta"><span>~90 min</span><span>REST</span><span>records</span><span>Strategy pattern</span><span>Mockito</span><span>MockMvcTester</span><span>ArchUnit</span></div>
+    <p class="lede">We turn the skeleton into a real REST API for customers: create, read, update, delete, with 404s and 409s that mean something. We build it test-first: every rule starts life as a failing Mockito unit test, every endpoint as a failing slice test, and the layers get an architecture test so they stay layers.</p>
+    <div class="meta"><span>~90 min</span><span>REST</span><span>records</span><span>Strategy pattern</span><span>TDD</span><span>Mockito</span><span>MockMvcTester</span><span>ArchUnit</span></div>
   </div>
   <figure>
     <svg viewBox="0 0 520 330" role="img" aria-label="An HTTP request flows into CustomerController, then CustomerService, then the CustomerDao interface, which has three interchangeable implementations: list today, JDBC and JPA in Chapter 6. Errors flow back as 404 and 409 through the exception handler.">
@@ -160,8 +160,8 @@
   <li>Three records: <code>CustomerRegistrationRequest</code>, <code>CustomerUpdateRequest</code>, <code>CustomerDTO</code>, plus <code>CustomerDTOMapper</code>.</li>
   <li><code>CustomerDao</code> (interface) and <code>CustomerListDataAccessService</code>, the first of three strategies.</li>
   <li>Three exceptions and <code>ApiError</code>.</li>
-  <li><code>CustomerService</code> with the rules, and <code>CustomerServiceTest</code> right after it.</li>
-  <li><code>CustomerController</code>, <code>DefaultExceptionHandler</code>, and <code>CustomerControllerTest</code>.</li>
+  <li><code>CustomerService</code> with the rules, built by <strong>TDD</strong>: <code>CustomerServiceTest</code> first, in three red/green/refactor cycles.</li>
+  <li><code>CustomerController</code> and <code>DefaultExceptionHandler</code>, driven from the outside in by <code>CustomerControllerTest</code>: two more cycles.</li>
   <li><code>ArchitectureTest</code> so the layers can't quietly erode.</li>
 </ul>
 <p><strong>Done looks like:</strong> <code>mvn -B -ntp verify</code> runs 23 tests green, and a <code>curl</code> session against the running app shows 200, 404 and 409 where the contract says.</p>
@@ -535,18 +535,76 @@ public record ApiError(
 }</code></pre></figure>
 <p>They're <code>RuntimeException</code>s (unchecked) because no caller in between can do anything useful about them except let them travel up to the web layer. <code>@ResponseStatus</code> declares the intended HTTP status right on the type. Hold that thought: in Step 8 we'll find out that this annotation can be silently overruled. <code>ApiError</code> is the JSON body every error response will share, so clients parse one shape.</p>
 
-<h2 id="service">Step 6: the service, where the rules live</h2>
-<p>This is the class worth reading slowly. Everything interesting about customers is here, and everything else is plumbing around it.</p>
-<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (for now: password hashing in Ch 9, profile images in Ch 10, transactions and audit in Ch 11, outbox events in Ch 17)</figcaption>
+<h2 id="service">Step 6: the service by TDD (Red / Green / Refactor)</h2>
+<p>Everything interesting about customers lives in one class, <code>CustomerService</code>, and everything else is plumbing around it. Rules with clear inputs and outputs are also where test-driven development pays best, so we won't write this class and then test it. We'll write <code>CustomerServiceTest</code>, and let it pull the class into existence. (The why of TDD is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>; here we just do it.)</p>
+<p>The rules, in plain words:</p>
+<ol>
+  <li><strong>Unknown id → 404.</strong> Every method that takes an id loads the customer first and throws <code>ResourceNotFoundException</code> if it's not there. The message format, <code>customer with id [42] not found</code>, will be asserted by tests, so it's exact.</li>
+  <li><strong>Email must be unique → 409.</strong> On registration, and on update but only if the email actually changes. (Otherwise sending your own current email would conflict with yourself.)</li>
+  <li><strong>An update must change something → 400.</strong> Each field is applied only if it's non-null <em>and</em> different. If nothing changed, <code>RequestValidationException("no data changes found")</code>. Notice the check order: name and age first, then email (the expensive check that hits the DAO), then "anything changed?".</li>
+</ol>
+
+<h3>First, a test list</h3>
+<p>Before any code, turn the rules into behaviours, in the order we'll drive them. It's a to-do list on paper, not thirteen tests written up front:</p>
+<ol>
+  <li>Get a customer who doesn't exist: <code>ResourceNotFoundException</code> with the exact message.</li>
+  <li>Get one who does: the matching DTO.</li>
+  <li>Register with a taken email: <code>DuplicateResourceException</code>, and <em>nothing is inserted</em>.</li>
+  <li>Register with a free email: the DAO receives the request's data, with no id.</li>
+  <li>Update only the name: name changes, age and email don't.</li>
+  <li>Update that changes nothing: <code>RequestValidationException</code>, and nothing is saved.</li>
+  <li>The rest: update age, email, all three; email taken by someone else; delete, known and unknown; list all.</li>
+</ol>
+<p>The only collaborator that does I/O is the DAO, and a Mockito <strong>mock</strong> stands in for it: an object that implements <code>CustomerDao</code>, returns what we tell it to, and remembers how it was called. We'll dissect the Mockito syntax right after the cycles.</p>
+
+<h3 id="tdd-cycle-1">Cycle 1: who is customer 10?</h3>
+<p><strong>RED.</strong> The first item on the list, as a test. Neither <code>CustomerService</code> nor its constructor exists. We're designing both by writing down how we'd like to use them:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (first test)</figcaption>
 <pre><code class="language-java">package com.amigoscode.customer;
 
-import com.amigoscode.exception.DuplicateResourceException;
-import com.amigoscode.exception.RequestValidationException;
 import com.amigoscode.exception.ResourceNotFoundException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class CustomerServiceTest {
+
+    @Mock
+    private CustomerDao customerDao;
+
+    @Test
+    void willThrowWhenGetCustomerReturnEmptyOptional() {
+        // Given
+        CustomerService underTest = new CustomerService(customerDao, new CustomerDTOMapper());
+        int id = 10;
+
+        when(customerDao.selectCustomerById(id)).thenReturn(Optional.empty());
+
+        // When
+        // Then
+        assertThatThrownBy(() -&gt; underTest.getCustomer(id)).isInstanceOf(ResourceNotFoundException.class).hasMessage("customer with id [%s] not found".formatted(id));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest=CustomerServiceTest</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] COMPILATION ERROR :
+[ERROR] .../CustomerServiceTest.java:[23,9] cannot find symbol
+  symbol:   class CustomerService
+  location: class com.amigoscode.customer.CustomerServiceTest</code></pre></figure>
+<p>In Java, "doesn't compile" counts as red: the missing type is the first thing the test asks for. But it only proves a name is missing, not that the <em>assertion</em> can fail. So give the compiler the smallest thing it accepts, and run again:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (just enough to compile)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
-
-import java.util.List;
 
 @Service
 public class CustomerService {
@@ -560,92 +618,270 @@ public class CustomerService {
         this.customerDTOMapper = customerDTOMapper;
     }
 
-    public List&lt;CustomerDTO&gt; getAllCustomers() {
-        return customerDao.selectAllCustomers()
-                .stream()
-                .map(customerDTOMapper)
-                .toList();
-    }
-
     public CustomerDTO getCustomer(Integer id) {
-        return customerDao.selectCustomerById(id)
-                .map(customerDTOMapper)
-                .orElseThrow(() -&gt; new ResourceNotFoundException(
-                        "customer with id [%s] not found".formatted(id)
-                ));
+        return null;
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenGetCustomerReturnEmptyOptional -- &lt;&lt;&lt; FAILURE!
+java.lang.AssertionError:
+
+Expecting code to raise a throwable.
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>That's the right red: the test ran, reached the assertion, and complained about the exact behaviour we haven't written.</p>
+<p><strong>GREEN.</strong> The least code that passes:</p>
+<figure class="code"><figcaption>CustomerService.getCustomer (green, but clearly unfinished)</figcaption>
+<pre><code class="language-java">public CustomerDTO getCustomer(Integer id) {
+    if (customerDao.selectCustomerById(id).isEmpty()) {
+        throw new ResourceNotFoundException("customer with id [%s] not found".formatted(id));
+    }
+    return null;
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Couldn't we cheat harder and always throw, without asking the DAO? I tried. Mockito's strict mode catches it: <code>willThrowWhenGetCustomerReturnEmptyOptional » UnnecessaryStubbing</code>. The test arranged an answer nobody asked for, so it fails. A nice extra pair of eyes.</p>
+<p>That <code>return null</code> is embarrassing on purpose. It's a hole, and the next item on the list is what forces us to fill it:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java (second test; add the assertThat import)</figcaption>
+<pre><code class="language-java">@Test
+void canGetCustomer() {
+    // Given
+    CustomerService underTest = new CustomerService(customerDao, new CustomerDTOMapper());
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerDTO expected = new CustomerDTOMapper().apply(customer);
+
+    // When
+    CustomerDTO actual = underTest.getCustomer(id);
+
+    // Then
+    assertThat(actual).isEqualTo(expected);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.canGetCustomer -- &lt;&lt;&lt; FAILURE!
+expected: CustomerDTO[id=10, name=Alex, email=alex@gmail.com, gender=MALE, age=19]
+ but was: null
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<figure class="code"><figcaption>CustomerService.getCustomer (green; this now matches the repo)</figcaption>
+<pre><code class="language-java">public CustomerDTO getCustomer(Integer id) {
+    return customerDao.selectCustomerById(id)
+            .map(customerDTOMapper)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(id)
+            ));
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> The production code is already tidy. The <em>test</em> isn't: both methods build the service by hand, and eleven more are coming. Tests are code, so they get refactored too. Move the construction into a field and a <code>@BeforeEach</code>, delete the two local variables, and run again, still 2 green:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java (after the refactor)</figcaption>
+<pre><code class="language-java">@Mock
+private CustomerDao customerDao;
+private CustomerService underTest;
+private final CustomerDTOMapper customerDTOMapper = new CustomerDTOMapper();
+
+@BeforeEach
+void setUp() {
+    underTest = new CustomerService(customerDao, customerDTOMapper);
+}</code></pre></figure>
+
+<h3 id="tdd-cycle-2">Cycle 2: an email can only be taken once</h3>
+<p><strong>RED.</strong> The rule at the heart of the chapter. Add an empty <code>public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {}</code> so it compiles, and write:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void willThrowWhenEmailExistsWhileAddingACustomer() {
+    // Given
+    String email = "alex@gmail.com";
+
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(true);
+
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+
+    // When
+    assertThatThrownBy(() -&gt; underTest.addCustomer(request)).isInstanceOf(DuplicateResourceException.class).hasMessage("email already taken");
+
+    // Then
+    verify(customerDao, never()).insertCustomer(any());
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: one test only</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest='CustomerServiceTest#willThrowWhenEmailExistsWhileAddingACustomer'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenEmailExistsWhileAddingACustomer -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>GREEN.</strong> An <code>if</code> and a <code>throw</code>, three tests pass. But this service now registers nobody, and all its tests are green! That's the test list's job: item 4 is still open. Write it, and watch it fail:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void addCustomer() {
+    // Given
+    String email = "alex@gmail.com";
+
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(false);
+
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+
+    // When
+    underTest.addCustomer(request);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+
+    verify(customerDao).insertCustomer(customerArgumentCaptor.capture());
+
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+
+    assertThat(capturedCustomer.getId()).isNull();
+    assertThat(capturedCustomer.getName()).isEqualTo(request.name());
+    assertThat(capturedCustomer.getEmail()).isEqualTo(request.email());
+    assertThat(capturedCustomer.getAge()).isEqualTo(request.age());
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.addCustomer -- &lt;&lt;&lt; FAILURE!
+Wanted but not invoked:
+customerDao.insertCustomer(
+    &lt;Capturing argument: Customer&gt;
+);
+
+However, there was exactly 1 interaction with this mock:
+customerDao.existsCustomerWithEmail(
+    "alex@gmail.com"
+);
+[ERROR] Tests run: 4, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Read that message like a sentence: you checked the email, and then you didn't insert anybody. Exactly what's missing.</p>
+<figure class="code"><figcaption>CustomerService.addCustomer (green; for now: password hashing in Ch 9, audit in Ch 11, events in Ch 17)</figcaption>
+<pre><code class="language-java">public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
+    String email = customerRegistrationRequest.email();
+
+    // check if email exists
+    if (customerDao.existsCustomerWithEmail(email)) {
+        throw new DuplicateResourceException(
+                "email already taken"
+        );
     }
 
-    public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
-        String email = customerRegistrationRequest.email();
+    // add
+    Customer customer = new Customer(
+            customerRegistrationRequest.name(),
+            customerRegistrationRequest.email(),
+            customerRegistrationRequest.password(), // plain text for now: Chapter 9 hashes it
+            customerRegistrationRequest.age(),
+            customerRegistrationRequest.gender());
 
-        // check if email exists
-        if (customerDao.existsCustomerWithEmail(email)) {
+    customerDao.insertCustomer(customer);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Notice the first test of this cycle keeps working for us: if someone later moves the insert above the check, <code>never()</code> turns red.</p>
+<p><strong>REFACTOR.</strong> Nothing worth doing. Saying "nothing" out loud is a valid third step; skipping the question isn't.</p>
+
+<h3 id="tdd-cycle-3">Cycle 3: an update must change something</h3>
+<p><strong>RED.</strong> Item 5 first, the simplest update there is (with an empty <code>updateCustomer</code> so it compiles):</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void canUpdateOnlyCustomerName() {
+    // Given
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerUpdateRequest updateRequest = new CustomerUpdateRequest("Alexandro", null, null);
+
+    // When
+    underTest.updateCustomer(id, updateRequest);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+
+    verify(customerDao).updateCustomer(customerArgumentCaptor.capture());
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+
+    assertThat(capturedCustomer.getName()).isEqualTo(updateRequest.name());
+    assertThat(capturedCustomer.getAge()).isEqualTo(customer.getAge());
+    assertThat(capturedCustomer.getEmail()).isEqualTo(customer.getEmail());
+}</code></pre></figure>
+<p>It fails with <code>Wanted but not invoked: customerDao.updateCustomer(...)</code>. <strong>GREEN</strong>, the least code:</p>
+<figure class="code"><figcaption>CustomerService.updateCustomer (first green, deliberately naive)</figcaption>
+<pre><code class="language-java">Customer customer = customerDao.selectCustomerById(customerId).orElseThrow();
+customer.setName(updateRequest.name());
+customerDao.updateCustomer(customer);</code></pre></figure>
+<p>Five green. It also happily saves an update that changes nothing, so back to <strong>RED</strong> with item 6:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void willThrowWhenCustomerUpdateHasNoChanges() {
+    // Given
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerUpdateRequest updateRequest = new CustomerUpdateRequest(customer.getName(), customer.getEmail(), customer.getAge());
+
+    // When
+    assertThatThrownBy(() -&gt; underTest.updateCustomer(id, updateRequest)).isInstanceOf(RequestValidationException.class).hasMessage("no data changes found");
+
+    // Then
+    verify(customerDao, never()).updateCustomer(any());
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenCustomerUpdateHasNoChanges -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 6, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>GREEN</strong> needs two ideas: apply a field only if it's present <em>and</em> different, and remember whether anything was applied. That's where the <code>changes</code> flag comes from. Nobody designed it up front; two tests that disagreed forced it. With the flag around the name, all six pass. Age and email repeat the pattern, one test each, and "email taken by someone else" adds the check inside the email branch. Here's where <code>updateCustomer</code> lands:</p>
+<figure class="code"><figcaption>CustomerService.updateCustomer (for now: transactions in Ch 11, outbox events in Ch 17)</figcaption>
+<pre><code class="language-java">public void updateCustomer(Integer customerId,
+                           CustomerUpdateRequest updateRequest) {
+    Customer customer = customerDao.selectCustomerById(customerId)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(customerId)
+            ));
+
+    boolean changes = false;
+
+    if (updateRequest.name() != null &amp;&amp; !updateRequest.name().equals(customer.getName())) {
+        customer.setName(updateRequest.name());
+        changes = true;
+    }
+
+    if (updateRequest.age() != null &amp;&amp; !updateRequest.age().equals(customer.getAge())) {
+        customer.setAge(updateRequest.age());
+        changes = true;
+    }
+
+    if (updateRequest.email() != null &amp;&amp; !updateRequest.email().equals(customer.getEmail())) {
+        if (customerDao.existsCustomerWithEmail(updateRequest.email())) {
             throw new DuplicateResourceException(
                     "email already taken"
             );
         }
-
-        // add
-        Customer customer = new Customer(
-                customerRegistrationRequest.name(),
-                customerRegistrationRequest.email(),
-                customerRegistrationRequest.password(), // plain text for now: Chapter 9 hashes it
-                customerRegistrationRequest.age(),
-                customerRegistrationRequest.gender());
-
-        customerDao.insertCustomer(customer);
+        customer.setEmail(updateRequest.email());
+        changes = true;
     }
 
-    public void deleteCustomerById(Integer customerId) {
-        Customer customer = customerDao.selectCustomerById(customerId)
-                .orElseThrow(() -&gt; new ResourceNotFoundException(
-                        "customer with id [%s] not found".formatted(customerId)
-                ));
-        customerDao.deleteCustomerById(customerId);
+    if (!changes) {
+       throw new RequestValidationException("no data changes found");
     }
 
-    public void updateCustomer(Integer customerId,
-                               CustomerUpdateRequest updateRequest) {
-        Customer customer = customerDao.selectCustomerById(customerId)
-                .orElseThrow(() -&gt; new ResourceNotFoundException(
-                        "customer with id [%s] not found".formatted(customerId)
-                ));
-
-        boolean changes = false;
-
-        if (updateRequest.name() != null &amp;&amp; !updateRequest.name().equals(customer.getName())) {
-            customer.setName(updateRequest.name());
-            changes = true;
-        }
-
-        if (updateRequest.age() != null &amp;&amp; !updateRequest.age().equals(customer.getAge())) {
-            customer.setAge(updateRequest.age());
-            changes = true;
-        }
-
-        if (updateRequest.email() != null &amp;&amp; !updateRequest.email().equals(customer.getEmail())) {
-            if (customerDao.existsCustomerWithEmail(updateRequest.email())) {
-                throw new DuplicateResourceException(
-                        "email already taken"
-                );
-            }
-            customer.setEmail(updateRequest.email());
-            changes = true;
-        }
-
-        if (!changes) {
-           throw new RequestValidationException("no data changes found");
-        }
-
-        customerDao.updateCustomer(customer);
-    }
+    customerDao.updateCustomer(customer);
 }</code></pre></figure>
-<p>The rules, in plain words:</p>
-<ol>
-  <li><strong>Unknown id → 404.</strong> Every method that takes an id loads the customer first and throws <code>ResourceNotFoundException</code> if it's not there. The message format, <code>customer with id [42] not found</code>, is asserted by tests, so keep it exact.</li>
-  <li><strong>Email must be unique → 409.</strong> On registration, and on update but only if the email actually changes. (Otherwise sending your own current email would conflict with yourself.)</li>
-  <li><strong>An update must change something → 400.</strong> Each field is applied only if it's non-null <em>and</em> different. If nothing changed, <code>RequestValidationException("no data changes found")</code>. Notice the check order: name and age first, then email (the expensive check that hits the DAO), then "anything changed?".</li>
-</ol>
+<p>One honest gap: no test in our thirteen updates an <em>unknown</em> id, so nothing drove the <code>ResourceNotFoundException</code> here; I carried it over from the rule. Strict TDD would write that test first. It's the same five lines as cycle 1, and it belongs in your copy.</p>
+<p><strong>REFACTOR.</strong> Now there <em>is</em> something to see: the "find or throw a 404" block appears in <code>getCustomer</code>, here, and soon in delete. A private <code>findOrThrow(id)</code> helper would be a fair refactor, and with the tests green you could do it in a minute without fear. The repo keeps the repetition, so we will too.</p>
+
+<h3>Finish the list</h3>
+<p>Seven tests remain on item 7, each one short lap. When I ran all 13 against the cycle 3 code with only the name branch written, I got <code>Tests run: 13, Failures: 5, Errors: 2</code>: seven reds, one per behaviour still missing: <code>canUpdateOnlyCustomerAge</code>, <code>canUpdateOnlyCustomerEmail</code>, <code>canUpdateAllCustomersProperties</code>, <code>willThrowWhenTryingToUpdateCustomerEmailWhenAlreadyTaken</code>, <code>deleteCustomerById</code>, <code>willThrowDeleteCustomerByIdNotExists</code> and <code>getAllCustomers</code>. They follow the patterns you've just used. The two methods that turn the last of them green:</p>
+<figure class="code"><figcaption>CustomerService.java (the last two methods; imports: java.util.List and the three exceptions)</figcaption>
+<pre><code class="language-java">public List&lt;CustomerDTO&gt; getAllCustomers() {
+    return customerDao.selectAllCustomers()
+            .stream()
+            .map(customerDTOMapper)
+            .toList();
+}
+
+public void deleteCustomerById(Integer customerId) {
+    Customer customer = customerDao.selectCustomerById(customerId)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(customerId)
+            ));
+    customerDao.deleteCustomerById(customerId);
+}</code></pre></figure>
 <p>Why does <code>deleteCustomerById</code> <em>load</em> the customer instead of calling <code>existsCustomerById</code>? Today it doesn't matter. In Chapter 17 the delete publishes a <code>CUSTOMER_DELETED</code> event that carries the customer's name and email, so it needs the full row. The final version looks exactly like this, with one more line. (The <code>customer</code> local is unused for now, and jdtls will politely tell you so.)</p>
 <p><code>@Qualifier("list")</code> on the constructor parameter picks the strategy. Constructor injection, no <code>@Autowired</code> needed: Spring calls the only constructor and fills the parameters. The fields are <code>final</code>, so the service is fully initialised the moment it exists and can't be half-wired.</p>
 
@@ -653,129 +889,8 @@ public class CustomerService {
 
 <div class="callout senior"><p class="t">Senior's note: keep rules out of the controller</p><p>The most common way I've seen layered code rot: someone adds "just a quick check" in a controller because the request object is right there. Six months later the same rule exists in two controllers and a Kafka listener, slightly differently each time. Rules belong in the service, because the service is the one place every entry point (HTTP today, maybe a batch job or a message tomorrow) goes through. The controller's job is translation: HTTP in, method call, HTTP out.</p></div>
 
-<h2 id="service-tests">Unit tests with Mockito: CustomerServiceTest</h2>
-<p>Right after writing the rules, we pin them down. These are <strong>unit tests</strong>: no Spring context, no HTTP, no database. The service is a plain object, and its one collaborator that does I/O, the DAO, is replaced by a Mockito mock. Each test runs in microseconds, so we can afford one per rule and per edge case.</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (for now, excerpt: 5 of 13 tests shown; the other 8 follow the same pattern)</figcaption>
-<pre><code class="language-java">package com.amigoscode.customer;
-
-import com.amigoscode.exception.DuplicateResourceException;
-import com.amigoscode.exception.RequestValidationException;
-import com.amigoscode.exception.ResourceNotFoundException;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
-
-import java.util.Optional;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.*;
-
-@ExtendWith(MockitoExtension.class)
-class CustomerServiceTest {
-
-    @Mock
-    private CustomerDao customerDao;
-    private CustomerService underTest;
-    private final CustomerDTOMapper customerDTOMapper = new CustomerDTOMapper();
-
-    @BeforeEach
-    void setUp() {
-        underTest = new CustomerService(customerDao, customerDTOMapper);
-    }
-
-    @Test
-    void canGetCustomer() {
-        // Given
-        int id = 10;
-        Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
-        when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
-
-        CustomerDTO expected = customerDTOMapper.apply(customer);
-
-        // When
-        CustomerDTO actual = underTest.getCustomer(id);
-
-        // Then
-        assertThat(actual).isEqualTo(expected);
-    }
-
-    @Test
-    void willThrowWhenGetCustomerReturnEmptyOptional() {
-        // Given
-        int id = 10;
-
-        when(customerDao.selectCustomerById(id)).thenReturn(Optional.empty());
-
-        // When
-        // Then
-        assertThatThrownBy(() -&gt; underTest.getCustomer(id)).isInstanceOf(ResourceNotFoundException.class).hasMessage("customer with id [%s] not found".formatted(id));
-    }
-
-    @Test
-    void addCustomer() {
-        // Given
-        String email = "alex@gmail.com";
-
-        when(customerDao.existsCustomerWithEmail(email)).thenReturn(false);
-
-        CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
-
-        // When
-        underTest.addCustomer(request);
-
-        // Then
-        ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
-
-        verify(customerDao).insertCustomer(customerArgumentCaptor.capture());
-
-        Customer capturedCustomer = customerArgumentCaptor.getValue();
-
-        assertThat(capturedCustomer.getId()).isNull();
-        assertThat(capturedCustomer.getName()).isEqualTo(request.name());
-        assertThat(capturedCustomer.getEmail()).isEqualTo(request.email());
-        assertThat(capturedCustomer.getAge()).isEqualTo(request.age());
-    }
-
-    @Test
-    void willThrowWhenEmailExistsWhileAddingACustomer() {
-        // Given
-        String email = "alex@gmail.com";
-
-        when(customerDao.existsCustomerWithEmail(email)).thenReturn(true);
-
-        CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
-
-        // When
-        assertThatThrownBy(() -&gt; underTest.addCustomer(request)).isInstanceOf(DuplicateResourceException.class).hasMessage("email already taken");
-
-        // Then
-        verify(customerDao, never()).insertCustomer(any());
-    }
-
-    @Test
-    void willThrowWhenCustomerUpdateHasNoChanges() {
-        // Given
-        int id = 10;
-        Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
-        when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
-
-        CustomerUpdateRequest updateRequest = new CustomerUpdateRequest(customer.getName(), customer.getEmail(), customer.getAge());
-
-        // When
-        assertThatThrownBy(() -&gt; underTest.updateCustomer(id, updateRequest)).isInstanceOf(RequestValidationException.class).hasMessage("no data changes found");
-
-        // Then
-        verify(customerDao, never()).updateCustomer(any());
-    }
-
-    // getAllCustomers, deleteCustomerById, willThrowDeleteCustomerByIdNotExists,
-    // canUpdateAllCustomersProperties, canUpdateOnlyCustomerName/Email/Age,
-    // willThrowWhenTryingToUpdateCustomerEmailWhenAlreadyTaken ... (same pattern)
-}</code></pre></figure>
+<h2 id="service-tests">Unit tests with Mockito: what you just wrote</h2>
+<p>Those are <strong>unit tests</strong>: no Spring context, no HTTP, no database. The service is a plain object, and the DAO is replaced by a mock. Each test runs in milliseconds, which is why we can afford one per rule and per edge case, and why three cycles didn't feel slow. Now that you've used the tools, let's name them.</p>
 
 <h3>Dissecting the Mockito parts</h3>
 <ul>
@@ -791,6 +906,10 @@ class CustomerServiceTest {
 <div class="callout theory"><p class="t">Why not @InjectMocks?</p><p>Mockito can build the object under test for you: annotate a field <code>@InjectMocks private CustomerService underTest;</code> and it calls a constructor, passing in matching mocks. The repo deliberately doesn't. It writes <code>new CustomerService(customerDao, customerDTOMapper)</code> in <code>@BeforeEach</code>. Three reasons. One: when you add a constructor parameter (and this constructor grows to seven by Chapter 17), the explicit call stops compiling and tells you to update the test; <code>@InjectMocks</code> quietly passes <code>null</code> and you find out from a <code>NullPointerException</code>. Two: we want a <em>real</em> <code>CustomerDTOMapper</code>, not a mock, so the test also proves the mapping. Three: anyone reading the test sees exactly how the object is built. Explicit beats magic in tests.</p></div>
 
 <div class="callout senior"><p class="t">Senior's note: don't mock what you can just use</p><p>Notice that the mapper is real and the DAO is mocked. The rule I use: mock things that do I/O or are slow or non-deterministic (databases, HTTP, clocks, random), use real objects for pure logic. A test where every collaborator is a mock ends up verifying that your code calls methods in a certain order, which breaks on every refactor and proves nothing about behaviour. If a class is hard to test without mocking five things, that's the class telling you it does too much.</p></div>
+
+<h3 id="tdd-fit">Where TDD fits in a Spring app, and how to keep the loop fast</h3>
+<div class="callout senior"><p class="t">Senior's note: TDD where it pays</p><p>I reach for test-first when I can say the expected result before I know the code: service rules, mappers with logic, status codes, parsing, dates, money, and <em>every</em> bug fix (the red test is the bug report). I don't test-drive <code>application.yml</code>, a getter, or bean wiring; there the useful check is "does the context start", after the fact. And when I don't know what the library even does, I write a throwaway spike first, learn, delete it, and then start again with a test. Deleting it is the part people skip.</p><p>With mocks there's a trap too: TDD with five of them drives you towards code that calls five things in the right order. If the next test is painful to arrange, that's design feedback. Listen to it before you reach for a sixth <code>@Mock</code>.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: a fast red/green loop</p><p>TDD dies when the loop takes a minute. Run one test, not the build: <code>-Dtest='CustomerServiceTest#addCustomer'</code>, or several with <code>#addCustomer+canGetCustomer</code>. Add <code>-o</code> (offline) so Maven doesn't check for updates. Most of my laps above took 3 to 7 seconds, nearly all of it Maven; the tests themselves took about one. In nvim it's shorter still: <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs the test under the cursor, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> repeats it after every edit, and <kbd>Space</kbd><kbd>t</kbd><kbd>w</kbd> toggles neotest's watch mode. Maven has no watch mode of its own.</p></div>
 
 <div class="checkpoint"><p class="t">Checkpoint: run the service tests</p><p>Thirteen tests, no Spring, well under a second.</p>
 <figure class="code"><figcaption>Terminal</figcaption>
@@ -822,232 +941,12 @@ void getAllCustomersMapsEveryCustomerToADto() {
   <li>Copy a whole test to adapt it: cursor inside the method, <kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> yanks the paragraph, <kbd>p</kbd> pastes, then <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> on the method name to rename</li>
 </ul></div>
 
-<h2 id="controller">Step 7: the controller</h2>
-<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerController.java (for now: Ch 9 adds the JWT on registration, Ch 10 the two profile-image endpoints)</figcaption>
-<pre><code class="language-java">package com.amigoscode.customer;
+<h2 id="controller">Step 7: the controller, outside-in TDD</h2>
+<p>So far we worked <strong>inside-out</strong>: rules first, no thought of HTTP. For the web layer we turn around and start <strong>outside-in</strong>, from what a client sees. "When customer 99 doesn't exist, I get a 404 with our error JSON." The service behind it is a mock, told what to answer, so we could write this test even if <code>CustomerService</code> were an empty shell. The kind of test is a <strong>slice test</strong>: real Spring MVC, no server, no database. Details after the cycles.</p>
+<p>Test list: 404 with an <code>ApiError</code> body, 409 for a taken email, the list as JSON, the registration body reaching the service intact.</p>
 
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
-
-import java.util.List;
-
-@RestController
-@RequestMapping("api/v1/customers")
-public class CustomerController {
-
-    private final CustomerService customerService;
-
-    public CustomerController(CustomerService customerService) {
-        this.customerService = customerService;
-    }
-
-    @GetMapping
-    public List&lt;CustomerDTO&gt; getCustomers() {
-        return customerService.getAllCustomers();
-    }
-
-    @GetMapping("{customerId}")
-    public CustomerDTO getCustomer(
-            @PathVariable("customerId") Integer customerId) {
-        return customerService.getCustomer(customerId);
-    }
-
-    @PostMapping
-    public ResponseEntity&lt;?&gt; registerCustomer(
-            @RequestBody CustomerRegistrationRequest request) {
-        customerService.addCustomer(request);
-        // for now: an empty 200. Chapter 9 puts a JWT in the Authorization header.
-        return ResponseEntity.ok().build();
-    }
-
-    @DeleteMapping("{customerId}")
-    public void deleteCustomer(
-            @PathVariable("customerId") Integer customerId) {
-        customerService.deleteCustomerById(customerId);
-    }
-
-    @PutMapping("{customerId}")
-    public void updateCustomer(
-            @PathVariable("customerId") Integer customerId,
-            @RequestBody CustomerUpdateRequest updateRequest) {
-        customerService.updateCustomer(customerId, updateRequest);
-    }
-}</code></pre></figure>
-<p>Look how little it does. That's the goal.</p>
-<ul>
-  <li><code>@RequestMapping("api/v1/customers")</code> sets the base path for all methods. The missing leading slash is fine; Spring normalises it. (The repo is consistent about it, so I am too.)</li>
-  <li><code>@PathVariable("customerId")</code> names the path variable explicitly. Spring could infer it from the parameter name, because Boot's parent pom compiles with <code>-parameters</code>, but naming it means a parameter rename can't break the mapping.</li>
-  <li><code>@RequestBody</code> asks Jackson to deserialise the JSON body into the record.</li>
-  <li><code>void</code> methods return 200 with an empty body. <code>ResponseEntity&lt;?&gt;</code> on the POST is there because Chapter 9 will add a header to that response; <code>ResponseEntity</code> is how you control status, headers and body all at once.</li>
-  <li>No try/catch anywhere. When the service throws, the exception travels out of the controller, and the next step catches it in one place.</li>
-</ul>
-
-<h2 id="exception-handler">Step 8: one place for errors, and the catch-all trap</h2>
-<p>A <code>@ControllerAdvice</code> class holds <code>@ExceptionHandler</code> methods that apply to every controller. Here's our handler, the subset of the final one that doesn't need security or optimistic locking yet:</p>
-<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (for now: Ch 9 adds the 401/403 handlers, Ch 11 adds OptimisticLockingFailureException to the 409 handler)</figcaption>
-<pre><code class="language-java">package com.amigoscode.exception;
-
-import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ControllerAdvice;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-
-import java.time.LocalDateTime;
-
-@ControllerAdvice
-public class DefaultExceptionHandler {
-
-    @ExceptionHandler(ResourceNotFoundException.class)
-    public ResponseEntity&lt;ApiError&gt; handleException(ResourceNotFoundException e,
-                                                    HttpServletRequest request) {
-        ApiError apiError = new ApiError(
-                request.getRequestURI(),
-                e.getMessage(),
-                HttpStatus.NOT_FOUND.value(),
-                LocalDateTime.now()
-        );
-
-        return new ResponseEntity&lt;&gt;(apiError, HttpStatus.NOT_FOUND);
-    }
-
-    // for now only duplicates; Chapter 11 adds OptimisticLockingFailureException here
-    @ExceptionHandler({DuplicateResourceException.class})
-    public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
-                                                   HttpServletRequest request) {
-        ApiError apiError = new ApiError(
-                request.getRequestURI(),
-                e.getMessage(),
-                HttpStatus.CONFLICT.value(),
-                LocalDateTime.now()
-        );
-        return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
-    }
-
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity&lt;ApiError&gt; handleException(Exception e,
-                                                    HttpServletRequest request) {
-        ApiError apiError = new ApiError(
-                request.getRequestURI(),
-                e.getMessage(),
-                HttpStatus.INTERNAL_SERVER_ERROR.value(),
-                LocalDateTime.now()
-        );
-
-        return new ResponseEntity&lt;&gt;(apiError, HttpStatus.INTERNAL_SERVER_ERROR);
-    }
-}</code></pre></figure>
-<p>Every handler builds the same <code>ApiError</code>, and the last one is a <strong>catch-all</strong>: any exception nobody else handles becomes a 500 with our JSON shape instead of Boot's default. That sounds like pure good. Now the trap.</p>
-
-<figure class="diagram"><svg viewBox="0 0 760 260" role="img" aria-label="When a controller throws, Spring MVC asks three exception resolvers in order. First ExceptionHandlerExceptionResolver, which looks for a matching ExceptionHandler method in ControllerAdvice classes; with a catch-all for Exception, it always finds one. Second ResponseStatusExceptionResolver, which reads the ResponseStatus annotation. Third DefaultHandlerExceptionResolver, which maps Spring's own exceptions to 400, 404 and 405. With a catch-all present, the second and third are never reached.">
-  <defs>
-    <marker id="g05c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
-    <marker id="g05c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
-  </defs>
-  <rect class="box" x="20" y="100" width="130" height="50" rx="8"/>
-  <text class="lbl" x="85" y="122" text-anchor="middle">exception</text>
-  <text class="sm" x="85" y="139" text-anchor="middle">thrown in controller</text>
-  <rect class="box hl" x="200" y="20" width="250" height="60" rx="8"/>
-  <text class="lbl" x="325" y="44" text-anchor="middle">1. ExceptionHandlerExceptionResolver</text>
-  <text class="sm" x="325" y="63" text-anchor="middle">@ExceptionHandler in @ControllerAdvice</text>
-  <rect class="box" x="200" y="100" width="250" height="60" rx="8"/>
-  <text class="lbl" x="325" y="124" text-anchor="middle">2. ResponseStatusExceptionResolver</text>
-  <text class="sm" x="325" y="143" text-anchor="middle">reads @ResponseStatus on the type</text>
-  <rect class="box" x="200" y="180" width="250" height="60" rx="8"/>
-  <text class="lbl" x="325" y="204" text-anchor="middle">3. DefaultHandlerExceptionResolver</text>
-  <text class="sm" x="325" y="223" text-anchor="middle">Spring's own: 400, 404, 405, 415 ...</text>
-  <path class="ln" d="M150 115L196 55" marker-end="url(#g05c-a)"/>
-  <path class="ln dash" d="M325 80V96" marker-end="url(#g05c-a)"/>
-  <path class="ln dash" d="M325 160V176" marker-end="url(#g05c-a)"/>
-  <rect class="box sky" x="520" y="20" width="220" height="60" rx="8"/>
-  <text class="lbl" x="630" y="44" text-anchor="middle">specific handler matches</text>
-  <text class="sm" x="630" y="63" text-anchor="middle">404 / 409 as intended</text>
-  <rect class="box hl" x="520" y="100" width="220" height="60" rx="8"/>
-  <text class="lbl acc" x="630" y="124" text-anchor="middle">else catch-all (Exception)</text>
-  <text class="sm" x="630" y="143" text-anchor="middle">500, always</text>
-  <path class="ln" d="M450 45H516" marker-end="url(#g05c-a)"/>
-  <path class="ln acc" d="M450 65L516 120" marker-end="url(#g05c-b)"/>
-  <text class="sm" x="600" y="200" text-anchor="middle">with a catch-all, steps 2 and 3</text>
-  <text class="sm" x="600" y="216" text-anchor="middle">are never reached</text>
-</svg><figcaption>Spring MVC asks its exception resolvers in order. A catch-all <code>@ExceptionHandler(Exception.class)</code> wins in step 1, so <code>@ResponseStatus</code> and Spring's built-in 4xx mappings never get a say.</figcaption></figure>
-
-<p>Spring MVC resolves exceptions in a fixed order. Step 1 looks for an <code>@ExceptionHandler</code> that matches the exception type, most specific first. Our catch-all matches <em>everything</em>, so step 1 always succeeds, and the <code>@ResponseStatus</code> annotation on our exception classes (step 2) and Spring's own mapping of framework exceptions to 4xx codes (step 3) are never consulted.</p>
-<p>This bit the repo once already: <code>DuplicateResourceException</code> has <code>@ResponseStatus(CONFLICT)</code>, but registrations with a taken email came back as 500 until someone added the explicit 409 handler you see above, plus an integration test for it. That fixed 409. While writing this chapter I checked what else the catch-all swallows, with a few probe requests in a slice test. Real results, with the handler exactly as above (and as in the final repo):</p>
-<figure class="code"><figcaption>Output (probe requests against the slice; status and message from each ApiError body)</figcaption>
-<pre><code class="language-bash">PUT  /api/v1/customers/1   (service throws "no data changes found")  -&gt; 500
-POST /api/v1/customers     body "{not json"                           -&gt; 500  "JSON parse error: Unexpected character ('n' ..."
-GET  /api/v1/customers/abc                                            -&gt; 500  "Method parameter 'customerId': Failed to convert value ..."
-PATCH /api/v1/customers/1                                             -&gt; 500  "Request method 'PATCH' is not supported"</code></pre></figure>
-<p>All four are client errors: 400, 400, 400 and 405. All four come back as 500. The first one is the intended 400 from our contract (Chapter 1's table lists it as a known gap that returns 500). And remember the exercise from Chapter 4, <code>unknownPathIs404</code>? With this handler in place it turns red: <code>expected: 404 but was: 500</code>. Since Spring Framework 6.1, an unknown path raises a <code>NoResourceFoundException</code>, and our catch-all grabs that too.</p>
-
-<div class="callout warn"><p class="t">Gotcha: a catch-all handler turns 4xx into 5xx</p><p>A 500 tells clients "retry later, it's us". A 400 tells them "fix your request". Getting it backwards means retry loops on requests that can never succeed, and your error-rate dashboards (Chapter 21) blaming the server for typos in client JSON. If you write a catch-all, also write handlers for the 4xx exceptions you know about, and test them. The repo, as it stands, has this gap. The remaining chapters keep the handler as the repo has it so the code matches, but the fix below is strictly an improvement, and nothing later depends on those 500s.</p></div>
-
-<div class="exercise"><p class="t">Give client errors their 4xx back</p><p>Extend <code>DefaultExceptionHandler</code> so that "no data changes found" and malformed JSON and a non-numeric id return 400, and an unknown path or wrong method return the status Spring intended (404, 405). Keep the catch-all for genuine bugs.</p>
-<details><summary>Hint</summary><p>The exception types are <code>RequestValidationException</code>, <code>HttpMessageNotReadableException</code>, <code>MethodArgumentTypeMismatchException</code>, <code>NoResourceFoundException</code> and <code>HttpRequestMethodNotSupportedException</code>. The last two implement Spring's <code>ErrorResponse</code> interface, which already knows its status code.</p></details>
-<details><summary>Solution</summary><pre><code class="language-java">// add to DefaultExceptionHandler (imports: org.springframework.http.converter.HttpMessageNotReadableException,
-// org.springframework.web.ErrorResponse, org.springframework.web.HttpRequestMethodNotSupportedException,
-// org.springframework.web.method.annotation.MethodArgumentTypeMismatchException,
-// org.springframework.web.servlet.resource.NoResourceFoundException)
-
-// 400: the client sent something we can't accept
-@ExceptionHandler({RequestValidationException.class,
-        HttpMessageNotReadableException.class,
-        MethodArgumentTypeMismatchException.class})
-public ResponseEntity&lt;ApiError&gt; handleBadRequest(Exception e,
-                                                 HttpServletRequest request) {
-    ApiError apiError = new ApiError(
-            request.getRequestURI(),
-            e.getMessage(),
-            HttpStatus.BAD_REQUEST.value(),
-            LocalDateTime.now()
-    );
-    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.BAD_REQUEST);
-}
-
-// Spring MVC's own exceptions already know their status (404, 405, ...)
-@ExceptionHandler({NoResourceFoundException.class,
-        HttpRequestMethodNotSupportedException.class})
-public ResponseEntity&lt;ApiError&gt; handleFrameworkError(Exception e,
-                                                     HttpServletRequest request) {
-    int status = ((ErrorResponse) e).getStatusCode().value();
-    ApiError apiError = new ApiError(
-            request.getRequestURI(),
-            e.getMessage(),
-            status,
-            LocalDateTime.now()
-    );
-    return ResponseEntity.status(status).body(apiError);
-}</code></pre><p>I ran the same probes with this added: 400, 400, 400 and 405, and Chapter 4's <code>unknownPathIs404</code> is green again. Specific handlers beat the catch-all because Spring picks the closest match in the exception's type hierarchy. If you keep this in your copy, add slice tests for at least the "no changes" case, so the contract's 400 is pinned. (Spring also ships <code>ResponseEntityExceptionHandler</code>, a base class that maps all its framework exceptions for you, using the RFC 9457 problem-details format. That's the route I'd take on a new API; here it would change the error JSON shape the frontends parse.)</p></details></div>
-
-<h2 id="validation">Validation: what we check, and where</h2>
-<p>"Validation" means different things at different layers, and a good system checks at more than one:</p>
-<div class="scroll"><table class="stack">
-<thead><tr><th>Layer</th><th>What it catches</th><th>In this repo</th></tr></thead>
-<tbody>
-<tr><td>Deserialisation (Jackson)</td><td>Malformed JSON, wrong types, unknown enum values (<code>"gender":"ROBOT"</code>)</td><td>Yes, automatically</td></tr>
-<tr><td>Bean Validation (<code>@Valid</code>, <code>@NotBlank</code>, <code>@Email</code>)</td><td>Missing or malformed fields, before your code runs</td><td><strong>No</strong>: <code>spring-boot-starter-validation</code> isn't in the pom</td></tr>
-<tr><td>Service rules</td><td>Rules that need state: duplicate email, "no changes"</td><td>Yes, <code>CustomerService</code></td></tr>
-<tr><td>Database constraints</td><td><code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>: the last line of defence</td><td>Chapter 6</td></tr>
-</tbody></table></div>
-<p>So, honestly: nothing in the final repo stops a registration with an empty name or <code>"email":"not-an-email"</code> from reaching the service. With the list DAO it gets stored; from Chapter 6 a <code>null</code> name hits a <code>NOT NULL</code> column and comes back as a 500 (via the catch-all, again). If I were adding it, it would look like this. It's not in the repo, so treat it as a sketch for your own projects:</p>
-<figure class="code"><figcaption>Sketch, not in the repo: Bean Validation on the request record</figcaption>
-<pre><code class="language-java">// pom: org.springframework.boot:spring-boot-starter-validation
-public record CustomerRegistrationRequest(
-        @NotBlank String name,
-        @NotBlank @Email String email,
-        @NotBlank @Size(min = 8) String password,
-        @NotNull @Min(16) Integer age,
-        @NotNull Gender gender
-) {
-}
-
-// controller: @Valid triggers validation; a failure throws
-// MethodArgumentNotValidException, which you'd map to 400 in the handler
-public ResponseEntity&lt;?&gt; registerCustomer(@Valid @RequestBody CustomerRegistrationRequest request)</code></pre></figure>
-<div class="callout senior"><p class="t">Senior's note: defence in depth</p><p>Bean Validation gives fast, friendly 400s for shape errors. Service rules handle what needs state. Database constraints catch everything the first two missed, including bugs in your own code and that one script someone runs against production. I want all three, and I never trust the frontend's validation as one of them: anyone can send JSON with <code>curl</code>.</p></div>
-
-<h2 id="controller-tests">Slice tests: CustomerControllerTest</h2>
-<p>The service tests proved the rules. They can't prove that <code>GET /api/v1/customers/99</code> becomes a 404 with an <code>ApiError</code> body, because that involves URL mapping, JSON and the exception handler, which only exist inside Spring MVC. That's a job for a <strong>slice test</strong>.</p>
+<h3 id="tdd-cycle-4">Cycle 4: a 404 for the wrong reason</h3>
+<p><strong>RED.</strong></p>
 <figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (for now: Ch 9 imports the security config and adds token tests, Ch 11 adds the 409 for concurrent updates)</figcaption>
 <pre><code class="language-java">package com.amigoscode.customer;
 
@@ -1087,34 +986,6 @@ class CustomerControllerTest {
             1, "Alex", "alex@amigoscode.com", Gender.MALE, 21);
 
     @Test
-    void getCustomersReturnsJsonList() {
-        when(customerService.getAllCustomers()).thenReturn(List.of(ALEX));
-
-        MvcTestResult result = mvc.get().uri("/api/v1/customers").exchange();
-
-        assertThat(result)
-                .hasStatusOk()
-                .hasContentType(MediaType.APPLICATION_JSON)
-                .bodyJson()
-                .extractingPath("$[0].email").isEqualTo("alex@amigoscode.com");
-    }
-
-    @Test
-    void registrationPassesTheRequestToTheService() {
-        MvcTestResult result = mvc.post().uri("/api/v1/customers")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("""
-                        {"name":"Jamila","email":"jamila@amigoscode.com",
-                         "password":"password","age":19,"gender":"FEMALE"}
-                        """)
-                .exchange();
-
-        assertThat(result).hasStatusOk();
-        verify(customerService).addCustomer(new CustomerRegistrationRequest(
-                "Jamila", "jamila@amigoscode.com", "password", 19, Gender.FEMALE));
-    }
-
-    @Test
     void unknownCustomerIs404WithApiErrorBody() {
         when(customerService.getCustomer(99))
                 .thenThrow(new ResourceNotFoundException("customer with id [99] not found"));
@@ -1124,22 +995,337 @@ class CustomerControllerTest {
                 .bodyJson()
                 .extractingPath("$.message").isEqualTo("customer with id [99] not found");
     }
+}</code></pre></figure>
+<p>Red one is the compiler again: <code>cannot find symbol … class CustomerController</code>. Give it an empty class with <code>@RestController</code>, <code>@RequestMapping("api/v1/customers")</code> and the constructor, and run:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.unknownCustomerIs404WithApiErrorBody -- &lt;&lt;&lt; ERROR!
+java.lang.IllegalArgumentException: json can not be null or empty</code></pre></figure>
+<p>Stop and look at <em>which</em> line failed. Not <code>hasStatus(404)</code>. That passed! The controller has no endpoints at all, so Spring answered 404 because the <em>path</em> doesn't exist. Had our test asserted only the status, it would have been green against an empty class, and stayed green if someone deleted the endpoint. The body assertion is what makes this test honest. This is why we read the red instead of just waiting for a colour.</p>
+<p>Add the endpoint:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerController.java (first endpoint)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
 
-    @Test
-    void duplicateEmailIs409() {
-        doThrow(new DuplicateResourceException("email already taken"))
-                .when(customerService).addCustomer(any());
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
 
-        assertThat(mvc.post().uri("/api/v1/customers")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("""
-                        {"name":"Alex","email":"alex@amigoscode.com",
-                         "password":"password","age":21,"gender":"MALE"}
-                        """))
-                .hasStatus(409)
-                .bodyJson()
-                .extractingPath("$.statusCode").isEqualTo(409);
+import java.util.List;
+
+@RestController
+@RequestMapping("api/v1/customers")
+public class CustomerController {
+
+    private final CustomerService customerService;
+
+    public CustomerController(CustomerService customerService) {
+        this.customerService = customerService;
     }
+
+    @GetMapping("{customerId}")
+    public CustomerDTO getCustomer(
+            @PathVariable("customerId") Integer customerId) {
+        return customerService.getCustomer(customerId);
+    }
+}</code></pre></figure>
+<p>Run it: the same message, <code>json can not be null or empty</code>, for a different reason. Now the 404 is ours (the exception's <code>@ResponseStatus</code> supplied it), but nobody writes a body. <strong>GREEN</strong> needs a class that turns the exception into an <code>ApiError</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (first handler)</figcaption>
+<pre><code class="language-java">package com.amigoscode.exception;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ControllerAdvice;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+
+import java.time.LocalDateTime;
+
+@ControllerAdvice
+public class DefaultExceptionHandler {
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity&lt;ApiError&gt; handleException(ResourceNotFoundException e,
+                                                    HttpServletRequest request) {
+        ApiError apiError = new ApiError(
+                request.getRequestURI(),
+                e.getMessage(),
+                HttpStatus.NOT_FOUND.value(),
+                LocalDateTime.now()
+        );
+
+        return new ResponseEntity&lt;&gt;(apiError, HttpStatus.NOT_FOUND);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> Nothing yet. The other four endpoints have the same shape:</p>
+<figure class="code"><figcaption>CustomerController.java (the rest; for now: Ch 9 adds the JWT on registration, Ch 10 the two profile-image endpoints)</figcaption>
+<pre><code class="language-java">@GetMapping
+public List&lt;CustomerDTO&gt; getCustomers() {
+    return customerService.getAllCustomers();
+}
+
+@PostMapping
+public ResponseEntity&lt;?&gt; registerCustomer(
+        @RequestBody CustomerRegistrationRequest request) {
+    customerService.addCustomer(request);
+    // for now: an empty 200. Chapter 9 puts a JWT in the Authorization header.
+    return ResponseEntity.ok().build();
+}
+
+@DeleteMapping("{customerId}")
+public void deleteCustomer(
+        @PathVariable("customerId") Integer customerId) {
+    customerService.deleteCustomerById(customerId);
+}
+
+@PutMapping("{customerId}")
+public void updateCustomer(
+        @PathVariable("customerId") Integer customerId,
+        @RequestBody CustomerUpdateRequest updateRequest) {
+    customerService.updateCustomer(customerId, updateRequest);
+}</code></pre></figure>
+<p>Look how little it does. That's the goal.</p>
+<ul>
+  <li><code>@RequestMapping("api/v1/customers")</code> sets the base path for all methods. The missing leading slash is fine; Spring normalises it. (The repo is consistent about it, so I am too.)</li>
+  <li><code>@PathVariable("customerId")</code> names the path variable explicitly. Spring could infer it from the parameter name, because Boot's parent pom compiles with <code>-parameters</code>, but naming it means a parameter rename can't break the mapping.</li>
+  <li><code>@RequestBody</code> asks Jackson to deserialise the JSON body into the record.</li>
+  <li><code>void</code> methods return 200 with an empty body. <code>ResponseEntity&lt;?&gt;</code> on the POST is there because Chapter 9 will add a header to that response; <code>ResponseEntity</code> is how you control status, headers and body all at once.</li>
+  <li>No try/catch anywhere. When the service throws, the exception travels out of the controller and <code>DefaultExceptionHandler</code> catches it in one place.</li>
+</ul>
+
+<h2 id="exception-handler">Step 8: one place for errors, and the catch-all trap</h2>
+<p>A <code>@ControllerAdvice</code> class holds <code>@ExceptionHandler</code> methods that apply to every controller. Ours has one. We want <em>every</em> error to come back as an <code>ApiError</code>, including bugs nobody anticipated, so while the test is green, add a <strong>catch-all</strong>:</p>
+<figure class="code"><figcaption>DefaultExceptionHandler.java (add)</figcaption>
+<pre><code class="language-java">@ExceptionHandler(Exception.class)
+public ResponseEntity&lt;ApiError&gt; handleException(Exception e,
+                                                HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.INTERNAL_SERVER_ERROR.value(),
+            LocalDateTime.now()
+    );
+
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.INTERNAL_SERVER_ERROR);
+}</code></pre></figure>
+<p>Any exception nobody else handles becomes a 500 with our JSON shape instead of Boot's default. That sounds like pure good.</p>
+
+<h3 id="tdd-cycle-5">Cycle 5: the 409 that came back as 500</h3>
+<p><strong>RED.</strong> Next on the list, the taken email. <code>DuplicateResourceException</code> already carries <code>@ResponseStatus(CONFLICT)</code>, so you might expect this one to pass straight away:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java</figcaption>
+<pre><code class="language-java">@Test
+void duplicateEmailIs409() {
+    doThrow(new DuplicateResourceException("email already taken"))
+            .when(customerService).addCustomer(any());
+
+    assertThat(mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"Alex","email":"alex@amigoscode.com",
+                     "password":"password","age":21,"gender":"MALE"}
+                    """))
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.statusCode").isEqualTo(409);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.duplicateEmailIs409 -- &lt;&lt;&lt; FAILURE!
+[HTTP status code]
+expected: 409
+ but was: 500
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>A wonderful red: it disagrees with what we believed. Our annotation was silently overruled. <strong>GREEN</strong> is an explicit handler:</p>
+<figure class="code"><figcaption>DefaultExceptionHandler.java (add; with this it's the whole class for now: Ch 9 adds the 401/403 handlers, Ch 11 adds OptimisticLockingFailureException to the 409 handler)</figcaption>
+<pre><code class="language-java">// for now only duplicates; Chapter 11 adds OptimisticLockingFailureException here
+@ExceptionHandler({DuplicateResourceException.class})
+public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
+                                               HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.CONFLICT.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> Three handlers build an <code>ApiError</code> the same way, and a small private method taking the status would remove the copies. The repo leaves them spelled out; so do we. Now let's understand <em>why</em> we saw that 500.</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 260" role="img" aria-label="When a controller throws, Spring MVC asks three exception resolvers in order. First ExceptionHandlerExceptionResolver, which looks for a matching ExceptionHandler method in ControllerAdvice classes; with a catch-all for Exception, it always finds one. Second ResponseStatusExceptionResolver, which reads the ResponseStatus annotation. Third DefaultHandlerExceptionResolver, which maps Spring's own exceptions to 400, 404 and 405. With a catch-all present, the second and third are never reached.">
+  <defs>
+    <marker id="g05c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g05c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="100" width="130" height="50" rx="8"/>
+  <text class="lbl" x="85" y="122" text-anchor="middle">exception</text>
+  <text class="sm" x="85" y="139" text-anchor="middle">thrown in controller</text>
+  <rect class="box hl" x="200" y="20" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="44" text-anchor="middle">1. ExceptionHandlerExceptionResolver</text>
+  <text class="sm" x="325" y="63" text-anchor="middle">@ExceptionHandler in @ControllerAdvice</text>
+  <rect class="box" x="200" y="100" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="124" text-anchor="middle">2. ResponseStatusExceptionResolver</text>
+  <text class="sm" x="325" y="143" text-anchor="middle">reads @ResponseStatus on the type</text>
+  <rect class="box" x="200" y="180" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="204" text-anchor="middle">3. DefaultHandlerExceptionResolver</text>
+  <text class="sm" x="325" y="223" text-anchor="middle">Spring's own: 400, 404, 405, 415 ...</text>
+  <path class="ln" d="M150 115L196 55" marker-end="url(#g05c-a)"/>
+  <path class="ln dash" d="M325 80V96" marker-end="url(#g05c-a)"/>
+  <path class="ln dash" d="M325 160V176" marker-end="url(#g05c-a)"/>
+  <rect class="box sky" x="520" y="20" width="220" height="60" rx="8"/>
+  <text class="lbl" x="630" y="44" text-anchor="middle">specific handler matches</text>
+  <text class="sm" x="630" y="63" text-anchor="middle">404 / 409 as intended</text>
+  <rect class="box hl" x="520" y="100" width="220" height="60" rx="8"/>
+  <text class="lbl acc" x="630" y="124" text-anchor="middle">else catch-all (Exception)</text>
+  <text class="sm" x="630" y="143" text-anchor="middle">500, always</text>
+  <path class="ln" d="M450 45H516" marker-end="url(#g05c-a)"/>
+  <path class="ln acc" d="M450 65L516 120" marker-end="url(#g05c-b)"/>
+  <text class="sm" x="600" y="200" text-anchor="middle">with a catch-all, steps 2 and 3</text>
+  <text class="sm" x="600" y="216" text-anchor="middle">are never reached</text>
+</svg><figcaption>Spring MVC asks its exception resolvers in order. A catch-all <code>@ExceptionHandler(Exception.class)</code> wins in step 1, so <code>@ResponseStatus</code> and Spring's built-in 4xx mappings never get a say.</figcaption></figure>
+
+<p>Spring MVC resolves exceptions in a fixed order. Step 1 looks for an <code>@ExceptionHandler</code> that matches the exception type, most specific first. Our catch-all matches <em>everything</em>, so step 1 always succeeds, and the <code>@ResponseStatus</code> annotation on our exception classes (step 2) and Spring's own mapping of framework exceptions to 4xx codes (step 3) are never consulted.</p>
+<p>This bit the repo once already: <code>DuplicateResourceException</code> has <code>@ResponseStatus(CONFLICT)</code>, but registrations with a taken email really did come back as 500 until someone added the explicit 409 handler, plus an integration test for it. The test you just wrote would have caught it on day one. That fixed 409. While writing this chapter I checked what else the catch-all swallows, with a few probe requests in a slice test. Real results, with the handler exactly as above (and as in the final repo):</p>
+<figure class="code"><figcaption>Output (probe requests against the slice; status and message from each ApiError body)</figcaption>
+<pre><code class="language-bash">PUT  /api/v1/customers/1   (service throws "no data changes found")  -&gt; 500
+POST /api/v1/customers     body "{not json"                           -&gt; 500  "JSON parse error: Unexpected character ('n' ..."
+GET  /api/v1/customers/abc                                            -&gt; 500  "Method parameter 'customerId': Failed to convert value ..."
+PATCH /api/v1/customers/1                                             -&gt; 500  "Request method 'PATCH' is not supported"</code></pre></figure>
+<p>All four are client errors: 400, 400, 400 and 405. All four come back as 500. The first one is the intended 400 from our contract (Chapter 1's table lists it as a known gap that returns 500). And remember the exercise from Chapter 4, <code>unknownPathIs404</code>? With this handler in place it turns red: <code>expected: 404 but was: 500</code>. Since Spring Framework 6.1, an unknown path raises a <code>NoResourceFoundException</code>, and our catch-all grabs that too.</p>
+
+<div class="callout warn"><p class="t">Gotcha: a catch-all handler turns 4xx into 5xx</p><p>A 500 tells clients "retry later, it's us". A 400 tells them "fix your request". Getting it backwards means retry loops on requests that can never succeed, and your error-rate dashboards (Chapter 21) blaming the server for typos in client JSON. If you write a catch-all, also write handlers for the 4xx exceptions you know about, and test them. The repo, as it stands, has this gap. The remaining chapters keep the handler as the repo has it so the code matches, but the fix below is strictly an improvement, and nothing later depends on those 500s.</p></div>
+
+<div class="exercise"><p class="t">Do it test-first: give client errors their 4xx back</p><p>Start with a failing slice test for "an update that changes nothing is a 400", then extend <code>DefaultExceptionHandler</code> to make it pass. Repeat for malformed JSON and a non-numeric id (400), then a wrong method (405) and an unknown path (404). Keep the catch-all for genuine bugs.</p>
+<details><summary>Hint</summary><p><code>updateCustomer</code> is <code>void</code>, so stub with <code>doThrow(...)</code>, like cycle 5. The exception types are <code>RequestValidationException</code>, <code>HttpMessageNotReadableException</code>, <code>MethodArgumentTypeMismatchException</code>, <code>NoResourceFoundException</code> and <code>HttpRequestMethodNotSupportedException</code>. The last two implement Spring's <code>ErrorResponse</code> interface, which already knows its status code.</p></details>
+<details><summary>Solution</summary><p>Red first:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java (import RequestValidationException)</figcaption>
+<pre><code class="language-java">@Test
+void updateThatChangesNothingIs400() {
+    doThrow(new RequestValidationException("no data changes found"))
+            .when(customerService).updateCustomer(any(), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{}"))
+            .hasStatus(400)
+            .bodyJson()
+            .extractingPath("$.message").isEqualTo("no data changes found");
+}
+
+@Test
+void malformedJsonIs400() {
+    assertThat(mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{not json"))
+            .hasStatus(400);
+}
+
+@Test
+void nonNumericIdIs400() {
+    assertThat(mvc.get().uri("/api/v1/customers/abc")).hasStatus(400);
+}
+
+@Test
+void unsupportedMethodIs405() {
+    assertThat(mvc.patch().uri("/api/v1/customers/1")).hasStatus(405);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, condensed to one line per failure)</figcaption>
+<pre><code class="language-bash">[ERROR] updateThatChangesNothingIs400   expected: 400  but was: 500
+[ERROR] malformedJsonIs400              expected: 400  but was: 500
+[ERROR] nonNumericIdIs400               expected: 400  but was: 500
+[ERROR] unsupportedMethodIs405          expected: 405  but was: 500
+[ERROR] Tests run: 8, Failures: 4, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Then green:</p>
+<pre><code class="language-java">// add to DefaultExceptionHandler (imports: org.springframework.http.converter.HttpMessageNotReadableException,
+// org.springframework.web.ErrorResponse, org.springframework.web.HttpRequestMethodNotSupportedException,
+// org.springframework.web.method.annotation.MethodArgumentTypeMismatchException,
+// org.springframework.web.servlet.resource.NoResourceFoundException)
+
+// 400: the client sent something we can't accept
+@ExceptionHandler({RequestValidationException.class,
+        HttpMessageNotReadableException.class,
+        MethodArgumentTypeMismatchException.class})
+public ResponseEntity&lt;ApiError&gt; handleBadRequest(Exception e,
+                                                 HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.BAD_REQUEST.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.BAD_REQUEST);
+}
+
+// Spring MVC's own exceptions already know their status (404, 405, ...)
+@ExceptionHandler({NoResourceFoundException.class,
+        HttpRequestMethodNotSupportedException.class})
+public ResponseEntity&lt;ApiError&gt; handleFrameworkError(Exception e,
+                                                     HttpServletRequest request) {
+    int status = ((ErrorResponse) e).getStatusCode().value();
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            status,
+            LocalDateTime.now()
+    );
+    return ResponseEntity.status(status).body(apiError);
+}</code></pre><p>With this added: <code>Tests run: 8, Failures: 0</code>, and Chapter 4's <code>unknownPathIs404</code> is green again. Specific handlers beat the catch-all because Spring picks the closest match in the exception's type hierarchy. Keep the tests with it, so the contract's 400 stays pinned. (Spring also ships <code>ResponseEntityExceptionHandler</code>, a base class that maps all its framework exceptions for you, using the RFC 9457 problem-details format. That's the route I'd take on a new API; here it would change the error JSON shape the frontends parse.)</p></details></div>
+
+<h2 id="validation">Validation: what we check, and where</h2>
+<p>"Validation" means different things at different layers, and a good system checks at more than one:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>What it catches</th><th>In this repo</th></tr></thead>
+<tbody>
+<tr><td>Deserialisation (Jackson)</td><td>Malformed JSON, wrong types, unknown enum values (<code>"gender":"ROBOT"</code>)</td><td>Yes, automatically</td></tr>
+<tr><td>Bean Validation (<code>@Valid</code>, <code>@NotBlank</code>, <code>@Email</code>)</td><td>Missing or malformed fields, before your code runs</td><td><strong>No</strong>: <code>spring-boot-starter-validation</code> isn't in the pom</td></tr>
+<tr><td>Service rules</td><td>Rules that need state: duplicate email, "no changes"</td><td>Yes, <code>CustomerService</code></td></tr>
+<tr><td>Database constraints</td><td><code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>: the last line of defence</td><td>Chapter 6</td></tr>
+</tbody></table></div>
+<p>So, honestly: nothing in the final repo stops a registration with an empty name or <code>"email":"not-an-email"</code> from reaching the service. With the list DAO it gets stored; from Chapter 6 a <code>null</code> name hits a <code>NOT NULL</code> column and comes back as a 500 (via the catch-all, again). If I were adding it, it would look like this. It's not in the repo, so treat it as a sketch for your own projects:</p>
+<figure class="code"><figcaption>Sketch, not in the repo: Bean Validation on the request record</figcaption>
+<pre><code class="language-java">// pom: org.springframework.boot:spring-boot-starter-validation
+public record CustomerRegistrationRequest(
+        @NotBlank String name,
+        @NotBlank @Email String email,
+        @NotBlank @Size(min = 8) String password,
+        @NotNull @Min(16) Integer age,
+        @NotNull Gender gender
+) {
+}
+
+// controller: @Valid triggers validation; a failure throws
+// MethodArgumentNotValidException, which you'd map to 400 in the handler
+public ResponseEntity&lt;?&gt; registerCustomer(@Valid @RequestBody CustomerRegistrationRequest request)</code></pre></figure>
+<div class="callout senior"><p class="t">Senior's note: defence in depth</p><p>Bean Validation gives fast, friendly 400s for shape errors. Service rules handle what needs state. Database constraints catch everything the first two missed, including bugs in your own code and that one script someone runs against production. I want all three, and I never trust the frontend's validation as one of them: anyone can send JSON with <code>curl</code>.</p></div>
+
+<h2 id="controller-tests">Slice tests: CustomerControllerTest, completed</h2>
+<p>The service tests proved the rules. They can't prove that <code>GET /api/v1/customers/99</code> becomes a 404 with an <code>ApiError</code> body, because that involves URL mapping, JSON and the exception handler, which only exist inside Spring MVC. Cycles 4 and 5 pinned the two error paths. Two happy paths complete the list. If you're working strictly test-first, write each one <em>before</em> its endpoint:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java (the remaining two of four tests)</figcaption>
+<pre><code class="language-java">@Test
+void getCustomersReturnsJsonList() {
+    when(customerService.getAllCustomers()).thenReturn(List.of(ALEX));
+
+    MvcTestResult result = mvc.get().uri("/api/v1/customers").exchange();
+
+    assertThat(result)
+            .hasStatusOk()
+            .hasContentType(MediaType.APPLICATION_JSON)
+            .bodyJson()
+            .extractingPath("$[0].email").isEqualTo("alex@amigoscode.com");
+}
+
+@Test
+void registrationPassesTheRequestToTheService() {
+    MvcTestResult result = mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"Jamila","email":"jamila@amigoscode.com",
+                     "password":"password","age":19,"gender":"FEMALE"}
+                    """)
+            .exchange();
+
+    assertThat(result).hasStatusOk();
+    verify(customerService).addCustomer(new CustomerRegistrationRequest(
+            "Jamila", "jamila@amigoscode.com", "password", 19, Gender.FEMALE));
 }</code></pre></figure>
 
 <h3>Dissecting the slice</h3>
@@ -1357,6 +1543,7 @@ class CustomerListDataAccessServiceTest {
   <li>A <code>Customer</code> class, three records at the boundary, and a mapper that keeps the password out of JSON.</li>
   <li>The Strategy pattern as <code>CustomerDao</code>, with an in-memory first implementation (and a bug you can now explain).</li>
   <li>Business rules in one service: 404 for unknown ids, 409 for taken emails, "no changes" rejected.</li>
+  <li><strong>TDD</strong>, five red/green/refactor cycles: a test list, the smallest green, and reading the red. One red was a 404 for the wrong reason, another a 409 that came back as 500.</li>
   <li>Mockito unit tests: <code>@Mock</code>, stubbing, <code>verify</code>, <code>never()</code>, <code>ArgumentCaptor</code>, and why the repo builds the service by hand instead of <code>@InjectMocks</code>.</li>
   <li>Slice tests with <code>@WebMvcTest</code>, <code>MockMvcTester</code> and <code>@MockitoBean</code>, and what they prove that unit tests can't.</li>
   <li>The catch-all exception handler trap, with real evidence and a fix.</li>

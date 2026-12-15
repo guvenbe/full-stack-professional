@@ -14,7 +14,7 @@
     <p class="kicker">Chapter 17</p>
     <h1>Never lose an event: Kafka and the Transactional Outbox</h1>
     <p class="lede">So far the API keeps its news to itself. In this chapter it starts telling the world: every registration, update and deletion goes to Kafka, and it still gets there when Kafka is down, the pod gets killed, or a deploy lands at the worst possible moment.</p>
-    <div class="meta"><span>~75 min</span><span>Kafka 4.4 · KRaft</span><span>Spring Kafka 4.2</span><span>Postgres 19</span><span>Testcontainers</span><span>Terraform MSK</span></div>
+    <div class="meta"><span>~75 min</span><span>Kafka 4.4 · KRaft</span><span>Spring Kafka 4.2</span><span>Postgres 19</span><span>TDD</span><span>Testcontainers</span><span>Terraform MSK</span></div>
   </div>
   <figure>
     <svg viewBox="0 0 520 320" role="img" aria-label="The customer API writes the customer row and an outbox row in one database transaction. A relay polls the outbox and appends the event to the Kafka topic customer.events, where any number of consumers can read it.">
@@ -270,7 +270,7 @@ public void addCustomer(CustomerRegistrationRequest request) {
   <li>Kafka 4.4 (KRaft) and Kafka UI running in our compose file, next to Postgres and the API.</li>
   <li>An <code>outbox_event</code> table (migrations V3, V6, V7), with partial indexes for the relay's queries.</li>
   <li><code>CustomerEvent</code> as the public contract, and <code>CustomerEventOutbox</code> writing it inside the business transaction, enforced with <code>Propagation.MANDATORY</code>.</li>
-  <li><code>OutboxRelay</code>: claims rows with <code>FOR UPDATE SKIP LOCKED</code>, keeps per-customer order, retries forever with capped exponential backoff and jitter (<code>RetryBackoff</code>).</li>
+  <li><code>OutboxRelay</code>: claims rows with <code>FOR UPDATE SKIP LOCKED</code>, keeps per-customer order, retries forever with capped exponential backoff and jitter (<code>RetryBackoff</code>). We build both classes by <strong>TDD</strong>, five red/green/refactor cycles, because a relay that is subtly wrong loses events without a sound.</li>
   <li><code>OutboxCleanup</code> and type-safe <code>OutboxProperties</code>.</li>
   <li>Four kinds of test: <code>RetryBackoffTest</code> (pure unit), <code>OutboxRelayTest</code> (unit with mocks), <code>OutboxRelayPostgresTest</code> (integration with a real database), <code>CustomerOutboxKafkaIT</code> (full app, real Kafka).</li>
   <li>Terraform: an optional <code>msk</code> module and the Kafka bootstrap string in SSM.</li>
@@ -789,7 +789,7 @@ class CustomerEventOutboxTest {
   <p class="explain"><code>MANDATORY</code> refuses to start its own transaction. The JDBC insert of the customer has already auto-committed, so the registration request fails with a 500 <em>after</em> the customer was saved. Not great, but loud: the first test run or the first request finds it. With <code>REQUIRED</code> you'd get silent ghost events instead. <code>CustomerTransactionsIT</code> pins the rule with a test.</p>
 </div>
 
-<h2 id="relay">Step 4: the relay</h2>
+<h2 id="relay">Step 4: the relay, by TDD (Red / Green / Refactor)</h2>
 <p>The read side of the pattern, often called the <em>message relay</em>. Here's its whole life, one poll at a time:</p>
 
 <figure class="diagram">
@@ -961,7 +961,97 @@ spring:
 }</code></pre></figure>
 <p><code>scheduleRetry</code> uses <code>clock_timestamp()</code> again for a subtle reason: the relay's transaction may have begun ten seconds ago, before a slow send timed out. The backoff should count from the <em>failure</em>, not from the transaction start.</p>
 </li>
-<li><h4>RetryBackoff: capped exponential backoff with jitter</h4>
+<li><h4 id="tdd-backoff">RetryBackoff, test-first: capped exponential backoff with jitter</h4>
+<p>How long do we wait after the n-th failure? That's arithmetic: numbers in, a <code>Duration</code> out. There's no better place to practise the rhythm from <a href="03-testing-mindset.html#tdd">Chapter 3</a>. The test list:</p>
+<ol>
+  <li>The wait doubles with each failure: 0.5 s, 1 s, 2 s, 4 s.</li>
+  <li>It never exceeds the cap, even after a thousand failures.</li>
+  <li>It's spread out (jitter), but never shorter than half.</li>
+</ol>
+<p><strong>Cycle 1, RED.</strong> One rule, the simplest signature we can imagine:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/RetryBackoffTest.java (cycle 1)</figcaption>
+<pre><code class="language-java">package com.amigoscode.outbox;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class RetryBackoffTest {
+
+    @Test
+    void backoffDoubles() {
+        RetryBackoff backoff = new RetryBackoff(Duration.ofMillis(500), Duration.ofSeconds(60));
+
+        assertThat(backoff.delayAfter(1)).isEqualTo(Duration.ofMillis(500));
+        assertThat(backoff.delayAfter(2)).isEqualTo(Duration.ofSeconds(1));
+        assertThat(backoff.delayAfter(4)).isEqualTo(Duration.ofSeconds(4));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest=RetryBackoffTest</code></pre></figure>
+<p>First <code>cannot find symbol … class RetryBackoff</code>. So create the record, and let <code>delayAfter</code> cheat with <code>return initial;</code>. That satisfies the first assertion and not the second:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] RetryBackoffTest -- &lt;&lt;&lt; FAILURE!
+expected: 1S
+ but was: 0.5S</code></pre></figure>
+<p><strong>GREEN.</strong> Now the doubling has to be real:</p>
+<figure class="code"><figcaption>RetryBackoff.java (cycle 1)</figcaption>
+<pre><code class="language-java">record RetryBackoff(Duration initial, Duration max) {
+
+    Duration delayAfter(int failures) {
+        return Duration.ofMillis(Math.round(initial.toMillis() * Math.pow(2, failures - 1)));
+    }
+}</code></pre></figure>
+<p><strong>Cycle 2, RED.</strong> Add the cap to the test:</p>
+<figure class="code"><figcaption>RetryBackoffTest.java (cycle 2, two more assertions)</figcaption>
+<pre><code class="language-java">assertThat(backoff.delayAfter(8)).isEqualTo(Duration.ofSeconds(60));   // 64s, capped
+assertThat(backoff.delayAfter(1_000)).isEqualTo(Duration.ofSeconds(60));</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] RetryBackoffTest -- &lt;&lt;&lt; FAILURE!
+expected: 1M
+ but was: 1M4S</code></pre></figure>
+<p>One minute and four seconds: the test found the first failure where the cap matters. <strong>GREEN</strong>: wrap the product in <code>Math.min(max.toMillis(), …)</code>.</p>
+<p><strong>Cycle 3, RED.</strong> Jitter is random, and random is hard to assert. Writing the test first makes us face that <em>now</em>, while the design is still soft. The way out: make the random number a <strong>parameter</strong>. The test changes shape, and takes its final form:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/RetryBackoffTest.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.outbox;
+
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** The backoff formula is a pure function: no mocks, no clock, just numbers. */
+class RetryBackoffTest {
+
+    @Test
+    void backoffDoublesUpToTheCapWithEqualJitter() {
+        RetryBackoff backoff = new RetryBackoff(Duration.ofMillis(500), Duration.ofSeconds(60));
+
+        // random = 0.999... -&gt; the full base: 0.5s, 1s, 2s, 4s ... capped at 60s
+        assertThat(backoff.delayAfter(1, 0.999_999)).isEqualTo(Duration.ofMillis(500));
+        assertThat(backoff.delayAfter(2, 0.999_999)).isEqualTo(Duration.ofSeconds(1));
+        assertThat(backoff.delayAfter(4, 0.999_999)).isEqualTo(Duration.ofSeconds(4));
+        assertThat(backoff.delayAfter(8, 0.999_999)).isEqualTo(Duration.ofSeconds(60));   // 64s, capped
+        assertThat(backoff.delayAfter(1_000, 0.999_999)).isEqualTo(Duration.ofSeconds(60));
+        // random = 0 -&gt; half the base: jitter never makes the wait shorter than that
+        assertThat(backoff.delayAfter(1, 0.0)).isEqualTo(Duration.ofMillis(250));
+        assertThat(backoff.delayAfter(1_000, 0.0)).isEqualTo(Duration.ofSeconds(30));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] method delayAfter in record com.amigoscode.outbox.RetryBackoff cannot be applied to given types;
+  required: int
+  found:    int,double
+  reason: actual and formal argument lists differ in length</code></pre></figure>
+<p>Accept the parameter but ignore it, and the assertion speaks:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] RetryBackoffTest.backoffDoublesUpToTheCapWithEqualJitter -- &lt;&lt;&lt; FAILURE!
+expected: 0.25S
+ but was: 0.5S</code></pre></figure>
+<p><strong>GREEN</strong>: multiply by <code>(0.5 + random / 2)</code>. <strong>REFACTOR</strong>: name the base, add the factory from our properties and the one-argument overload production will call, and write down the why. Still green, and this is the repo's class:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/RetryBackoff.java</figcaption>
 <pre><code class="language-java">package com.amigoscode.outbox;
 
@@ -1005,9 +1095,118 @@ record RetryBackoff(Duration initial, Duration max) {
     }
 }</code></pre></figure>
 <p>The Javadoc says it all, but let me put numbers on it. With 0.5 s initial and a 60 s cap, the base waits are 0.5, 1, 2, 4, 8, 16, 32, 60, 60… seconds. "Equal jitter" then picks a random point between half the base and the full base. Without the cap, failure 20 would wait 0.5 × 2<sup>19</sup> seconds, about three days. Without the jitter, 5,000 rows that failed during the same outage would all retry in the same millisecond the broker comes back, which is a lovely way to knock it over again.</p>
-<p>Notice the design choice that makes this testable: <code>delayAfter(failures, random)</code> takes the random number as a <em>parameter</em>. The production overload passes <code>ThreadLocalRandom</code>; the test passes 0 or 0.999999. A pure function needs no mocks.</p>
+<p>Nobody sat down and decided "this should be a pure function". The test asked for it. The production overload passes <code>ThreadLocalRandom</code>; the test passes 0 or 0.999999. That's what people mean when they say TDD is a design tool.</p>
+<p>Now the honest bit. The <code>Math.min(…, 30)</code> and <code>Math.max(…, 0)</code> guards came in with the refactor, and no test demanded them: everything was green without them, even at 1,000 failures. They're defensive, harmless and explained by a comment, but strictly speaking they're untested code. Spot that in review, and either write the test or ask for the line to go.</p>
 </li>
-<li><h4>OutboxRelay</h4>
+<li><h4 id="tdd-relay">OutboxRelay, test-first: the loop</h4>
+<p>The relay's decisions (send in order, mark published, stop on failure, never give up) are logic, so we can drive them without a broker or a database, with Mockito mocks in their place. The test list:</p>
+<ol>
+  <li>Each row is sent, keyed by customer id, and only <em>then</em> marked published. The commit comes last.</li>
+  <li>A failed send schedules a retry and stops the batch.</li>
+  <li>A long outage never parks the row.</li>
+  <li>An empty outbox means Kafka isn't touched.</li>
+</ol>
+<p><strong>Cycle 1, RED.</strong> To compile, <code>OutboxRelay</code> needs its constructor (you'll see it in the full listing) and an empty <code>relay()</code>. The repo's version of this test also hands in a <code>SimpleMeterRegistry</code> and a <code>TestObservationRegistry</code> and asserts on counters; that arrives in Chapter 21.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java (for now; the helpers message(..), withAttempts(..) and ack(..) are in the repo)</figcaption>
+<pre><code class="language-java">/** Pure unit test of the relay loop: Kafka and the database are mocked. */
+@ExtendWith(MockitoExtension.class)
+class OutboxRelayTest {
+
+    private static final String TOPIC = "customer.events";
+
+    @Mock
+    private OutboxRepository outboxRepository;
+    @Mock
+    private KafkaTemplate&lt;String, String&gt; kafkaTemplate;
+    @Mock
+    private PlatformTransactionManager transactionManager;
+
+    private OutboxRelay underTest;
+
+    private final OutboxMessage first = message("1");
+    private final OutboxMessage second = message("2");
+
+    @BeforeEach
+    void setUp() {
+        // TransactionTemplate works with any PlatformTransactionManager, even a mock
+        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        underTest = new OutboxRelay(outboxRepository, kafkaTemplate, transactionManager,
+                new OutboxProperties(100, Duration.ofSeconds(1), Duration.ofDays(7),
+                        new OutboxProperties.Relay(true, Duration.ofMillis(500), Duration.ofSeconds(60))), TOPIC);
+    }
+
+    @Test
+    void sendsEachRowKeyedByAggregateIdAndMarksItPublished() {
+        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+        when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(ack(first));
+        when(kafkaTemplate.send(TOPIC, "2", second.payload())).thenReturn(ack(second));
+
+        underTest.relay();
+
+        InOrder inOrder = inOrder(kafkaTemplate, outboxRepository, transactionManager);
+        inOrder.verify(kafkaTemplate).send(TOPIC, "1", first.payload());
+        inOrder.verify(outboxRepository).markPublished(first.id());
+        inOrder.verify(kafkaTemplate).send(TOPIC, "2", second.payload());
+        inOrder.verify(outboxRepository).markPublished(second.id());
+        inOrder.verify(transactionManager).commit(any());
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest='OutboxRelayTest#sendsEachRowKeyedByAggregateIdAndMarksItPublished'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] OutboxRelayTest.sendsEachRowKeyedByAggregateIdAndMarksItPublished -- &lt;&lt;&lt; FAILURE!
+Wanted but not invoked:
+kafkaTemplate.send(
+    "customer.events",
+    "1",
+    "{"customerId":1}"
+);
+Actually, there were zero interactions with this mock.</code></pre></figure>
+<p><strong>GREEN.</strong> The least that sends and marks, inside a transaction:</p>
+<figure class="code"><figcaption>OutboxRelay.java (cycle 1)</figcaption>
+<pre><code class="language-java">public void relay() {
+    transactionTemplate.executeWithoutResult(status -&gt; {
+        for (OutboxMessage message : outboxRepository.lockUnpublishedBatch(properties.batchSize())) {
+            send(message);
+        }
+    });
+}
+
+private void send(OutboxMessage message) {
+    kafkaTemplate.send(topic, message.aggregateId(), message.payload()).join();
+    outboxRepository.markPublished(message.id());
+}</code></pre></figure>
+<p><strong>Cycle 2, RED.</strong> On a sunny day we're done. Now pull the plug on Kafka:</p>
+<figure class="code"><figcaption>OutboxRelayTest.java (add)</figcaption>
+<pre><code class="language-java">@Test
+void failedSendSchedulesARetryWithBackoffAndStopsTheBatch() {
+    when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
+    when(kafkaTemplate.send(TOPIC, "1", first.payload()))
+            .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
+
+    underTest.relay();
+
+    // first failure: 0.5s base, "equal jitter" makes it 250..500ms
+    ArgumentCaptor&lt;Duration&gt; delay = ArgumentCaptor.forClass(Duration.class);
+    verify(outboxRepository).scheduleRetry(eq(first.id()), delay.capture());
+    assertThat(delay.getValue()).isBetween(Duration.ofMillis(250), Duration.ofMillis(500));
+    verify(outboxRepository, never()).markPublished(any());
+    // the second row is left for the next run
+    verify(kafkaTemplate, never()).send(TOPIC, "2", second.payload());
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] OutboxRelayTest.failedSendSchedulesARetryWithBackoffAndStopsTheBatch -- &lt;&lt;&lt; ERROR!
+java.util.concurrent.CompletionException: java.lang.RuntimeException: broker down</code></pre></figure>
+<p>The exception flies straight out of <code>relay()</code>: nothing is counted, nothing is rescheduled. So catch it and call <code>scheduleRetry</code>. That's surely green?</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] OutboxRelayTest.failedSendSchedulesARetryWithBackoffAndStopsTheBatch -- &lt;&lt;&lt; FAILURE!
+NeverWantedButInvoked:
+outboxRepository.markPublished(&lt;any&gt;);
+Never wanted here: ...
+But invoked here:
+-&gt; at com.amigoscode.outbox.OutboxRelay.send(OutboxRelay.java:63)</code></pre></figure>
+<p>Same test, a better failure. We caught the exception and cheerfully carried on with row 2. During a real outage that means 99 more timeouts while holding 99 row locks. <strong>GREEN</strong>: <code>send</code> returns a <code>boolean</code>, and the loop does <code>if (!send(message)) break;</code>. Two tests, zero failures.</p>
+<p><strong>REFACTOR.</strong> With both green, make it fit for production without changing what it decides: <code>.get(sendTimeout)</code> instead of an unbounded <code>join()</code>, the interrupt flag restored, a <code>scheduleRetry</code> helper shared by both catch blocks, a count and some logging. Being strict with myself: the timeout and interrupt handling have no unit test of their own.</p>
 <p>Here's this chapter's version: the repo's class without the Micrometer counters and the tracing <code>Observation</code> that <a href="21-observability.html">Chapter 21</a> wraps around each send.</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRelay.java (for now: Chapter 21 adds metrics and tracing)</figcaption>
 <pre><code class="language-java">package com.amigoscode.outbox;
@@ -1122,6 +1321,9 @@ public class OutboxRelay {
   <li><strong>No max attempts.</strong> A row is retried until Kafka takes it. More on that in a second.</li>
   <li><strong><code>@ConditionalOnBooleanProperty</code></strong> lets tests switch the relay off (<code>app.outbox.relay.enabled=false</code>) so outbox rows stay put while they're inspected.</li>
 </ul>
+<div class="callout senior"><p class="t">Senior's note: where TDD fits with Kafka, and where it doesn't</p>
+<p>The formula and the loop are decisions, so tests came first and cost about a second of test time per lap. The claim query is different: I worked that out in <code>psql</code> with two sessions open, because I was <em>learning</em> what <code>SKIP LOCKED</code> does, and wrote its Postgres test right after. Broker settings, topic config and compose files I don't test-drive at all; one full-app test at the end tells me they fit together. And beware of mocks here: they let you test-drive a loop that's beautifully correct against a Kafka that behaves the way you <em>imagine</em>.</p>
+<p>For a fast loop: <code>mvn -o -B -ntp test -Dtest='OutboxRelayTest#failedSend*'</code>, or <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> on the test and <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> after each edit. No containers until the loop is right.</p></div>
 <div class="callout warn"><p class="t">Gotcha: the relay that gave up</p>
 <p>The first version of this relay had <code>max-attempts: 10</code> and then parked the row for good. It looked prudent. Then a test killed Kafka for about 80 seconds. With a fixed 500 ms poll, the oldest row burned through its ten attempts in five seconds and was parked forever: a welcome email that never arrived, and no error anyone would notice. "Give up after N attempts" turns a <em>temporary</em> outage into <em>permanent</em> data loss. The fix is V7 plus <code>RetryBackoff</code>: retry less and less often, but never stop. Chapter 21 adds metrics that show "rows are retrying" on a dashboard, so a row that fails for its own reason is visible instead of silent.</p></div>
 <div class="callout senior"><p class="t">Senior's note</p>
@@ -1134,6 +1336,68 @@ public class OutboxRelay {
 </ul></div>
 </li>
 <li><h4>OutboxCleanup</h4>
+<p>The last piece deletes published rows after a retention period. A job that deletes data at 3 a.m. is a fine thing to be nervous about, and the repo has no unit test for it. So, your turn, before you scroll to the code:</p>
+<div class="exercise"><p class="t">Do it test-first: don't delete the wrong rows</p>
+<p>Specify <code>OutboxCleanup.purgePublished()</code>: with a retention of 7 days it calls <code>outboxRepository.deletePublishedBefore(cutoff)</code> with a cutoff 7 days ago, and returns the number of deleted rows. Start with a body of <code>return 0;</code>.</p>
+<details><summary>Hint</summary><p>The cutoff depends on the current time, so capture it with an <code>ArgumentCaptor&lt;Instant&gt;</code> and use AssertJ's <code>isCloseTo(…, within(5, ChronoUnit.SECONDS))</code>.</p></details>
+<details><summary>Solution</summary>
+<figure class="code"><figcaption>OutboxCleanupTest.java (extra test, not in the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode.outbox;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class OutboxCleanupTest {
+
+    @Mock
+    private OutboxRepository outboxRepository;
+
+    @Test
+    void purgesRowsOlderThanTheRetentionAndReportsHowMany() {
+        // Given
+        when(outboxRepository.deletePublishedBefore(any())).thenReturn(3);
+        OutboxCleanup underTest = new OutboxCleanup(outboxRepository,
+                new OutboxProperties(100, Duration.ofSeconds(1), Duration.ofDays(7), null));
+
+        // When
+        int deleted = underTest.purgePublished();
+
+        // Then
+        ArgumentCaptor&lt;Instant&gt; cutoff = ArgumentCaptor.forClass(Instant.class);
+        verify(outboxRepository).deletePublishedBefore(cutoff.capture());
+        assertThat(cutoff.getValue())
+                .isCloseTo(Instant.now().minus(Duration.ofDays(7)), within(5, ChronoUnit.SECONDS));
+        assertThat(deleted).isEqualTo(3);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] OutboxCleanupTest.purgesRowsOlderThanTheRetentionAndReportsHowMany -- &lt;&lt;&lt; FAILURE!
+Wanted but not invoked:
+outboxRepository.deletePublishedBefore(
+    &lt;Capturing argument: Instant&gt;
+);</code></pre></figure>
+<p>Green is the class below: 1 run, 0 failures. Is the captor worth it, when <code>any()</code> would do? I typed <code>plus</code> instead of <code>minus</code> to find out:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">Expecting actual:
+  2026-12-22T05:48:25.235092Z
+to be close to:
+  2026-12-08T05:48:25.325992Z
+within 5 Seconds but difference was 1209599 Seconds</code></pre></figure>
+<p>That one-word slip would delete <em>every</em> published row, every night. With <code>any()</code> the test would have passed.</p></details></div>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxCleanup.java</figcaption>
 <pre><code class="language-java">package com.amigoscode.outbox;
 
@@ -1195,110 +1459,15 @@ public class OutboxCleanup {
 </div>
 
 <ol class="steps">
-<li><h4>RetryBackoffTest: a pure unit test</h4>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/RetryBackoffTest.java</figcaption>
-<pre><code class="language-java">package com.amigoscode.outbox;
-
-import org.junit.jupiter.api.Test;
-
-import java.time.Duration;
-
-import static org.assertj.core.api.Assertions.assertThat;
-
-/** The backoff formula is a pure function: no mocks, no clock, just numbers. */
-class RetryBackoffTest {
-
-    @Test
-    void backoffDoublesUpToTheCapWithEqualJitter() {
-        RetryBackoff backoff = new RetryBackoff(Duration.ofMillis(500), Duration.ofSeconds(60));
-
-        // random = 0.999... -&gt; the full base: 0.5s, 1s, 2s, 4s ... capped at 60s
-        assertThat(backoff.delayAfter(1, 0.999_999)).isEqualTo(Duration.ofMillis(500));
-        assertThat(backoff.delayAfter(2, 0.999_999)).isEqualTo(Duration.ofSeconds(1));
-        assertThat(backoff.delayAfter(4, 0.999_999)).isEqualTo(Duration.ofSeconds(4));
-        assertThat(backoff.delayAfter(8, 0.999_999)).isEqualTo(Duration.ofSeconds(60));   // 64s, capped
-        assertThat(backoff.delayAfter(1_000, 0.999_999)).isEqualTo(Duration.ofSeconds(60));
-        // random = 0 -&gt; half the base: jitter never makes the wait shorter than that
-        assertThat(backoff.delayAfter(1, 0.0)).isEqualTo(Duration.ofMillis(250));
-        assertThat(backoff.delayAfter(1_000, 0.0)).isEqualTo(Duration.ofSeconds(30));
-    }
-}</code></pre></figure>
-<p>No setup, no mocks, no Spring. Arrange is one line, act and assert are combined, and the comments explain the numbers. <code>0.999_999</code> gives (almost) the full base, <code>0.0</code> the half. That's the payoff of passing randomness in: the test is deterministic. If this test fails, the bug is in eleven lines of code, which is the whole point of unit tests: <em>precise</em> failures.</p>
-</li>
-<li><h4>OutboxRelayTest: the loop, with test doubles</h4>
-<p>The relay's decisions (send in order, mark published, stop on failure, never give up) are logic. We can test logic without a broker or a database by replacing them with Mockito mocks. Here's the setup and two of the repo's four tests, trimmed to this chapter's constructor (the repo version also hands in a <code>SimpleMeterRegistry</code> and a <code>TestObservationRegistry</code> and asserts on counters; that arrives in Chapter 21):</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/outbox/OutboxRelayTest.java (excerpt, for now)</figcaption>
-<pre><code class="language-java">/** Pure unit test of the relay loop: Kafka and the database are mocked. */
-@ExtendWith(MockitoExtension.class)
-class OutboxRelayTest {
-
-    private static final String TOPIC = "customer.events";
-
-    @Mock
-    private OutboxRepository outboxRepository;
-    @Mock
-    private KafkaTemplate&lt;String, String&gt; kafkaTemplate;
-    @Mock
-    private PlatformTransactionManager transactionManager;
-
-    private OutboxRelay underTest;
-
-    private final OutboxMessage first = message("1");
-    private final OutboxMessage second = message("2");
-
-    @BeforeEach
-    void setUp() {
-        // TransactionTemplate works with any PlatformTransactionManager, even a mock
-        when(transactionManager.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
-        underTest = new OutboxRelay(outboxRepository, kafkaTemplate, transactionManager,
-                new OutboxProperties(100, Duration.ofSeconds(1), Duration.ofDays(7),
-                        new OutboxProperties.Relay(true, Duration.ofMillis(500), Duration.ofSeconds(60))), TOPIC);
-    }
-
-    @Test
-    void sendsEachRowKeyedByAggregateIdAndMarksItPublished() {
-        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
-        when(kafkaTemplate.send(TOPIC, "1", first.payload())).thenReturn(ack(first));
-        when(kafkaTemplate.send(TOPIC, "2", second.payload())).thenReturn(ack(second));
-
-        underTest.relay();
-
-        InOrder inOrder = inOrder(kafkaTemplate, outboxRepository, transactionManager);
-        inOrder.verify(kafkaTemplate).send(TOPIC, "1", first.payload());
-        inOrder.verify(outboxRepository).markPublished(first.id());
-        inOrder.verify(kafkaTemplate).send(TOPIC, "2", second.payload());
-        inOrder.verify(outboxRepository).markPublished(second.id());
-        inOrder.verify(transactionManager).commit(any());
-    }
-
-    @Test
-    void failedSendSchedulesARetryWithBackoffAndStopsTheBatch() {
-        when(outboxRepository.lockUnpublishedBatch(100)).thenReturn(List.of(first, second));
-        when(kafkaTemplate.send(TOPIC, "1", first.payload()))
-                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
-
-        underTest.relay();
-
-        // first failure: 0.5s base, "equal jitter" makes it 250..500ms
-        ArgumentCaptor&lt;Duration&gt; delay = ArgumentCaptor.forClass(Duration.class);
-        verify(outboxRepository).scheduleRetry(eq(first.id()), delay.capture());
-        assertThat(delay.getValue()).isBetween(Duration.ofMillis(250), Duration.ofMillis(500));
-        verify(outboxRepository, never()).markPublished(any());
-        // the second row is left for the next run
-        verify(kafkaTemplate, never()).send(TOPIC, "2", second.payload());
-    }
-
-    // ... longOutageNeverParksTheRowAndBackoffIsCapped, nothingToDoWhenOutboxIsEmpty,
-    //     and the helpers message(..), withAttempts(..), ack(..) - see the repo
-}</code></pre></figure>
-<p>Dissecting it:</p>
+<li><h4>The two unit tests you already have</h4>
+<p><code>RetryBackoffTest</code> and <code>OutboxRelayTest</code> led the way in <a href="#tdd-backoff">Step 4</a>, so they're done. Look back at them now as <em>kinds</em> of test. <code>RetryBackoffTest</code> is the purest there is: no setup, no mocks, no Spring, and <code>0.999_999</code> or <code>0.0</code> instead of real randomness. If it fails, the bug is in eleven lines of code, which is the whole point of unit tests: <em>precise</em> failures. <code>OutboxRelayTest</code> needs stand-ins for Kafka and the database:</p>
 <ul>
   <li><strong>The doubles.</strong> <code>@Mock</code> creates <em>mocks</em>: stubs that also record calls. We stub (<code>when(...).thenReturn(...)</code>) to arrange the world and verify to assert behaviour. A failed send is just <code>CompletableFuture.failedFuture(...)</code>, so no broker needs to die.</li>
   <li><strong>The mocked transaction manager.</strong> <code>TransactionTemplate</code> only talks to the <code>PlatformTransactionManager</code> interface. Returning a <code>SimpleTransactionStatus</code> lets it "begin", and we can verify it committed. This is the payoff of the <code>TransactionTemplate</code> choice: an annotation-driven transaction would need a Spring context to test at all.</li>
-  <li><strong><code>InOrder</code>.</strong> The order is the point: send, <em>then</em> mark published, and commit last. Mark-before-send would lose events on a crash, and only an ordered verification catches that.</li>
+  <li><strong><code>InOrder</code>.</strong> The order is the point: send, <em>then</em> mark published, and commit last. Mark-before-send would lose events on a crash, and only an ordered verification catches that. I swapped the two lines to check: 3 of the 4 tests went red.</li>
   <li><strong>What it can't prove.</strong> The repository is a mock, so the SQL never runs. Whether the claim query really keeps per-customer order is untested here. That's the next test's job.</li>
 </ul>
-<p>The repo's third test, <code>longOutageNeverParksTheRowAndBackoffIsCapped</code>, simulates 15 failed runs (more than the old max of 10) by feeding the relay the row with a growing <code>attempts</code> count, then lets Kafka "come back" and checks the row was published and every captured delay stayed at or below 60 s. It's the regression test for the gotcha above. A regression test is named after the bug it prevents, so nobody "simplifies" it away.</p>
+<p>The repo's third test, <code>longOutageNeverParksTheRowAndBackoffIsCapped</code>, simulates 15 failed runs (more than the old max of 10) by feeding the relay the row with a growing <code>attempts</code> count, then lets Kafka "come back" and checks the row was published and every captured delay stayed at or below 60 s. It's the regression test for the gotcha above. A regression test is named after the bug it prevents, so nobody "simplifies" it away. It was <strong>born green</strong>: our relay never had a limit. A test that has never failed deserves suspicion, so I put the old bug back (give up at ten attempts) and got the red it exists for: <code>TooFewActualInvocations: outboxRepository.scheduleRetry(…) Wanted 15 times … But was 10 times</code>. Do this for every test that passes the first time you run it.</p>
 </li>
 <li><h4>OutboxRelayPostgresTest: real database, fake Kafka</h4>
 <p>Here's the question unit tests can't answer: <em>does the SQL do what the comments say?</em> Mocking the repository would test our assumptions about the SQL, which is circular. So this test runs the real <code>OutboxRepository</code> and the real <code>OutboxRelay</code> against a real Postgres 19 from Testcontainers, and fakes only Kafka, because Kafka isn't what we're testing and a fake lets us make it fail on cue.</p>
@@ -2034,6 +2203,7 @@ class OutboxHealthIndicator implements HealthIndicator {
   <li>writes each event in the <strong>same transaction</strong> as the change it describes, so they commit or vanish together, enforced by <code>Propagation.MANDATORY</code>;</li>
   <li>relays events with a poller that <strong>shares work</strong> across instances (<code>SKIP LOCKED</code>), <strong>keeps per-customer order</strong> (oldest-per-aggregate), and <strong>never gives up</strong> (capped exponential backoff with jitter);</li>
   <li>publishes a plain-JSON contract keyed by customer id, guarded by a <code>@JsonTest</code> and a full Testcontainers Kafka test;</li>
+  <li>grew by <strong>TDD</strong> where the decisions are: the backoff formula in three cycles, the relay loop in two, and one mutation to prove a born-green test can fail;</li>
   <li>has an optional MSK in Terraform, with a container standing in on LocalStack.</li>
 </ul>
 <p>The delivery guarantee is at-least-once, which hands a promise to whoever consumes these events: <em>handle duplicates</em>. In <a href="18-notification-service.html">Chapter 18</a> we build that consumer from an empty folder: a second Spring Boot service with its own database, an idempotent inbox, retries and a dead letter topic, and Terraform that gives each service its own database role.</p>

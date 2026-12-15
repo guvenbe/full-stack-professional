@@ -78,6 +78,7 @@
   <li>Learn the five test doubles (dummy, stub, spy, mock, fake) and spot them in our code.</li>
   <li>Compare the pyramid, the trophy and the honeycomb, and see which shape <em>this</em> system ends up with, using the final verified totals.</li>
   <li>Cover the craft: Arrange-Act-Assert, naming, flakiness, coverage.</li>
+  <li>Learn TDD (red, green, refactor) on a tiny kata, so we can use it in Spring, React, Angular, Rust and Terraform.</li>
   <li>Build the test map: every chapter, test type, tool and example class.</li>
 </ul>
 <p>"Done" means you can look at any test in this course and say what kind it is, what it proves, and why a cheaper test wouldn't do. The two exercises at the end check exactly that.</p>
@@ -677,7 +678,7 @@ verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email
 <p>A test name is the first thing you read when it fails. Compare <code>test3()</code> with <code>whenOutboxInsertFails_customerInsertIsRolledBack_butAuditRowSurvives()</code>. The second tells you the scenario and the expected behaviour without opening the file. Our suites use three styles, and all three work: descriptive method names in Java (<code>duplicateEventIsProcessedOnlyOnce</code>), <code>@DisplayName("2. update a customer's name and see the card change")</code> in the E2E suite, and plain sentences in JavaScript (<code>it('keeps the Login button disabled until the form is valid')</code>). Pick one per codebase and keep to it.</p>
 
 <h3 id="first">F.I.R.S.T.</h3>
-<p>A handy acronym for unit tests (and a decent checklist for the others): <strong>Fast</strong> (milliseconds, so you run them constantly), <strong>Isolated</strong> (no test depends on another's leftovers or order), <strong>Repeatable</strong> (same result on every machine, every time), <strong>Self-validating</strong> (pass or fail, no reading logs to decide) and <strong>Timely</strong> (written with the code, not weeks later). That last one is why this course writes each test right after the code it proves, never in a "testing chapter" at the end.</p>
+<p>A handy acronym for unit tests (and a decent checklist for the others): <strong>Fast</strong> (milliseconds, so you run them constantly), <strong>Isolated</strong> (no test depends on another's leftovers or order), <strong>Repeatable</strong> (same result on every machine, every time), <strong>Self-validating</strong> (pass or fail, no reading logs to decide) and <strong>Timely</strong> (written with the code, not weeks later). That last one is why this course keeps every test beside the code it proves, never in a "testing chapter" at the end. The strictest form of timely is writing the test <em>first</em>, which is the next section.</p>
 
 <div class="callout vim">
   <p class="t">In nvim: running tests without leaving the editor</p>
@@ -688,6 +689,107 @@ verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email
     <li>These need the <code>test.core</code> extra from Chapter 2 (and the Vitest adapter for React)</li>
   </ul>
 </div>
+
+<h2 id="tdd">TDD: Red / Green / Refactor</h2>
+<p>So far we've talked about <em>which</em> test to write. Test-driven development is about <em>when</em>: you write the test first, watch it fail, then write just enough code to make it pass. It's a design habit that happens to leave tests behind. Writing the test first forces you to decide what the code should do, and how a caller will use it, before you fall in love with an implementation.</p>
+<ol>
+  <li><strong>Test list.</strong> Write down the behaviours you can think of, in plain words. Pick the simplest one.</li>
+  <li><strong>Red.</strong> Write one test and run it. It must fail, and for the reason you expect.</li>
+  <li><strong>Green.</strong> Write the least code that passes. Ugly is allowed; more than the test asked for isn't.</li>
+  <li><strong>Refactor.</strong> Clean up names, duplication and structure while every test stays green. Behaviour doesn't change in this step.</li>
+  <li>Cross it off the list, add anything you discovered, and go round again. A round should take minutes.</li>
+</ol>
+
+<h3 id="tdd-kata">A five-minute kata, with the real output</h3>
+<p>Let's feel the rhythm on something tiny before we use it on real code: the initials for an avatar. You only need Node. This is practice code, so make it in a scratch folder; it isn't part of the repo. Our test list: first letter of each name, works for anyone, ignores extra spaces.</p>
+<p><strong>Red.</strong> The test comes first, next to a stub that returns an empty string, so we get a failed assertion and not just "module not found".</p>
+<figure class="code"><figcaption>initials.test.mjs</figcaption>
+<pre><code class="language-javascript">import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { initials } from './initials.mjs';
+
+test('takes the first letter of each name', () =&gt; {
+  assert.equal(initials('Ada Lovelace'), 'AL');
+});
+</code></pre></figure>
+<figure class="code"><figcaption>initials.mjs (the stub)</figcaption>
+<pre><code class="language-javascript">export const initials = () =&gt; '';
+</code></pre></figure>
+<figure class="code"><figcaption>node --test initials.test.mjs (trimmed)</figcaption>
+<pre><code class="language-text">✖ takes the first letter of each name
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  '' !== 'AL'
+</code></pre></figure>
+<p>Read the message. It says we got an empty string and wanted <code>AL</code>, which is exactly what's missing. That's a good red. A typo in an import is also red, but it tells you nothing about behaviour.</p>
+<p><strong>Green.</strong> The least code that passes is a cheat: <code>export const initials = () =&gt; 'AL';</code>. The test passes. It feels silly, and that's the point: one example doesn't pin the behaviour down. So we add a second one, a move called <strong>triangulation</strong>:</p>
+<figure class="code"><figcaption>initials.test.mjs (added)</figcaption>
+<pre><code class="language-javascript">test('works for a different person', () =&gt; {
+  assert.equal(initials('Grace Hopper'), 'GH');
+});
+</code></pre></figure>
+<figure class="code"><figcaption>Output (trimmed)</figcaption>
+<pre><code class="language-text">✔ takes the first letter of each name
+✖ works for a different person
+  'AL' !== 'GH'
+</code></pre></figure>
+<p>Now the cheat can't survive, and we write the real thing:</p>
+<figure class="code"><figcaption>initials.mjs</figcaption>
+<pre><code class="language-javascript">export const initials = (name) =&gt; name.split(' ').map((part) =&gt; part[0]).join('');
+</code></pre></figure>
+<p>Two tests, two passes. Next on the list, extra spaces:</p>
+<figure class="code"><figcaption>initials.test.mjs (added)</figcaption>
+<pre><code class="language-javascript">test('ignores extra spaces', () =&gt; {
+  assert.equal(initials('  Ada   Lovelace '), 'AL');
+});
+</code></pre></figure>
+<figure class="code"><figcaption>Output (trimmed)</figcaption>
+<pre><code class="language-text">✔ takes the first letter of each name
+✔ works for a different person
+✔ ignores extra spaces
+</code></pre></figure>
+<p>It passed straight away. I expected red when I ran this, and that's worth stopping for. A test that has never failed hasn't proved it <em>can</em> fail. Here it's a fluke of JavaScript: splitting leaves empty strings, <code>''[0]</code> is <code>undefined</code>, and <code>join</code> turns <code>undefined</code> into nothing. Correct, but by accident.</p>
+<p><strong>Refactor.</strong> With three green tests behind us we can say what we mean, and run them again (still three passes):</p>
+<figure class="code"><figcaption>initials.mjs (final)</figcaption>
+<pre><code class="language-javascript">export const initials = (name) =&gt;
+  name.trim().split(/\s+/).map((part) =&gt; part[0]).join('');
+</code></pre></figure>
+<div class="callout tip"><p class="t">When a new test passes on arrival</p><p>Break the code on purpose, check the test goes red, then put the code back. If you can't make it fail, the test is asserting nothing. Delete it or fix it.</p></div>
+
+<h3 id="tdd-directions">Inside-out, outside-in, and bugs</h3>
+<ul>
+  <li><strong>Inside-out</strong> starts from the rules (a service, a pure function) and builds up to the edges. Few test doubles. Good when the logic is the hard part.</li>
+  <li><strong>Outside-in</strong> starts from what the user or caller sees (an HTTP response, a screen, a browser journey). That outer test stays red while you drive the inner pieces with quick unit tests, and goes green at the end. Good when the interface is what matters.</li>
+  <li><strong>Bug-fix TDD</strong> is the version to adopt even if you skip the rest: reproduce the bug as a failing test, then fix it. You've proved you understood the bug, and it can't come back quietly.</li>
+</ul>
+
+<h3 id="tdd-map">Where we do it in this course</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Technology</th><th>A red looks like</th><th>Fast loop</th><th>Worked cycles</th></tr></thead>
+<tbody>
+<tr><td>Spring Boot</td><td>an AssertJ or Mockito failure; a wrong status in a slice test</td><td><code>mvn test -Dtest=CustomerServiceTest</code></td><td>Chapters <a href="05-customer-api.html">5</a>, <a href="06-postgres-flyway.html">6</a>, <a href="09-security-jwt.html">9</a>, <a href="11-transactions.html">11</a>, <a href="17-kafka-outbox.html">17</a>, <a href="18-notification-service.html">18</a></td></tr>
+<tr><td>Terraform</td><td>undeclared resource; failed <code>assert</code>; missing expected failure</td><td><code>terraform test</code> with a mock provider</td><td><a href="08-terraform-foundations.html#tdd">Chapter 8</a></td></tr>
+<tr><td>React</td><td>Testing Library can't find the element</td><td><code>npx vitest</code> (watch mode)</td><td>Chapters <a href="13-react-app.html">13</a>, <a href="14-react-testing-deploy.html">14</a>, <a href="19-activity-contracts.html">19</a></td></tr>
+<tr><td>Angular</td><td><code>HttpTestingController</code> found no matching request</td><td><code>ng test</code> (watch mode)</td><td>Chapters <a href="15-angular-app.html#tdd">15</a>, <a href="16-angular-testing.html#tdd-bugfix">16</a>, <a href="19-activity-contracts.html">19</a></td></tr>
+<tr><td>AI assistant</td><td>wrong rank or score; an eval below its threshold</td><td>one JUnit class with fakes</td><td><a href="22-ai-assistant.html#tdd">Chapter 22</a></td></tr>
+<tr><td>Rust</td><td>a compile error, then a <code>todo!()</code> panic, then an assertion</td><td><code>cargo test --lib name</code></td><td><a href="23-rust-realtime.html#tdd">Chapter 23</a></td></tr>
+</tbody>
+</table></div>
+<p>We don't replay every line of the project this way; you'd be reading red output for a month. Each of those chapters takes its most interesting pieces through full cycles, and the other code has its test beside it. When you build along, try going test-first on those too.</p>
+<div class="callout senior"><p class="t">Senior's note: where I don't use TDD</p><p>Styling, layout, config files, and spikes where I don't yet know what's possible. For a spike I'll hack until I understand the problem, throw the code away, and start again with a test. And don't treat TDD as a purity contest: nobody reviewing your pull request can see which came first. What they can see is whether each test would fail if the behaviour broke.</p></div>
+<div class="callout fact"><p class="t">Fun fact</p><p>Kent Beck, who popularised TDD with Extreme Programming, describes it as a <em>re</em>discovery. He'd read an old programming book that suggested typing the expected output tape by hand first, and then programming until the real tape matched.</p></div>
+<div class="exercise"><p class="t">One more lap, test-first</p><p>Add a rule to the kata: a single name gives its first letter in upper case, so <code>initials('ada')</code> is <code>A</code>. Write the test, see it fail, then fix it.</p>
+<details><summary>Hint</summary><p>Before running it, predict the two values in the failure message.</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>Test, then code</figcaption>
+<pre><code class="language-javascript">test('uses upper case', () =&gt; {
+  assert.equal(initials('ada'), 'A');
+});
+// red:  'a' !== 'A'
+
+export const initials = (name) =&gt;
+  name.trim().split(/\s+/).map((part) =&gt; part[0].toUpperCase()).join('');
+</code></pre></figure>
+<p>If your prediction matched the message, your mental model of the code was right. That's the quiet benefit of looking at every red.</p></details></div>
 
 <h2 id="flaky">Flakiness: the test that cries wolf</h2>
 <p>A flaky test passes and fails on the same code. It's worse than no test, because it teaches the team to ignore red builds, and then a real failure gets ignored too. Almost all flakiness comes from five sources, and this codebase has a defence for each:</p>
@@ -759,7 +861,7 @@ verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email
 </div>
 
 <h2 id="map">The test map: every chapter, kind, tool and class</h2>
-<p>Here's the plan for the rest of the course, as a table you can come back to. Each row is a test you'll write <em>in that chapter</em>, right after the code it proves.</p>
+<p>Here's the plan for the rest of the course, as a table you can come back to. Each row is a test you'll write <em>in that chapter</em>, next to the code it proves, and <a href="#tdd">before it</a> where we work test-first.</p>
 
 <div class="scroll"><table class="stack">
 <thead><tr><th>Ch</th><th>What we test</th><th>Kind</th><th>Tools</th><th>Example class / file</th></tr></thead>
@@ -902,6 +1004,7 @@ verify(auditLogService).record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email
   <li>Dummies fill parameters, stubs answer, spies wrap the real thing, mocks verify interactions, fakes are simplified working implementations. Mock what you own.</li>
   <li>Pyramid, trophy and honeycomb describe different costs and kinds of code. This system is a honeycomb with a solid unit floor for the Spring services, trophies for the frontends, closer to a pyramid in Rust, and a skinny E2E tip: about 453 checks in total.</li>
   <li>Defend against flakiness with Awaitility and web-first assertions instead of sleeps, unique data per test, random ports and injected randomness.</li>
+  <li>TDD: list the behaviours, write one failing test, pass it with the least code, tidy up while green. Always look at the red before you trust the green.</li>
   <li>Coverage finds blind spots; it isn't a goal.</li>
   <li>The test map says which test you'll write in which chapter, with which tool.</li>
 </ul>

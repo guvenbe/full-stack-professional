@@ -471,6 +471,15 @@ void willThrowWhenEmailExistsWhileAddingACustomer() {
   <li>Fancy a better name for a test? <kbd>Space</kbd><kbd>c</kbd><kbd>r</kbd> on the method name renames it</li>
 </ul></div>
 
+<h2 id="tdd">TDD: write the test first</h2>
+<p>This course adds tests to code that already exists, so the code usually comes first here. On new work, try the other order, known as test-driven development:</p>
+<ol>
+  <li><strong>Red:</strong> write one small test for behaviour you don't have yet. Run it and read the failure. It should fail for the reason you expect.</li>
+  <li><strong>Green:</strong> write the least code that passes.</li>
+  <li><strong>Refactor:</strong> tidy up while everything stays green, then pick the next behaviour.</li>
+</ol>
+<p>On an existing codebase like this one, start with bugs: reproduce the bug as a failing test, then fix it. For worked cycles with real failure output in Spring, React, Angular, Rust and Terraform, see <a href="../tutorial-greenfield/03-testing-mindset.html#tdd">Course 2, Chapter 3</a>, which links to each one.</p>
+
 <h2 id="coverage">Coverage is a smoke alarm, not a score</h2>
 <p>Coverage tools record which lines (and branches) ran during the tests. The backend uses <strong>JaCoCo</strong>: a Java agent attached to both surefire and failsafe writes <code>target/jacoco.exec</code>, and <code>mvn verify</code> turns it into an HTML report at <code>backend/target/site/jacoco/index.html</code>. The React app uses Vitest's <strong>v8</strong> provider (<code>npm run coverage</code>), which reads coverage straight from the V8 JavaScript engine. CI uploads both reports as build artifacts.</p>
 <p>Here's what coverage can and can't tell you:</p>
@@ -601,6 +610,7 @@ open target/pit-reports/index.html</code></pre>
   <li>Dummy, stub, spy, mock and fake are different tools. Stub the boundary, mock side effects you must verify, keep real objects inside.</li>
   <li>Real Postgres beats H2 because our SQL uses Postgres features, and a test on a different engine can lie.</li>
   <li>No sleeps, fixed clocks, unique data, isolated state. Name tests after behaviour.</li>
+  <li>TDD is red, green, refactor. On existing code, begin by turning each bug into a failing test.</li>
   <li>Coverage points at gaps; mutation testing checks the tests have teeth.</li>
 </ul>
 <p>Next up, we stop talking and start writing: <a href="04-backend-testing.html">Chapter 4</a> builds every kind of backend test from this map, one step at a time.</p>

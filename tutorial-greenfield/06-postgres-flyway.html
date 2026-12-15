@@ -13,8 +13,8 @@
     <p class="part-label">Part B · The customer API</p>
     <p class="kicker">Chapter 6</p>
     <h1>Postgres 19, Flyway and Testcontainers: a real database, really tested</h1>
-    <p class="lede">Our customers stop vanishing on restart. We design the table properly, let Flyway own the schema, write two more DAO strategies (hand-written SQL and JPA), and test them against the same Postgres 19 we run in production, started in RAM by Testcontainers.</p>
-    <div class="meta"><span>~100 min</span><span>data modelling</span><span>Postgres 19</span><span>Flyway</span><span>JDBC + JPA</span><span>Testcontainers</span><span>SQL exercises</span></div>
+    <p class="lede">Our customers stop vanishing on restart. We design the table properly, let Flyway own the schema, write two more DAO strategies (hand-written SQL and JPA), and drive and test them against the same Postgres 19 we run in production, started in RAM by Testcontainers.</p>
+    <div class="meta"><span>~100 min</span><span>data modelling</span><span>Postgres 19</span><span>Flyway</span><span>JDBC + JPA</span><span>Testcontainers</span><span>TDD</span><span>SQL exercises</span></div>
   </div>
   <figure>
     <svg viewBox="0 0 520 330" role="img" aria-label="On the left, the running app uses Flyway to migrate a Postgres 19 container from docker compose on port 5332, through either the JDBC or the JPA DAO. On the right, the test JVM starts its own Postgres 19 container through Testcontainers, with its data directory on tmpfs in RAM, and Flyway migrates it too.">
@@ -145,10 +145,11 @@
   <li>Persistence dependencies in the pom, datasource config in <code>application.yml</code>.</li>
   <li>Flyway migrations <code>V1</code> and <code>V2</code>, and a look inside <code>flyway_schema_history</code>.</li>
   <li>SQL exercises against your own database, sprinkled through the chapter.</li>
-  <li><code>CustomerRowMapper</code> + <code>CustomerJDBCDataAccessService</code> (strategy "jdbc").</li>
+  <li>Testcontainers <em>before</em> the DAOs, so a test can come first: <code>SharedContainers</code> on tmpfs, <code>AbstractTestcontainers</code> with <code>@ServiceConnection</code>.</li>
+  <li><code>CustomerRowMapper</code> + <code>CustomerJDBCDataAccessService</code> (strategy "jdbc"), with its partial update driven by TDD against real Postgres, then the rest of the JDBC tests.</li>
   <li>JPA annotations on <code>Customer</code>, <code>CustomerRepository</code>, <code>CustomerJPADataAccessService</code> (strategy "jpa").</li>
   <li>Switch the service to <code>@Qualifier("jdbc")</code>; add <code>RandomCustomerSeeder</code>.</li>
-  <li>Testcontainers: <code>SharedContainers</code> on tmpfs, <code>AbstractTestcontainers</code> with <code>@ServiceConnection</code>, then JDBC tests, a <code>@DataJpaTest</code>, and two small unit tests.</li>
+  <li>A <code>@DataJpaTest</code> and two small unit tests.</li>
   <li>Split fast and slow tests: Surefire for <code>*Test</code>, Failsafe for <code>*IT</code>.</li>
 </ul>
 <p><strong>Done looks like:</strong> <code>mvn -B -ntp verify</code> runs 49 tests, including 23 against a real Postgres 19, in well under a minute; the running app migrates the compose database and survives restarts.</p>
@@ -486,7 +487,207 @@ ROLLBACK</code></pre><p>Without the constraint, every registration reads the who
 
 <div class="callout senior"><p class="t">Senior's note: <code>EXPLAIN</code> is a conversation, not a verdict</p><p>Plans depend on table statistics. On a nearly empty table Postgres often prefers a sequential scan even when an index exists, because reading three pages beats walking a B-tree. Test with realistic volumes (that's what <code>generate_series</code> is for), and use <code>EXPLAIN ANALYZE</code> to see actual times and row counts rather than estimates. Chapter 7 has a whole section on reading plans.</p></div>
 
-<h2 id="jdbc">Step 4: the JDBC DAO and a RowMapper</h2>
+<h2 id="why-real-db">Why test against a real database, not H2</h2>
+<p>The table exists. Next come two DAOs, and we want their tests to come first, so the test database has to come before both. Our service tests mock the DAO, which was right for testing rules, but now the DAO <em>is</em> the thing under test, and the only meaningful question about a DAO is "does it work against the database?". You can't answer that with a mock of <code>JdbcTemplate</code>; you'd just be checking that your SQL string equals your SQL string.</p>
+<p>The classic shortcut is an in-memory database like H2, in "Postgres compatibility mode". It's fast and needs no Docker. And it's a different database pretending to be ours. The features this repo will use are exactly the ones such emulation gets wrong or lacks: <code>JSONB</code> columns and a partial index in the outbox table (Chapter 17), <code>FOR UPDATE SKIP LOCKED</code> in the outbox relay, Postgres-specific error messages that Chapter 11's transaction tests assert on ("cannot execute INSERT in a read-only transaction"), and plain semantics like how <code>COALESCE</code>, <code>RETURNING</code> and sequences behave. A green test on H2 tells you the code works on H2.</p>
+
+<div class="callout theory"><p class="t">Theory: what Testcontainers does</p><p>Testcontainers is a library that talks to your Docker daemon from inside the test JVM. It starts a real container (here <code>postgres:19.0-alpine</code>, the same engine as compose and production), maps its port to a random free port on your machine (so parallel builds never collide), waits until the database is actually accepting connections, and hands you the JDBC URL. It also starts a tiny sidecar container called Ryuk that watches the JVM: when the JVM exits, even if it crashes, Ryuk removes the containers. No leftover databases eating your disk.</p></div>
+
+<figure class="diagram"><svg viewBox="0 0 760 280" role="img" aria-label="The test JVM loads SharedContainers once. It asks the Docker daemon to start postgres:19.0-alpine with its data directory on tmpfs, plus the Ryuk reaper. The container's port 5432 is mapped to a random host port. ServiceConnection hands URL, user and password to Spring's datasource for Spring tests; AbstractTestcontainers builds a JdbcTemplate for plain JDBC tests and runs Flyway. When the JVM exits, Ryuk removes the container.">
+  <defs>
+    <marker id="g06c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g06c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="330" height="240" rx="10"/>
+  <text class="ttl" x="185" y="44" text-anchor="middle">test JVM (mvn test)</text>
+  <rect class="box hl" x="40" y="60" width="290" height="44" rx="8"/>
+  <text class="lbl" x="185" y="80" text-anchor="middle">SharedContainers.POSTGRES</text>
+  <text class="sm" x="185" y="96" text-anchor="middle">static: started once per JVM</text>
+  <rect class="box sky" x="40" y="124" width="135" height="56" rx="8"/>
+  <text class="lbl" x="107" y="146" text-anchor="middle">@ServiceConnection</text>
+  <text class="sm" x="107" y="164" text-anchor="middle">Spring tests</text>
+  <rect class="box sky" x="195" y="124" width="135" height="56" rx="8"/>
+  <text class="lbl" x="262" y="146" text-anchor="middle">getJdbcTemplate()</text>
+  <text class="sm" x="262" y="164" text-anchor="middle">plain JDBC tests</text>
+  <text class="sm" x="185" y="210" text-anchor="middle">Flyway migrates the container</text>
+  <text class="sm" x="185" y="228" text-anchor="middle">before the first test</text>
+  <rect class="box" x="430" y="20" width="310" height="240" rx="10"/>
+  <text class="ttl" x="585" y="44" text-anchor="middle">Docker</text>
+  <rect class="box hl" x="450" y="60" width="270" height="70" rx="8"/>
+  <text class="lbl" x="585" y="82" text-anchor="middle">postgres:19.0-alpine</text>
+  <text class="sm" x="585" y="100" text-anchor="middle">5432 mapped to a random port</text>
+  <text class="sm acc" x="585" y="118" text-anchor="middle">/var/lib/postgresql on tmpfs (RAM)</text>
+  <rect class="box" x="450" y="160" width="270" height="56" rx="8"/>
+  <text class="lbl" x="585" y="182" text-anchor="middle">testcontainers/ryuk</text>
+  <text class="sm" x="585" y="200" text-anchor="middle">removes containers when the JVM exits</text>
+  <path class="ln acc" d="M330 82H446" marker-end="url(#g06c-b)"/>
+  <text class="sm" x="388" y="74" text-anchor="middle">start</text>
+  <path class="ln" d="M446 110L334 150" marker-end="url(#g06c-a)"/>
+  <text class="sm" x="388" y="146" text-anchor="middle">JDBC URL</text>
+  <path class="ln dash" d="M350 190H446" marker-end="url(#g06c-a)"/>
+  <text class="sm" x="398" y="184" text-anchor="middle">watched</text>
+</svg><figcaption>One Postgres per test run, in RAM, wired into both Spring tests and plain JDBC tests, cleaned up automatically.</figcaption></figure>
+
+<h3>Integration vs unit: the trade-off, made explicit</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>Unit test (mock the DAO)</th><th>Integration test (real Postgres)</th></tr></thead>
+<tbody>
+<tr><td>Speed</td><td>Microseconds per test</td><td>Seconds to start the container once, then milliseconds per test</td></tr>
+<tr><td>Needs</td><td>A JVM</td><td>A JVM and Docker (with free disk)</td></tr>
+<tr><td>Catches</td><td>Logic errors in rules and branching</td><td>Wrong SQL, wrong column names, type mismatches, constraint violations, mapping bugs, migration errors</td></tr>
+<tr><td>Can't catch</td><td>Anything about the database</td><td>Which business rule should apply (too slow to test every branch this way)</td></tr>
+<tr><td>Failure tells you</td><td>Exactly which rule broke</td><td>Something between your code and the database broke</td></tr>
+<tr><td>Our examples</td><td><code>CustomerServiceTest</code>, <code>CustomerRowMapperTest</code>, <code>CustomerJPADataAccessServiceTest</code></td><td><code>CustomerJDBCDataAccessServiceTest</code>, <code>CustomerRepositoryTest</code>, <code>TestcontainersTest</code></td></tr>
+</tbody></table></div>
+<div class="bars">
+  <div class="row"><span>Unit (service)</span><div class="track"><div class="fill" style="width:12%">0.2 s for 13</div></div></div>
+  <div class="row"><span>JDBC on Postgres</span><div class="track"><div class="fill acc" style="width:20%">0.5 s for 14 (container already up)</div></div></div>
+  <div class="row"><span>Container start</span><div class="track"><div class="fill acc" style="width:55%">~3 s, once per run</div></div></div>
+  <div class="row"><span>@DataJpaTest</span><div class="track"><div class="fill acc" style="width:65%">~5 s (JPA context)</div></div></div>
+</div>
+<p>Those are real timings from the checkpoint run below. The surprise for most people: once the container is up, integration tests against Postgres are almost as fast as unit tests. The cost is the one-time start and the Docker dependency. That's why the repo starts the container <em>once</em>.</p>
+<div class="callout senior"><p class="t">Senior's note: test each thing at the cheapest level that can see it</p><p>The rule "duplicate email is rejected" is tested 3 times in this repo, at 3 levels, and that's not redundancy. The unit test proves the service's logic in a millisecond. The slice test proves it becomes a 409. The integration test (Chapter 9's <code>CustomerIT</code>) proves the whole path works with a real database. What I don't do is test every branch of the service against Postgres: that's slow and the failures are vague. Logic goes down the pyramid, wiring goes up.</p></div>
+
+<h2 id="shared-containers">Step 4: SharedContainers, on tmpfs</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java (for now: Postgres only; Chapter 17 adds Kafka and starts both in parallel)</figcaption>
+<pre><code class="language-java">package com.amigoscode.testsupport;
+
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.util.Map;
+
+/**
+ * "Singleton containers" pattern: one Postgres for the WHOLE test JVM, started
+ * once on first use and stopped by Testcontainers' Ryuk sidecar when the JVM
+ * exits. Much faster than @Testcontainers/@Container, which starts and stops
+ * containers for every test class.
+ * For now: Postgres only. Chapter 17 adds Kafka next to it.
+ */
+public final class SharedContainers {
+
+    // Testcontainers 2.x: package org.testcontainers.postgresql, no more generic self-type
+    public static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer("postgres:19.0-alpine")
+                    .withDatabaseName("amigoscode-test")
+                    .withUsername("amigoscode")
+                    .withPassword("password")
+                    // tmpfs: the data directory lives in RAM. Faster, and nothing is written to Docker's disk.
+                    // Since Postgres 18 the image keeps data under /var/lib/postgresql/&lt;major&gt;/docker.
+                    .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+    static {
+        POSTGRES.start();
+    }
+
+    private SharedContainers() {
+    }
+}</code></pre></figure>
+<ul>
+  <li><strong>Singleton containers.</strong> The container is a <code>static final</code> field started in a <code>static</code> block, so it starts the first time any test touches the class and lives until the JVM exits. The alternative, <code>@Testcontainers</code> + <code>@Container</code> on each test class, starts and stops a database per class. With five database test classes, that's five Postgres boots instead of one.</li>
+  <li><code>PostgreSQLContainer</code> lives in <code>org.testcontainers.postgresql</code> in Testcontainers 2, and lost its self-referencing generic (Boot 3 code says <code>PostgreSQLContainer&lt;?&gt;</code>).</li>
+  <li><code>"postgres:19.0-alpine"</code>: the same version as compose. Pinned, so your tests can't change behaviour on a random Tuesday when a new image is published.</li>
+</ul>
+
+<h3>The disk-full lesson: why tmpfs</h3>
+<p>Remember the <code>No space left on device</code> from the compose step? This repo hit the same wall in its test suite during the Boot 4 upgrade: Testcontainers failed with <code>initdb: could not create directory ... No space left on device</code>, because Docker Desktop's VM disk was at 100%. Every test run created a fresh Postgres data directory (tens of megabytes of files) on that disk, and the Kafka container added its log directories.</p>
+<p>The fix is one line: <code>.withTmpFs(Map.of("/var/lib/postgresql", "rw"))</code>. <strong>tmpfs</strong> is a filesystem that lives in RAM. The container's data directory is mounted there, so Postgres never writes to Docker's disk at all. It's also faster (no disk I/O for <code>initdb</code> or for every commit), and losing the data at the end is exactly what you want from a test database. It even fits the Postgres 18+ layout: mount the parent <code>/var/lib/postgresql</code> and the <code>19/docker</code> directory gets created inside the tmpfs.</p>
+<p>This chapter's checkpoint ran on the very machine where the compose volume failed to initialise. The Testcontainers database, on tmpfs, started fine.</p>
+<div class="callout warn"><p class="t">Gotcha: tmpfs is RAM</p><p>A test database with a few thousand rows uses a few dozen megabytes, no problem. If you load millions of rows in a test, that's memory inside Docker's VM. And never use tmpfs for anything you want to keep: that's what compose's named volume is for.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Want the container to survive between test runs (saving the start time while you iterate)? Put <code>testcontainers.reuse.enable=true</code> in <code>~/.testcontainers.properties</code> and add <code>.withReuse(true)</code> to the container. The final <code>SharedContainers</code> mentions this in its Javadoc. It's a local-only convenience: leave it off in CI, and remember that a reused database keeps its data between runs, so your tests must not assume an empty table (ours don't, see below).</p></div>
+
+<h2 id="service-connection">Step 5: @ServiceConnection and the test base class</h2>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractTestcontainers.java (final: this matches the repo)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import com.amigoscode.testsupport.SharedContainers;
+import net.datafaker.Faker;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.springframework.boot.jdbc.DataSourceBuilder;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import javax.sql.DataSource;
+
+/**
+ * Base class for persistence tests that only need PostgreSQL.
+ * &lt;ul&gt;
+ *   &lt;li&gt;Plain (non-Spring) tests use {@link #getJdbcTemplate()}.&lt;/li&gt;
+ *   &lt;li&gt;Spring slice tests such as {@code @DataJpaTest} get their DataSource from
+ *       {@code @ServiceConnection}: no more {@code @DynamicPropertySource}
+ *       boilerplate for url/username/password.&lt;/li&gt;
+ * &lt;/ul&gt;
+ */
+public abstract class AbstractTestcontainers {
+
+    @ServiceConnection
+    protected static final PostgreSQLContainer postgreSQLContainer = SharedContainers.POSTGRES;
+
+    protected static final Faker FAKER = new Faker();
+
+    private static DataSource dataSource;
+
+    @BeforeAll
+    static void beforeAll() {
+        // Spring tests run Flyway themselves; plain JDBC tests need it here.
+        // Flyway is idempotent, so running it again is harmless.
+        Flyway.configure()
+                .dataSource(postgreSQLContainer.getJdbcUrl(),
+                        postgreSQLContainer.getUsername(),
+                        postgreSQLContainer.getPassword())
+                .load()
+                .migrate();
+    }
+
+    private static synchronized DataSource getDataSource() {
+        if (dataSource == null) {
+            dataSource = DataSourceBuilder.create()
+                    .driverClassName(postgreSQLContainer.getDriverClassName())
+                    .url(postgreSQLContainer.getJdbcUrl())
+                    .username(postgreSQLContainer.getUsername())
+                    .password(postgreSQLContainer.getPassword())
+                    .build();
+        }
+        return dataSource;
+    }
+
+    protected static JdbcTemplate getJdbcTemplate() {
+        return new JdbcTemplate(getDataSource());
+    }
+}</code></pre></figure>
+<p>This base class serves two kinds of tests:</p>
+<ul>
+  <li><strong>Spring tests</strong> (like <code>@DataJpaTest</code>) see the <code>@ServiceConnection</code> field. Spring Boot recognises a <code>PostgreSQLContainer</code> and creates connection details from it, so <code>spring.datasource.url</code>, <code>username</code> and <code>password</code> point at the container instead of <code>localhost:5332</code>. Before Boot 3.1 you wrote this by hand:
+<pre><code class="language-java">// the old way, which @ServiceConnection replaces
+@DynamicPropertySource
+static void registerDataSourceProperties(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", postgreSQLContainer::getJdbcUrl);
+    registry.add("spring.datasource.username", postgreSQLContainer::getUsername);
+    registry.add("spring.datasource.password", postgreSQLContainer::getPassword);
+}</code></pre></li>
+  <li><strong>Plain JDBC tests</strong> (no Spring context at all) call <code>getJdbcTemplate()</code>. Since no Spring Boot runs, nobody runs Flyway for them, so <code>@BeforeAll</code> migrates the container. Flyway is idempotent: the second test class finds the history table up to date and does nothing.</li>
+</ul>
+<p>And the smallest possible proof that the plumbing works:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/TestcontainersTest.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode;
+
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+public class TestcontainersTest extends AbstractTestcontainers {
+
+    @Test
+    void canStartPostgresDB() {
+        assertThat(postgreSQLContainer.isRunning()).isTrue();
+        assertThat(postgreSQLContainer.isCreated()).isTrue();
+    }
+
+}</code></pre></figure>
+<p>Kind: a <strong>smoke test</strong> for test infrastructure. When it fails, everything else database-related fails too, and this one's name tells you the real reason ("Docker isn't running") instead of fifty confusing errors.</p>
+
+<h2 id="jdbc">Step 6: the JDBC DAO, with TDD (Red / Green / Refactor) on real Postgres</h2>
 <p>First strategy: hand-written SQL through Spring's <code>JdbcTemplate</code>. You see every query, and there's no magic between your code and the database. The repo's <code>CustomerService</code> uses this one.</p>
 <ol class="steps">
 <li><h4>Give Customer its profileImageId</h4>
@@ -637,34 +838,13 @@ public class CustomerJDBCDataAccessService implements CustomerDao {
         log.debug("deleteCustomerById({}) affected {} row(s)", customerId, result);
     }
 
-    /**
-     * Updates the non-null fields: COALESCE keeps the column's current value
-     * for fields left null. For now no version check (Chapter 11 adds it).
-     */
-    @Override
-    public void updateCustomer(Customer update) {
-        var sql = """
-                UPDATE customer
-                SET name  = COALESCE(?, name),
-                    email = COALESCE(?, email),
-                    age   = COALESCE(?, age)
-                WHERE id = ?
-                """;
-        jdbcTemplate.update(
-                sql,
-                update.getName(),
-                update.getEmail(),
-                update.getAge(),
-                update.getId()
-        );
-    }
+    // updateCustomer is missing on purpose: we'll drive it with a test in a minute
 }</code></pre></figure>
 <p>What a senior notices reading this:</p>
 <ul>
   <li><strong><code>?</code> placeholders everywhere.</strong> Values are sent separately from the SQL text, so a name like <code>Robert'); DROP TABLE customer;--</code> is just a strange name, not an attack. Never build SQL with string concatenation of user input. (<code>SELECT_COLUMNS + " LIMIT 1000"</code> concatenates constants, which is fine.)</li>
   <li><strong>Explicit column lists</strong>, never <code>SELECT *</code>. When Chapter 11 adds a <code>version</code> column, nothing breaks until we choose to read it.</li>
   <li><strong><code>RETURNING id</code></strong>: Postgres returns the generated id from the <code>INSERT</code> itself, one round trip, no "insert then select max(id)" race.</li>
-  <li><strong><code>COALESCE(?, name)</code></strong>: one <code>UPDATE</code> handles every combination of fields; a <code>null</code> parameter means "keep the current value". That matches the service's partial-update semantics from Chapter 5.</li>
   <li><strong><code>LIMIT 1000</code> with no <code>ORDER BY</code></strong>: a safety cap so a big table can't blow up memory. But without <code>ORDER BY</code>, SQL makes no promise about <em>which</em> 1,000 rows you get. I learned that the fun way while preparing this chapter: after seeding 1,000 extra rows, a customer I'd inserted last simply wasn't in <code>GET /api/v1/customers</code>. Real pagination (<code>ORDER BY id LIMIT ? OFFSET ?</code>, or keyset pagination) is the proper fix; the repo keeps the cap.</li>
   <li><strong><code>@Repository("jdbc")</code></strong> also means Spring translates <code>SQLException</code>s into its <code>DataAccessException</code> hierarchy, e.g. a constraint violation becomes <code>DataIntegrityViolationException</code>, regardless of the database vendor.</li>
 </ul>
@@ -677,7 +857,237 @@ public class CustomerJDBCDataAccessService implements CustomerDao {
   <li>The SQL inside text blocks is plain string to jdtls. To test a query, yank it (<kbd>V</kbd> to select lines, <kbd>y</kbd>), open the dadbod UI with <kbd>Space</kbd><kbd>D</kbd>, paste and run it against the compose database</li>
 </ul></div>
 
-<h2 id="jpa">Step 5: the JPA entity, repository and DAO</h2>
+<h3 id="tdd-update">TDD: the partial update, one red at a time</h3>
+<p>The interface has one more method, <code>updateCustomer</code>, and it has a subtle contract: the fields left <code>null</code> must keep their value. That's SQL behaviour, so the test needs a database, and thanks to Steps 4 and 5 we have one. TDD works with a real Postgres just as it does with mocks (the idea is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>); each lap only costs a few seconds more.</p>
+<p>Test list: update only the name; only the email; only the age; all three; none of them (nothing changes, nothing breaks).</p>
+<p><strong>RED.</strong></p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (for now: Ch 10 adds canUpdateProfileImageId, Ch 11 the two version tests)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.AbstractTestcontainers;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
+
+    private CustomerJDBCDataAccessService underTest;
+    private final CustomerRowMapper customerRowMapper = new CustomerRowMapper();
+
+    @BeforeEach
+    void setUp() {
+        underTest = new CustomerJDBCDataAccessService(
+                getJdbcTemplate(),
+                customerRowMapper
+        );
+    }
+
+    @Test
+    void updateCustomerName() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(
+                FAKER.name().fullName(),
+                email,
+                "password", 20,
+                Gender.MALE);
+
+        underTest.insertCustomer(customer);
+
+        int id = underTest.selectAllCustomers()
+                .stream()
+                .filter(c -&gt; c.getEmail().equals(email))
+                .map(Customer::getId)
+                .findFirst()
+                .orElseThrow();
+
+        var newName = "foo";
+
+        // When age is name
+        Customer update = new Customer();
+        update.setId(id);
+        update.setName(newName);
+
+        underTest.updateCustomer(update);
+
+        // Then
+        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
+
+        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
+            assertThat(c.getId()).isEqualTo(id);
+            assertThat(c.getName()).isEqualTo(newName); // change
+            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
+            assertThat(c.getAge()).isEqualTo(customer.getAge());
+        });
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest='CustomerJDBCDataAccessServiceTest#updateCustomerName'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] COMPILATION ERROR :
+[ERROR] .../CustomerJDBCDataAccessService.java:[12,8] com.amigoscode.customer.CustomerJDBCDataAccessService
+  is not abstract and does not override abstract method updateCustomer(com.amigoscode.customer.Customer)
+  in com.amigoscode.customer.CustomerDao</code></pre></figure>
+<p>The compiler goes first, as usual. Add an empty <code>updateCustomer</code> and you get the red we want, from a real table:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerJDBCDataAccessServiceTest.updateCustomerName -- &lt;&lt;&lt; FAILURE!
+expected: "foo"
+ but was: "Luther Kertzmann"
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>(Datafaker invented Luther. Yours will have another name.) Now the obvious SQL:</p>
+<figure class="code"><figcaption>First attempt</figcaption>
+<pre><code class="language-sql">UPDATE customer
+SET name  = ?,
+    email = ?,
+    age   = ?
+WHERE id = ?</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerJDBCDataAccessServiceTest.updateCustomerName -- &lt;&lt;&lt; ERROR!
+org.springframework.dao.DataIntegrityViolationException: PreparedStatementCallback; ...
+ERROR: null value in column "email" of relation "customer" violates not-null constraint
+  Detail: Failing row contains (1, foo, null, password, MALE, null, null).</code></pre></figure>
+<p>Still red, but look who's talking: that's Postgres. We were about to blank out the email and age of anyone who changed their name, and the <code>NOT NULL</code> from V1 stopped us. A mocked <code>JdbcTemplate</code> would have accepted that statement with a smile. This is the whole argument for a real database in one failure.</p>
+<p><strong>GREEN.</strong></p>
+<figure class="code"><figcaption>CustomerJDBCDataAccessService.updateCustomer (for now: Ch 11 adds the version check)</figcaption>
+<pre><code class="language-java">/**
+ * Updates the non-null fields: COALESCE keeps the column's current value
+ * for fields left null. For now no version check (Chapter 11 adds it).
+ */
+@Override
+public void updateCustomer(Customer update) {
+    var sql = """
+            UPDATE customer
+            SET name  = COALESCE(?, name),
+                email = COALESCE(?, email),
+                age   = COALESCE(?, age)
+            WHERE id = ?
+            """;
+    jdbcTemplate.update(
+            sql,
+            update.getName(),
+            update.getEmail(),
+            update.getAge(),
+            update.getId()
+    );
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real: this test plus willUpdateAllPropertiesCustomer)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.161 s</code></pre></figure>
+<p><code>COALESCE(?, name)</code> returns its first non-null argument, so one <code>UPDATE</code> handles every combination of fields, and a <code>null</code> parameter means "keep the current value". That matches the service's partial-update semantics from Chapter 5. The other four items on the list pass without another change. They're still worth having: they pin the combinations.</p>
+<p><strong>REFACTOR.</strong> Nothing in the DAO. In the test, the stream that hunts for the id is clumsy, because <code>insertCustomer</code> returns it: <code>Integer id = underTest.insertCustomer(customer);</code> does the same job. The repo's older tests keep the long form, its newer ones use the short one. Use the short one for yours.</p>
+<div class="callout senior"><p class="t">Senior's note: where TDD fits in persistence code</p><p>Test-first is great for SQL with a decision in it: partial updates, locking, ordering, "only the latest per customer". I don't test-drive a plain <code>SELECT ... WHERE id = ?</code>, and I don't test-drive a migration; there I explore in <code>psql</code> first (that's the spike), then paste the query into the DAO with a test around it. What I never do is test-drive SQL against a mock, because the red and the green would both be about a string.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: keep the database loop short</p><p>Run one method with <code>-Dtest='Class#method'</code>. My single-test runs spent about 4 seconds in the test class, almost all of it starting the container and running Flyway. The <code>withReuse(true)</code> trick from Step 4 removes most of that while you iterate. In nvim, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> repeats the last test after each edit to the SQL.</p></div>
+
+<div class="exercise"><p class="t">Do it test-first: Ada@ and ada@ are the same person</p><p>Today <code>ada@amigoscode.com</code> and <code>ADA@AMIGOSCODE.COM</code> can both sign up. Make <code>existsCustomerWithEmail</code> ignore case. Write the test first, against Postgres, and read the red before you touch the SQL.</p>
+<details><summary>Hint</summary><p>Insert a customer with a lower-case unique email, then ask for <code>email.toUpperCase()</code>. In SQL, compare <code>lower(...)</code> with <code>lower(...)</code>.</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>CustomerJDBCDataAccessServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void existsCustomerWithEmailIgnoresCase() {
+    // Given
+    String email = "ada-" + UUID.randomUUID() + "@amigoscode.com";
+    underTest.insertCustomer(new Customer("Ada", email, "password", 36, Gender.FEMALE));
+
+    // When
+    boolean exists = underTest.existsCustomerWithEmail(email.toUpperCase());
+
+    // Then
+    assertThat(exists).isTrue();
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerJDBCDataAccessServiceTest.existsCustomerWithEmailIgnoresCase -- &lt;&lt;&lt; FAILURE!
+Expecting value to be true but was false</code></pre></figure>
+<figure class="code"><figcaption>existsCustomerWithEmail, green</figcaption>
+<pre><code class="language-sql">SELECT count(id)
+FROM customer
+WHERE lower(email) = lower(?)</code></pre></figure>
+<p>I ran the class with this change: all of this chapter's JDBC tests plus the new one, 15 green. Two things to think about before shipping it. A plain index on <code>email</code> can't serve <code>lower(email)</code>; you'd want an expression index, ideally <code>UNIQUE (lower(email))</code> as <code>CREATE UNIQUE INDEX</code>. And login has to compare the same way. The repo is case-sensitive, so treat this as practice and revert it to stay in step.</p></details></div>
+
+<h2 id="jdbc-tests">Step 7: the rest of the JDBC DAO tests</h2>
+<p><code>updateCustomerName</code> is one of the 14 tests this class has today. Three more, added to the same class:</p>
+<figure class="code"><figcaption>CustomerJDBCDataAccessServiceTest.java (excerpt: 3 of the other 13)</figcaption>
+<pre><code class="language-java">@Test
+void selectCustomerById() {
+    // Given
+    String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+    Customer customer = new Customer(
+            FAKER.name().fullName(),
+            email,
+            "password", 20,
+            Gender.MALE);
+
+    underTest.insertCustomer(customer);
+
+    int id = underTest.selectAllCustomers()
+            .stream()
+            .filter(c -&gt; c.getEmail().equals(email))
+            .map(Customer::getId)
+            .findFirst()
+            .orElseThrow();
+
+    // When
+    Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
+
+    // Then
+    assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
+        assertThat(c.getId()).isEqualTo(id);
+        assertThat(c.getName()).isEqualTo(customer.getName());
+        assertThat(c.getEmail()).isEqualTo(customer.getEmail());
+        assertThat(c.getAge()).isEqualTo(customer.getAge());
+    });
+}
+
+@Test
+void willReturnEmptyWhenSelectCustomerById() {
+    // Given
+    int id = 0;
+
+    // When
+    var actual = underTest.selectCustomerById(id);
+
+    // Then
+    assertThat(actual).isEmpty();
+}
+
+@Test
+void insertCustomerReturnsGeneratedId() {
+    // Given
+    String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+    Customer customer = new Customer(FAKER.name().fullName(), email, "password", 20, Gender.MALE);
+
+    // When
+    Integer id = underTest.insertCustomer(customer);
+
+    // Then
+    assertThat(id).isNotNull();
+    assertThat(underTest.selectCustomerById(id))
+            .hasValueSatisfying(c -&gt; assertThat(c.getEmail()).isEqualTo(email));
+}
+
+// selectAllCustomers, existsPersonWithEmail(+ReturnsFalse...), existsCustomerWithId,
+// existsPersonWithIdWillReturnFalseWhenIdNotPresent, deleteCustomerById,
+// updateCustomerEmail, updateCustomerAge, willUpdateAllPropertiesCustomer,
+// willNotUpdateWhenNothingToUpdate ... (same pattern)</code></pre></figure>
+<p>Kind: <strong>integration test</strong>, the narrow kind: one class (the DAO) plus one real external system (Postgres). No Spring context: the test builds the DAO with <code>new</code>, giving it a real <code>JdbcTemplate</code> and a real <code>RowMapper</code>. What it proves that nothing cheaper can: the SQL is valid Postgres, the column names match, <code>RETURNING id</code> works, <code>COALESCE</code> keeps the fields we didn't send, and the row mapper reads what the insert wrote.</p>
+<h3>Isolation without cleanup</h3>
+<p>All test classes share one database, and these tests never delete anything. How don't they trip over each other? <strong>Unique data.</strong> Every email is <code>FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID()</code>, so each test finds <em>its own</em> rows by email, regardless of what else is in the table. Assertions are about "my row", never "the table has exactly 3 rows". The three classic strategies, for comparison:</p>
+<ul>
+  <li><strong>Unique data per test</strong> (this class): no cleanup, works with parallel tests and with reused containers. Costs a little care in every assertion.</li>
+  <li><strong>Transaction rollback per test</strong> (<code>@DataJpaTest</code> does this, in Step 11): each test runs in a transaction that's rolled back. Clean, but the code under test can't commit, so it can't test commit behaviour.</li>
+  <li><strong>Truncate before each test</strong>: simple to reason about, but serialises tests and is slow on big schemas.</li>
+</ul>
+<p>Note <code>willReturnEmptyWhenSelectCustomerById</code> uses id <code>0</code>: <code>BIGSERIAL</code> starts at 1, so 0 can never exist. Choose "impossible" values on purpose, not "probably unused" ones like 999.</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> in <code>CustomerJDBCDataAccessServiceTest</code> runs the file; the first run takes a few seconds longer while Testcontainers starts Postgres</li>
+  <li>While it's running, open a split terminal (<kbd>Space</kbd><kbd>-</kbd>, then <code>:term</code>) and run <code>docker ps</code>: you'll see <code>postgres:19.0-alpine</code> and <code>testcontainers/ryuk</code> appear and disappear</li>
+  <li>Debug a failing DAO test: <kbd>Space</kbd><kbd>d</kbd><kbd>b</kbd> sets a breakpoint on the <code>jdbcTemplate.update</code> line, then run the test in debug mode and step with <kbd>Space</kbd><kbd>d</kbd><kbd>o</kbd> (needs <code>dap.core</code>)</li>
+</ul></div>
+
+<h2 id="jpa">Step 8: the JPA entity, repository and DAO</h2>
 <p>Second strategy: let Hibernate write the SQL. Less code, more magic, and a different set of trade-offs. First, teach JPA how <code>Customer</code> maps to the table:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (for now: annotations as in the final class, without UserDetails (Ch 9) and @Version (Ch 11); trimmed: constructors and accessors unchanged)</figcaption>
 <pre><code class="language-java">package com.amigoscode.customer;
@@ -838,7 +1248,7 @@ public class CustomerJPADataAccessService implements CustomerDao {
 
 <div class="callout senior"><p class="t">Senior's note: you don't have to pick one forever</p><p>Plenty of production code uses JPA for straightforward CRUD and drops to SQL for the queries that matter: reports, bulk updates, anything with locking hints. This repo keeps both behind one interface because it's a teaching codebase, and it makes the Strategy pattern concrete. On a real team I'd pick one as the default and write down when the other is allowed. "Whatever the author felt like that day" is how you end up with three persistence styles and no one who understands all of them.</p></div>
 
-<h2 id="qualifier">Step 6: switch the strategy with one word</h2>
+<h2 id="qualifier">Step 9: switch the strategy with one word</h2>
 <p>Three beans now implement <code>CustomerDao</code>: <code>list</code>, <code>jdbc</code> and <code>jpa</code>. Change one word in <code>CustomerService</code>:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (constructor; this qualifier is final)</figcaption>
 <pre><code class="language-java">    public CustomerService(@Qualifier("jdbc") CustomerDao customerDao,
@@ -883,7 +1293,7 @@ public class CustomerJPADataAccessService implements CustomerDao {
 
 <div class="quiz" data-answer="c"><p class="q">Why is <code>id</code> (a surrogate key) the primary key of <code>customer</code>, rather than <code>email</code>?</p><div class="opts"><button data-k="a" type="button">Because Postgres can't index text columns</button><button data-k="b" type="button">Because emails aren't unique in the real world</button><button data-k="c" type="button">Because our API lets customers change their email, and a primary key that changes must be updated everywhere it's referenced</button><button data-k="d" type="button">Because JPA requires numeric primary keys</button></div><p class="explain">Primary keys should be stable: other tables point at them. Email is a perfectly good candidate key (and deserves a <code>UNIQUE</code> constraint), but it changes, and it's personal data you don't want copied into every foreign key. Postgres indexes text just fine, and JPA supports any key type.</p></div>
 
-<h2 id="seeder">Step 7: RandomCustomerSeeder</h2>
+<h2 id="seeder">Step 10: RandomCustomerSeeder</h2>
 <p>A fresh database with zero rows makes for a confusing first <code>GET</code>. The repo seeds one random customer at startup:</p>
 <figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/RandomCustomerSeeder.java (for now: Chapter 9 hashes the password with a PasswordEncoder)</figcaption>
 <pre><code class="language-java">package com.amigoscode.customer;
@@ -990,351 +1400,6 @@ ROLLBACK</code></pre><p>The API can never <em>write</em> a <code>ROBOT</code> (J
 ------------
        1006
 (1 row)</code></pre><p>(That was before my final robot insert, which took the next values.) Sequences are deliberately <em>not</em> transactional: <code>nextval</code> hands out a number immediately and never takes it back, even if the transaction rolls back or the insert fails. If sequences were transactional, every insert would have to wait for every other in-flight insert to finish, and concurrency would collapse. So: gaps are normal, ids are unique but not contiguous, and you should never use an id to count customers or assume "no gaps" (I've seen invoice-numbering bugs born from exactly that assumption). If you need gap-free numbers, that's a different, much slower design.</p></details></div>
-
-<h2 id="why-real-db">Why test against a real database, not H2</h2>
-<p>The DAO strategies are written. Now: how do we test them? Our service tests mock the DAO, which was right for testing rules, but now the DAO <em>is</em> the thing under test, and the only meaningful question about a DAO is "does it work against the database?". You can't answer that with a mock of <code>JdbcTemplate</code>; you'd just be checking that your SQL string equals your SQL string.</p>
-<p>The classic shortcut is an in-memory database like H2, in "Postgres compatibility mode". It's fast and needs no Docker. And it's a different database pretending to be ours. The features this repo will use are exactly the ones such emulation gets wrong or lacks: <code>JSONB</code> columns and a partial index in the outbox table (Chapter 17), <code>FOR UPDATE SKIP LOCKED</code> in the outbox relay, Postgres-specific error messages that Chapter 11's transaction tests assert on ("cannot execute INSERT in a read-only transaction"), and plain semantics like how <code>COALESCE</code>, <code>RETURNING</code> and sequences behave. A green test on H2 tells you the code works on H2.</p>
-
-<div class="callout theory"><p class="t">Theory: what Testcontainers does</p><p>Testcontainers is a library that talks to your Docker daemon from inside the test JVM. It starts a real container (here <code>postgres:19.0-alpine</code>, the same engine as compose and production), maps its port to a random free port on your machine (so parallel builds never collide), waits until the database is actually accepting connections, and hands you the JDBC URL. It also starts a tiny sidecar container called Ryuk that watches the JVM: when the JVM exits, even if it crashes, Ryuk removes the containers. No leftover databases eating your disk.</p></div>
-
-<figure class="diagram"><svg viewBox="0 0 760 280" role="img" aria-label="The test JVM loads SharedContainers once. It asks the Docker daemon to start postgres:19.0-alpine with its data directory on tmpfs, plus the Ryuk reaper. The container's port 5432 is mapped to a random host port. ServiceConnection hands URL, user and password to Spring's datasource for Spring tests; AbstractTestcontainers builds a JdbcTemplate for plain JDBC tests and runs Flyway. When the JVM exits, Ryuk removes the container.">
-  <defs>
-    <marker id="g06c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
-    <marker id="g06c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
-  </defs>
-  <rect class="box" x="20" y="20" width="330" height="240" rx="10"/>
-  <text class="ttl" x="185" y="44" text-anchor="middle">test JVM (mvn test)</text>
-  <rect class="box hl" x="40" y="60" width="290" height="44" rx="8"/>
-  <text class="lbl" x="185" y="80" text-anchor="middle">SharedContainers.POSTGRES</text>
-  <text class="sm" x="185" y="96" text-anchor="middle">static: started once per JVM</text>
-  <rect class="box sky" x="40" y="124" width="135" height="56" rx="8"/>
-  <text class="lbl" x="107" y="146" text-anchor="middle">@ServiceConnection</text>
-  <text class="sm" x="107" y="164" text-anchor="middle">Spring tests</text>
-  <rect class="box sky" x="195" y="124" width="135" height="56" rx="8"/>
-  <text class="lbl" x="262" y="146" text-anchor="middle">getJdbcTemplate()</text>
-  <text class="sm" x="262" y="164" text-anchor="middle">plain JDBC tests</text>
-  <text class="sm" x="185" y="210" text-anchor="middle">Flyway migrates the container</text>
-  <text class="sm" x="185" y="228" text-anchor="middle">before the first test</text>
-  <rect class="box" x="430" y="20" width="310" height="240" rx="10"/>
-  <text class="ttl" x="585" y="44" text-anchor="middle">Docker</text>
-  <rect class="box hl" x="450" y="60" width="270" height="70" rx="8"/>
-  <text class="lbl" x="585" y="82" text-anchor="middle">postgres:19.0-alpine</text>
-  <text class="sm" x="585" y="100" text-anchor="middle">5432 mapped to a random port</text>
-  <text class="sm acc" x="585" y="118" text-anchor="middle">/var/lib/postgresql on tmpfs (RAM)</text>
-  <rect class="box" x="450" y="160" width="270" height="56" rx="8"/>
-  <text class="lbl" x="585" y="182" text-anchor="middle">testcontainers/ryuk</text>
-  <text class="sm" x="585" y="200" text-anchor="middle">removes containers when the JVM exits</text>
-  <path class="ln acc" d="M330 82H446" marker-end="url(#g06c-b)"/>
-  <text class="sm" x="388" y="74" text-anchor="middle">start</text>
-  <path class="ln" d="M446 110L334 150" marker-end="url(#g06c-a)"/>
-  <text class="sm" x="388" y="146" text-anchor="middle">JDBC URL</text>
-  <path class="ln dash" d="M350 190H446" marker-end="url(#g06c-a)"/>
-  <text class="sm" x="398" y="184" text-anchor="middle">watched</text>
-</svg><figcaption>One Postgres per test run, in RAM, wired into both Spring tests and plain JDBC tests, cleaned up automatically.</figcaption></figure>
-
-<h3>Integration vs unit: the trade-off, made explicit</h3>
-<div class="scroll"><table class="stack">
-<thead><tr><th></th><th>Unit test (mock the DAO)</th><th>Integration test (real Postgres)</th></tr></thead>
-<tbody>
-<tr><td>Speed</td><td>Microseconds per test</td><td>Seconds to start the container once, then milliseconds per test</td></tr>
-<tr><td>Needs</td><td>A JVM</td><td>A JVM and Docker (with free disk)</td></tr>
-<tr><td>Catches</td><td>Logic errors in rules and branching</td><td>Wrong SQL, wrong column names, type mismatches, constraint violations, mapping bugs, migration errors</td></tr>
-<tr><td>Can't catch</td><td>Anything about the database</td><td>Which business rule should apply (too slow to test every branch this way)</td></tr>
-<tr><td>Failure tells you</td><td>Exactly which rule broke</td><td>Something between your code and the database broke</td></tr>
-<tr><td>Our examples</td><td><code>CustomerServiceTest</code>, <code>CustomerRowMapperTest</code>, <code>CustomerJPADataAccessServiceTest</code></td><td><code>CustomerJDBCDataAccessServiceTest</code>, <code>CustomerRepositoryTest</code>, <code>TestcontainersTest</code></td></tr>
-</tbody></table></div>
-<div class="bars">
-  <div class="row"><span>Unit (service)</span><div class="track"><div class="fill" style="width:12%">0.2 s for 13</div></div></div>
-  <div class="row"><span>JDBC on Postgres</span><div class="track"><div class="fill acc" style="width:20%">0.5 s for 14 (container already up)</div></div></div>
-  <div class="row"><span>Container start</span><div class="track"><div class="fill acc" style="width:55%">~3 s, once per run</div></div></div>
-  <div class="row"><span>@DataJpaTest</span><div class="track"><div class="fill acc" style="width:65%">~5 s (JPA context)</div></div></div>
-</div>
-<p>Those are real timings from the checkpoint run below. The surprise for most people: once the container is up, integration tests against Postgres are almost as fast as unit tests. The cost is the one-time start and the Docker dependency. That's why the repo starts the container <em>once</em>.</p>
-<div class="callout senior"><p class="t">Senior's note: test each thing at the cheapest level that can see it</p><p>The rule "duplicate email is rejected" is tested 3 times in this repo, at 3 levels, and that's not redundancy. The unit test proves the service's logic in a millisecond. The slice test proves it becomes a 409. The integration test (Chapter 9's <code>CustomerIT</code>) proves the whole path works with a real database. What I don't do is test every branch of the service against Postgres: that's slow and the failures are vague. Logic goes down the pyramid, wiring goes up.</p></div>
-
-<h2 id="shared-containers">Step 8: SharedContainers, on tmpfs</h2>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java (for now: Postgres only; Chapter 17 adds Kafka and starts both in parallel)</figcaption>
-<pre><code class="language-java">package com.amigoscode.testsupport;
-
-import org.testcontainers.postgresql.PostgreSQLContainer;
-
-import java.util.Map;
-
-/**
- * "Singleton containers" pattern: one Postgres for the WHOLE test JVM, started
- * once on first use and stopped by Testcontainers' Ryuk sidecar when the JVM
- * exits. Much faster than @Testcontainers/@Container, which starts and stops
- * containers for every test class.
- * For now: Postgres only. Chapter 17 adds Kafka next to it.
- */
-public final class SharedContainers {
-
-    // Testcontainers 2.x: package org.testcontainers.postgresql, no more generic self-type
-    public static final PostgreSQLContainer POSTGRES =
-            new PostgreSQLContainer("postgres:19.0-alpine")
-                    .withDatabaseName("amigoscode-test")
-                    .withUsername("amigoscode")
-                    .withPassword("password")
-                    // tmpfs: the data directory lives in RAM. Faster, and nothing is written to Docker's disk.
-                    // Since Postgres 18 the image keeps data under /var/lib/postgresql/&lt;major&gt;/docker.
-                    .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
-
-    static {
-        POSTGRES.start();
-    }
-
-    private SharedContainers() {
-    }
-}</code></pre></figure>
-<ul>
-  <li><strong>Singleton containers.</strong> The container is a <code>static final</code> field started in a <code>static</code> block, so it starts the first time any test touches the class and lives until the JVM exits. The alternative, <code>@Testcontainers</code> + <code>@Container</code> on each test class, starts and stops a database per class. With five database test classes, that's five Postgres boots instead of one.</li>
-  <li><code>PostgreSQLContainer</code> lives in <code>org.testcontainers.postgresql</code> in Testcontainers 2, and lost its self-referencing generic (Boot 3 code says <code>PostgreSQLContainer&lt;?&gt;</code>).</li>
-  <li><code>"postgres:19.0-alpine"</code>: the same version as compose. Pinned, so your tests can't change behaviour on a random Tuesday when a new image is published.</li>
-</ul>
-
-<h3>The disk-full lesson: why tmpfs</h3>
-<p>Remember the <code>No space left on device</code> from the compose step? This repo hit the same wall in its test suite during the Boot 4 upgrade: Testcontainers failed with <code>initdb: could not create directory ... No space left on device</code>, because Docker Desktop's VM disk was at 100%. Every test run created a fresh Postgres data directory (tens of megabytes of files) on that disk, and the Kafka container added its log directories.</p>
-<p>The fix is one line: <code>.withTmpFs(Map.of("/var/lib/postgresql", "rw"))</code>. <strong>tmpfs</strong> is a filesystem that lives in RAM. The container's data directory is mounted there, so Postgres never writes to Docker's disk at all. It's also faster (no disk I/O for <code>initdb</code> or for every commit), and losing the data at the end is exactly what you want from a test database. It even fits the Postgres 18+ layout: mount the parent <code>/var/lib/postgresql</code> and the <code>19/docker</code> directory gets created inside the tmpfs.</p>
-<p>This chapter's checkpoint ran on the very machine where the compose volume failed to initialise. The Testcontainers database, on tmpfs, started fine.</p>
-<div class="callout warn"><p class="t">Gotcha: tmpfs is RAM</p><p>A test database with a few thousand rows uses a few dozen megabytes, no problem. If you load millions of rows in a test, that's memory inside Docker's VM. And never use tmpfs for anything you want to keep: that's what compose's named volume is for.</p></div>
-<div class="callout shortcut"><p class="t">Shortcut</p><p>Want the container to survive between test runs (saving the start time while you iterate)? Put <code>testcontainers.reuse.enable=true</code> in <code>~/.testcontainers.properties</code> and add <code>.withReuse(true)</code> to the container. The final <code>SharedContainers</code> mentions this in its Javadoc. It's a local-only convenience: leave it off in CI, and remember that a reused database keeps its data between runs, so your tests must not assume an empty table (ours don't, see below).</p></div>
-
-<h2 id="service-connection">Step 9: @ServiceConnection and the test base class</h2>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractTestcontainers.java (final: this matches the repo)</figcaption>
-<pre><code class="language-java">package com.amigoscode;
-
-import com.amigoscode.testsupport.SharedContainers;
-import net.datafaker.Faker;
-import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.BeforeAll;
-import org.springframework.boot.jdbc.DataSourceBuilder;
-import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-
-import javax.sql.DataSource;
-
-/**
- * Base class for persistence tests that only need PostgreSQL.
- * &lt;ul&gt;
- *   &lt;li&gt;Plain (non-Spring) tests use {@link #getJdbcTemplate()}.&lt;/li&gt;
- *   &lt;li&gt;Spring slice tests such as {@code @DataJpaTest} get their DataSource from
- *       {@code @ServiceConnection}: no more {@code @DynamicPropertySource}
- *       boilerplate for url/username/password.&lt;/li&gt;
- * &lt;/ul&gt;
- */
-public abstract class AbstractTestcontainers {
-
-    @ServiceConnection
-    protected static final PostgreSQLContainer postgreSQLContainer = SharedContainers.POSTGRES;
-
-    protected static final Faker FAKER = new Faker();
-
-    private static DataSource dataSource;
-
-    @BeforeAll
-    static void beforeAll() {
-        // Spring tests run Flyway themselves; plain JDBC tests need it here.
-        // Flyway is idempotent, so running it again is harmless.
-        Flyway.configure()
-                .dataSource(postgreSQLContainer.getJdbcUrl(),
-                        postgreSQLContainer.getUsername(),
-                        postgreSQLContainer.getPassword())
-                .load()
-                .migrate();
-    }
-
-    private static synchronized DataSource getDataSource() {
-        if (dataSource == null) {
-            dataSource = DataSourceBuilder.create()
-                    .driverClassName(postgreSQLContainer.getDriverClassName())
-                    .url(postgreSQLContainer.getJdbcUrl())
-                    .username(postgreSQLContainer.getUsername())
-                    .password(postgreSQLContainer.getPassword())
-                    .build();
-        }
-        return dataSource;
-    }
-
-    protected static JdbcTemplate getJdbcTemplate() {
-        return new JdbcTemplate(getDataSource());
-    }
-}</code></pre></figure>
-<p>This base class serves two kinds of tests:</p>
-<ul>
-  <li><strong>Spring tests</strong> (like <code>@DataJpaTest</code>) see the <code>@ServiceConnection</code> field. Spring Boot recognises a <code>PostgreSQLContainer</code> and creates connection details from it, so <code>spring.datasource.url</code>, <code>username</code> and <code>password</code> point at the container instead of <code>localhost:5332</code>. Before Boot 3.1 you wrote this by hand:
-<pre><code class="language-java">// the old way, which @ServiceConnection replaces
-@DynamicPropertySource
-static void registerDataSourceProperties(DynamicPropertyRegistry registry) {
-    registry.add("spring.datasource.url", postgreSQLContainer::getJdbcUrl);
-    registry.add("spring.datasource.username", postgreSQLContainer::getUsername);
-    registry.add("spring.datasource.password", postgreSQLContainer::getPassword);
-}</code></pre></li>
-  <li><strong>Plain JDBC tests</strong> (no Spring context at all) call <code>getJdbcTemplate()</code>. Since no Spring Boot runs, nobody runs Flyway for them, so <code>@BeforeAll</code> migrates the container. Flyway is idempotent: the second test class finds the history table up to date and does nothing.</li>
-</ul>
-<p>And the smallest possible proof that the plumbing works:</p>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/TestcontainersTest.java (final)</figcaption>
-<pre><code class="language-java">package com.amigoscode;
-
-import org.junit.jupiter.api.Test;
-
-import static org.assertj.core.api.Assertions.assertThat;
-
-public class TestcontainersTest extends AbstractTestcontainers {
-
-    @Test
-    void canStartPostgresDB() {
-        assertThat(postgreSQLContainer.isRunning()).isTrue();
-        assertThat(postgreSQLContainer.isCreated()).isTrue();
-    }
-
-}</code></pre></figure>
-<p>Kind: a <strong>smoke test</strong> for test infrastructure. When it fails, everything else database-related fails too, and this one's name tells you the real reason ("Docker isn't running") instead of fifty confusing errors.</p>
-
-<h2 id="jdbc-tests">Step 10: testing the JDBC DAO against real Postgres</h2>
-<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerJDBCDataAccessServiceTest.java (for now, excerpt: 4 of 14 tests; Ch 10 adds canUpdateProfileImageId, Ch 11 the two version tests)</figcaption>
-<pre><code class="language-java">package com.amigoscode.customer;
-
-import com.amigoscode.AbstractTestcontainers;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-
-import java.util.List;
-import java.util.Optional;
-import java.util.UUID;
-
-import static org.assertj.core.api.Assertions.assertThat;
-
-class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
-
-    private CustomerJDBCDataAccessService underTest;
-    private final CustomerRowMapper customerRowMapper = new CustomerRowMapper();
-
-    @BeforeEach
-    void setUp() {
-        underTest = new CustomerJDBCDataAccessService(
-                getJdbcTemplate(),
-                customerRowMapper
-        );
-    }
-
-    @Test
-    void selectCustomerById() {
-        // Given
-        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
-        Customer customer = new Customer(
-                FAKER.name().fullName(),
-                email,
-                "password", 20,
-                Gender.MALE);
-
-        underTest.insertCustomer(customer);
-
-        int id = underTest.selectAllCustomers()
-                .stream()
-                .filter(c -&gt; c.getEmail().equals(email))
-                .map(Customer::getId)
-                .findFirst()
-                .orElseThrow();
-
-        // When
-        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
-
-        // Then
-        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
-            assertThat(c.getId()).isEqualTo(id);
-            assertThat(c.getName()).isEqualTo(customer.getName());
-            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
-            assertThat(c.getAge()).isEqualTo(customer.getAge());
-        });
-    }
-
-    @Test
-    void willReturnEmptyWhenSelectCustomerById() {
-        // Given
-        int id = 0;
-
-        // When
-        var actual = underTest.selectCustomerById(id);
-
-        // Then
-        assertThat(actual).isEmpty();
-    }
-
-    @Test
-    void updateCustomerName() {
-        // Given
-        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
-        Customer customer = new Customer(
-                FAKER.name().fullName(),
-                email,
-                "password", 20,
-                Gender.MALE);
-
-        underTest.insertCustomer(customer);
-
-        int id = underTest.selectAllCustomers()
-                .stream()
-                .filter(c -&gt; c.getEmail().equals(email))
-                .map(Customer::getId)
-                .findFirst()
-                .orElseThrow();
-
-        var newName = "foo";
-
-        // When age is name
-        Customer update = new Customer();
-        update.setId(id);
-        update.setName(newName);
-
-        underTest.updateCustomer(update);
-
-        // Then
-        Optional&lt;Customer&gt; actual = underTest.selectCustomerById(id);
-
-        assertThat(actual).isPresent().hasValueSatisfying(c -&gt; {
-            assertThat(c.getId()).isEqualTo(id);
-            assertThat(c.getName()).isEqualTo(newName); // change
-            assertThat(c.getEmail()).isEqualTo(customer.getEmail());
-            assertThat(c.getAge()).isEqualTo(customer.getAge());
-        });
-    }
-
-    @Test
-    void insertCustomerReturnsGeneratedId() {
-        // Given
-        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
-        Customer customer = new Customer(FAKER.name().fullName(), email, "password", 20, Gender.MALE);
-
-        // When
-        Integer id = underTest.insertCustomer(customer);
-
-        // Then
-        assertThat(id).isNotNull();
-        assertThat(underTest.selectCustomerById(id))
-                .hasValueSatisfying(c -&gt; assertThat(c.getEmail()).isEqualTo(email));
-    }
-
-    // selectAllCustomers, existsPersonWithEmail(+ReturnsFalse...), existsCustomerWithId,
-    // existsPersonWithIdWillReturnFalseWhenIdNotPresent, deleteCustomerById,
-    // updateCustomerEmail, updateCustomerAge, willUpdateAllPropertiesCustomer,
-    // willNotUpdateWhenNothingToUpdate ... (same pattern)
-}</code></pre></figure>
-<p>Kind: <strong>integration test</strong>, the narrow kind: one class (the DAO) plus one real external system (Postgres). No Spring context: the test builds the DAO with <code>new</code>, giving it a real <code>JdbcTemplate</code> and a real <code>RowMapper</code>. What it proves that nothing cheaper can: the SQL is valid Postgres, the column names match, <code>RETURNING id</code> works, <code>COALESCE</code> keeps the fields we didn't send, and the row mapper reads what the insert wrote.</p>
-<h3>Isolation without cleanup</h3>
-<p>All test classes share one database, and these tests never delete anything. How don't they trip over each other? <strong>Unique data.</strong> Every email is <code>FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID()</code>, so each test finds <em>its own</em> rows by email, regardless of what else is in the table. Assertions are about "my row", never "the table has exactly 3 rows". The three classic strategies, for comparison:</p>
-<ul>
-  <li><strong>Unique data per test</strong> (this class): no cleanup, works with parallel tests and with reused containers. Costs a little care in every assertion.</li>
-  <li><strong>Transaction rollback per test</strong> (<code>@DataJpaTest</code> does this, next step): each test runs in a transaction that's rolled back. Clean, but the code under test can't commit, so it can't test commit behaviour.</li>
-  <li><strong>Truncate before each test</strong>: simple to reason about, but serialises tests and is slow on big schemas.</li>
-</ul>
-<p>Note <code>willReturnEmptyWhenSelectCustomerById</code> uses id <code>0</code>: <code>BIGSERIAL</code> starts at 1, so 0 can never exist. Choose "impossible" values on purpose, not "probably unused" ones like 999.</p>
-
-<div class="callout vim"><p class="t">In nvim</p><ul>
-  <li><kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> in <code>CustomerJDBCDataAccessServiceTest</code> runs the file; the first run takes a few seconds longer while Testcontainers starts Postgres</li>
-  <li>While it's running, open a split terminal (<kbd>Space</kbd><kbd>-</kbd>, then <code>:term</code>) and run <code>docker ps</code>: you'll see <code>postgres:19.0-alpine</code> and <code>testcontainers/ryuk</code> appear and disappear</li>
-  <li>Debug a failing DAO test: <kbd>Space</kbd><kbd>d</kbd><kbd>b</kbd> sets a breakpoint on the <code>jdbcTemplate.update</code> line, then run the test in debug mode and step with <kbd>Space</kbd><kbd>d</kbd><kbd>o</kbd> (needs <code>dap.core</code>)</li>
-</ul></div>
 
 <h2 id="jpa-tests">Step 11: @DataJpaTest, and two small unit tests</h2>
 <figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerRepositoryTest.java (for now, excerpt: 2 of 4 tests; Ch 9 imports TestConfig, Ch 10 adds canUpdateProfileImageId, Ch 11 jpaVersionAttributeDetectsConcurrentUpdates)</figcaption>
@@ -1606,6 +1671,7 @@ class CustomerEmailUniquenessCharacterizationTest extends AbstractTestcontainers
   <li>Six SQL exercises with real output: <code>generate_series</code>, duplicates, reporting, <code>EXPLAIN</code> with and without an index, <code>CHECK</code> constraints, sequence gaps.</li>
   <li>Two more strategies: JDBC with a <code>RowMapper</code> (Template Method) and JPA with a Spring Data repository (Adapter), swapped with one <code>@Qualifier</code>.</li>
   <li>Testcontainers: why not H2, singleton containers, tmpfs and the disk-full lesson, <code>@ServiceConnection</code>, plain JDBC integration tests, <code>@DataJpaTest</code> with <code>replace = NONE</code>, and the integration vs unit trade-off in a table.</li>
+  <li><strong>TDD against a real database</strong>: the test harness came before the DAO, and Postgres itself rejected our first <code>UPDATE</code>, which is how <code>COALESCE</code> got there.</li>
   <li>Surefire for fast <code>*Test</code> classes, Failsafe for <code>*IT</code> classes, ready for Chapter 9.</li>
 </ul>
 <p>You've written a lot of SQL in passing. Next chapter, SQL is the whole point: a workout on your own schema with joins, CTEs, window functions, upserts, JSONB, indexes and plans, all with solutions. On to <a href="07-sql-exercises.html">Chapter 7: SQL exercises on your own schema</a>.</p>

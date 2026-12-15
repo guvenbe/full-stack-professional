@@ -88,8 +88,8 @@ TF_VAR_enable_assistant=true TF_VAR_enable_realtime=true infra/scripts/up.sh  # 
   then force a new deployment of the `assistant` service (`aws ecs update-service --force-new-deployment ...`).
 * **pgvector** is created by Terraform as the RDS master user, because RDS only lets
   `rds_superuser` create it. The app's own `CREATE EXTENSION IF NOT EXISTS vector` then does nothing.
-  Real RDS for PostgreSQL supports pgvector. LocalStack ships a `postgresql-18-pgvector`
-  package, but this was not verified live. If it fails, set `TF_VAR_enable_pgvector_extension=false`.
+  Real RDS for PostgreSQL supports pgvector. Verified live on LocalStack RDS 18
+  (pgvector 1.0.0). If it fails in your setup, set `TF_VAR_enable_pgvector_extension=false`.
 * The assistant image has **no corpus** (compose mounts `./tutorial`). `ASSISTANT_CORPUS_PATH`
   (default `/corpus`) is missing in ECS, so the ingest is skipped with a warning. The embedding model (~300 MB)
   is downloaded to `/tmp` on every task start, so the tasks need internet egress.
@@ -101,6 +101,8 @@ TF_VAR_enable_assistant=true TF_VAR_enable_realtime=true infra/scripts/up.sh  # 
 
 * **MSK** is not part of every LocalStack license → `enable_msk = false` and the
   compose file's Kafka container is used instead (`kafka_bootstrap_servers`).
+* **Cloud Map** (`servicediscovery`) is not part of every license either. Without it,
+  an apply with `enable_realtime = true` fails with HTTP 501: leave the flag off on LocalStack.
 * **Postgres 19** is not offered by RDS/LocalStack yet → engine 18.
 * **ECS tasks** need Docker to pull the images from LocalStack ECR; with a full
   Docker Desktop disk the pull fails (`no space left on device`). Set

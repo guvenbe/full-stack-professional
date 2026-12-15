@@ -263,7 +263,7 @@ $ echo '[for i in range(3) : cidrsubnet("10.20.0.0/16", 8, i + 10)]' | terraform
 <ul>
   <li><code>infra/.gitignore</code> and a LocalStack compose file (auth token from the environment).</li>
   <li><code>envs/localstack</code>: the AWS provider pointed at LocalStack, interim variables and outputs.</li>
-  <li><code>modules/network</code>: VPC, two public and two private subnets, routing, the security-group chain. Unit-tested with a mock provider.</li>
+  <li><code>modules/network</code>: VPC, two public and two private subnets, routing, the security-group chain. Unit-tested with a mock provider, with the database rule driven <a href="#tdd">test-first</a>.</li>
   <li><code>modules/rds</code>: subnet group, parameter group, the instance with an RDS-managed password. Unit-tested, plus an integration test against LocalStack.</li>
   <li>An <strong>interim</strong> <code>stack/main.tf</code> with only network + RDS (the final one is in Chapter 25).</li>
   <li><code>up.sh</code> / <code>down.sh</code>, an apply, a look inside with <code>psql</code>, and the API with Flyway running against RDS.</li>
@@ -1022,6 +1022,83 @@ Success! 7 passed, 0 failed.
 <p>I ran this against a copy of the module; these two runs are not in the repo's test file, so add them to yours if you like them. Note the first run works because of the file-level <code>override_resource</code> on the app SG. The NAT run proves the switch both ways: together with <code>no_nat_gateway_by_default</code> you've tested the <code>0</code> and the <code>1</code> branch of the <code>count</code>.</p>
 </details></div>
 
+<h3 id="tdd">TDD for infrastructure: Red / Green / Refactor</h3>
+<p>You've seen the finished module and its tests side by side. Now let's build its most important rule the way I would on a new project, <a href="03-testing-mindset.html#tdd">test first</a>: who may talk to the database. Try it in a copy of the module: delete the <code>db_from_app</code> resource from <code>main.tf</code> and keep the test file. The test list is short: only the app tier gets in, never an IP range, and only on port 5432.</p>
+<p><strong>Red, part one.</strong> The test refers to a rule that doesn't exist:</p>
+<figure class="code"><figcaption>terraform test (real output, trimmed)</figcaption>
+<pre><code class="language-text">run "subnets_are_spread_over_two_azs"... pass
+  run "database_only_reachable_from_app_tier"... fail
+
+Error: Reference to undeclared resource
+
+A managed resource "aws_vpc_security_group_ingress_rule" "db_from_app" has
+not been declared in the root module.
+
+Failure! 1 passed, 1 failed, 3 skipped.
+</code></pre></figure>
+<p>This is Terraform's version of a compile error. Notice the three skipped runs: after a run errors like this, the rest of the file doesn't execute.</p>
+<p><strong>Red, part two.</strong> Here's the rule most people write first. It works, and it's wrong, because it lets in <em>everything</em> in the VPC:</p>
+<figure class="code"><figcaption>main.tf (first attempt, don't keep it)</figcaption>
+<pre><code class="language-hcl">resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
+  security_group_id = aws_security_group.db.id
+  description       = "PostgreSQL from the app tier"
+  cidr_ipv4         = aws_vpc.this.cidr_block
+  ip_protocol       = "tcp"
+  from_port         = 5432
+  to_port           = 5432
+}
+</code></pre></figure>
+<figure class="code"><figcaption>terraform test (real output, trimmed)</figcaption>
+<pre><code class="language-text">Error: Test assertion failed
+    │ Diff:
+    │ --- actual
+    │ +++ expected
+    │ - null
+    │ + "sg-app"
+
+DB ingress must reference the app security group.
+
+Error: Test assertion failed
+    │ - "10.20.0.0/16"
+    │ + null
+
+DB ingress must not be opened to a CIDR range.
+
+Failure! 4 passed, 1 failed.
+</code></pre></figure>
+<p>That's the red you want. A plan would have been clean, an apply would have succeeded, and the API would have connected. Only the test knows we meant "the app tier" and not "the neighbourhood".</p>
+<p><strong>Green.</strong> Replace the <code>cidr_ipv4</code> line with <code>referenced_security_group_id = aws_security_group.app.id</code>, and you have the rule from the module above: <code>Success! 5 passed, 0 failed.</code> <strong>Refactor:</strong> run <code>terraform fmt</code>. There's nothing else to tidy in seven lines, and saying so is fine.</p>
+<div class="callout senior"><p class="t">Senior's note: which infrastructure rules deserve a test first</p><p>Test decisions, not declarations. "The database is private", "NAT is opt-in" and "this variable rejects one AZ" are decisions somebody could undo by accident. Repeating <code>instance_class = "db.t4g.micro"</code> in a test only means changing it in two places. The mock provider keeps the loop at a few seconds, but it can't tell you whether AWS or LocalStack will accept the plan. That's the job of the apply-mode test later on.</p></div>
+<div class="exercise"><p class="t">Test-first: reject a name that's too long</p><p>AWS limits a load balancer name to 32 characters, and ours will be <code>&lt;name&gt;-alb</code>. Drive a validation on <code>var.name</code>: write the run first, see it fail, then add the rule.</p>
+<details><summary>Hint</summary><p>Copy the shape of <code>rejects_single_az</code>. What should <code>terraform test</code> say when a failure you expected doesn't happen?</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>tests/unit.tftest.hcl</figcaption>
+<pre><code class="language-hcl">run "rejects_a_name_that_is_too_long" {
+  command = plan
+
+  variables {
+    name = "full-stack-professional-production"
+  }
+
+  expect_failures = [var.name]
+}
+</code></pre></figure>
+<figure class="code"><figcaption>Red (real output, trimmed)</figcaption>
+<pre><code class="language-text">run "rejects_a_name_that_is_too_long"... fail
+
+Error: Missing expected failure
+
+The checkable object, var.name, was expected to report an error but did not.
+
+Failure! 5 passed, 1 failed.
+</code></pre></figure>
+<figure class="code"><figcaption>variables.tf, inside variable "name"</figcaption>
+<pre><code class="language-hcl">validation {
+    condition     = length(var.name) &lt;= 28
+    error_message = "name must be at most 28 characters: the ALB is called &lt;name&gt;-alb and AWS allows 32."
+  }
+</code></pre></figure>
+<p>Green: <code>Success! 6 passed, 0 failed.</code> The bad name now fails in seconds at plan time, not minutes into an apply. This run isn't in the repo, so the totals in this course don't count it.</p></details></div>
+
 <h2 id="build-db">Build it, part 3: RDS and a password nobody ever sees</h2>
 <p><strong>RDS</strong> is AWS's managed relational database: you get a Postgres server, AWS does backups, patching, storage and (optionally) a standby in another AZ. Three resources make one database:</p>
 <figure class="code"><figcaption>infra/terraform/modules/rds/main.tf (this now matches the repo)</figcaption>
@@ -1770,7 +1847,7 @@ rds_engine_version = "18"
   <li>Layout: <code>modules/</code> (building blocks) → <code>stack/</code> (the system) → thin <code>envs/*</code> roots (providers and knobs). One codebase, two targets.</li>
   <li>The network module: subnets via <code>count</code> and <code>cidrsubnet</code>, a security-group chain via references (no CIDRs), <code>for_each</code> for stable keys, <code>create_before_destroy</code>, one honest <code>depends_on</code>.</li>
   <li>The RDS module: private, encrypted, password managed by RDS in Secrets Manager, port read back (4510 on LocalStack, 5432 on AWS). Postgres 18 in the "cloud" versus 19 locally, documented.</li>
-  <li>Tests: <code>terraform test</code> with <code>mock_provider</code> as offline unit tests of your decisions; an apply-mode test against LocalStack as the integration test.</li>
+  <li>Tests: <code>terraform test</code> with <code>mock_provider</code> as offline unit tests of your decisions; an apply-mode test against LocalStack as the integration test. TDD works here too: red on an undeclared resource, red on a rule that's too open, then green.</li>
   <li>The API ran against RDS with zero code changes, as the master user, for now. Chapter 18 fixes that.</li>
 </ul>
 <p>Next: <a href="09-security-jwt.html">Chapter 9: Security with JWT</a>. We lock the API down with Spring Security 7, and the stack grows a <code>secrets</code> module for the JWT signing key.</p>

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Chapter 16: Testing Angular · Full Stack Greenfield</title>
-<meta name="claude:search" content="Testing the Angular 22 client in depth: how the @angular/build:unit-test builder runs Vitest in jsdom (and why Karma went away), TestBed anatomy, provideHttpClient plus provideHttpClientTesting and HttpTestingController (expectOne, match, expectNone, flush, error, verify), testing signals and effects, component DOM tests and test doubles, routing tests with RouterTestingHarness, coverage with v8, Playwright e2e with page.route mocks, and the GitHub Actions workflow.">
+<meta name="claude:search" content="Testing the Angular 22 client in depth: how the @angular/build:unit-test builder runs Vitest in jsdom (and why Karma went away), TestBed anatomy, provideHttpClient plus provideHttpClientTesting and HttpTestingController (expectOne, match, expectNone, flush, error, verify), testing signals and effects, component DOM tests and test doubles, routing tests with RouterTestingHarness, coverage with v8, TDD for a bug fix and an outside-in TDD feature from a failing Playwright test, Playwright e2e with page.route mocks, and the GitHub Actions workflow.">
 <link rel="stylesheet" href="assets/course.css">
 </head>
 <body>
@@ -13,8 +13,8 @@
     <p class="part-label">Part C · Frontends</p>
     <p class="kicker">Chapter 16</p>
     <h1>Testing Angular: from one function to a real browser</h1>
-    <p class="lede">You've got 40 tests already. Now we work out what each one actually exercises: what the Vitest builder does, what HttpTestingController is really faking, how to test routes and signals, what coverage leaves out, and how Playwright drives the real app in Chromium with a fake backend. Then we put it all in CI.</p>
-    <div class="meta"><span>~75 min</span><span>Vitest 5.1</span><span>jsdom</span><span>HttpTestingController</span><span>Playwright 1.66</span><span>GitHub Actions</span></div>
+    <p class="lede">You've got 40 tests already. Now we work out what each one actually exercises: what the Vitest builder does, what HttpTestingController is really faking, how to test routes and signals, what coverage leaves out, and how Playwright drives the real app in Chromium with a fake backend. Along the way we use TDD twice on real gaps: once to fix a bug, once to add a feature from the browser inwards. Then we put it all in CI.</p>
+    <div class="meta"><span>~95 min</span><span>Vitest 5.1</span><span>jsdom</span><span>HttpTestingController</span><span>Playwright 1.66</span><span>GitHub Actions</span></div>
   </div>
   <figure>
     <svg viewBox="0 0 520 330" role="img" aria-label="Three layers of frontend tests. Bottom: unit tests of services, interceptor and guard, many and milliseconds. Middle: component and integration-style tests in TestBed with jsdom, dozens, seconds. Top: Playwright e2e in Chromium with mocked routes, a handful, tens of seconds. Above that, dashed: full-stack E2E in Chapter 20.">
@@ -76,10 +76,12 @@
   <li>Understand the runner: <code>@angular/build:unit-test</code>, Vitest, jsdom, the setup file, and why Karma went away.</li>
   <li>TestBed anatomy: injectors, fixtures, <code>whenStable</code>, <code>setInput</code>, <code>runInInjectionContext</code>.</li>
   <li><code>HttpTestingController</code> taken apart: <code>expectOne</code>, <code>match</code>, <code>expectNone</code>, <code>flush</code>, <code>error</code>, <code>verify</code>. Error and 401 paths.</li>
+  <li>TDD for a bug fix: reproduce the stale token at login with a failing test, then fix it.</li>
   <li>Testing signals and effects; component DOM tests; choosing doubles.</li>
   <li>Integration-style tests: routes + guard with <code>RouterTestingHarness</code>; component + real services + interceptor.</li>
   <li>Coverage with v8: what it says and what it hides.</li>
   <li>Playwright: config, an auto-fixture with <code>page.route()</code>, every spec explained, real output.</li>
+  <li>Outside-in TDD: start from a red Playwright test, drive the component with unit tests, finish when the browser is green.</li>
   <li>The CI workflow in its final form, plus the double-trigger problem.</li>
 </ul>
 <p><strong>Done looks like this:</strong> <code>npm test</code> and <code>npm run e2e</code> green locally. In the final repo that's 47 unit and component tests and 6 Playwright tests. You can explain each layer, and the CI workflow runs build → unit → e2e on every change under <code>frontend/angular/</code>.</p>
@@ -339,6 +341,92 @@ describe('CustomerService errors', () =&gt; {
   });
 });</code></pre>
 <p>Both pass (I added them to a copy of the repo and ran the suite). Status 0 is the browser's way of saying "no HTTP response at all". Chapter 19's Activity page uses exactly that to show "network error" instead of a number.</p></details></div>
+
+<h2 id="tdd-bugfix">TDD for a bug fix: Red / Green / Refactor on the stale token</h2>
+
+<p>The rule for bugs is short: <strong>no fix without a failing test first</strong>. The red test proves you've found the bug and not a neighbour of it, and it stays behind so the bug can't come back. (The loop itself is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>, and we used it all through <a href="15-angular-app.html#tdd">Chapter 15</a>.)</p>
+
+<p>Our bug: <code>authInterceptor</code> attaches the stored token to <em>every</em> request, login included. The repo still has it. Work in a copy or on a branch if you want your tree to match the repo.</p>
+
+<h3>The report: "I can't log in, and my password is right"</h3>
+
+<p>Picture Jane coming back after three weeks. Her token (valid for 15 days) has expired but is still in <code>localStorage</code>, so the guard sends her to <code>/login</code>. She types the right password, and the request carries her dead token. I sent exactly that to the real backend in a throwaway integration test, same user and same correct password both times:</p>
+
+<figure class="code"><figcaption>What the backend answers to POST /api/v1/auth/login (real output, trimmed)</figcaption>
+<pre><code class="language-bash">no Authorization header   -&gt; 200 OK
+Bearer &lt;expired token&gt;    -&gt; 403 FORBIDDEN {"path":"/error","message":"Full authentication is required to access this resource","statusCode":403,…}</code></pre></figure>
+
+<p>Login is <code>permitAll()</code>, but Chapter 9's JWT filter runs before that rule is checked, and it throws <code>ExpiredJwtException</code> on a dead token. Our login page only knows 401, so Jane reads "Something went wrong, please try again later". Trying again later doesn't help. She's locked out until somebody clears her browser storage.</p>
+
+<h3>Red: reproduce it at the lowest level that shows it</h3>
+
+<p>You could reproduce this in a browser with a real backend. But the cause on our side is one function attaching one header, so the interceptor's own spec is enough, and it runs in milliseconds. Test list: (1) no token on the login call; (2) the four existing tests stay green.</p>
+
+<figure class="code"><figcaption>auth.interceptor.spec.ts (add inside the existing describe)</figcaption>
+<pre><code class="language-typescript">it('does not attach a stale token to the login call', () =&gt; {
+  storeUser('stale-jwt');
+
+  http.post('http://localhost:8080/api/v1/auth/login', { username: 'jane@amigoscode.com', password: 'pw' }).subscribe();
+
+  const req = httpMock.expectOne('http://localhost:8080/api/v1/auth/login');
+  expect(req.request.headers.has('Authorization')).toBe(false);
+  req.flush({});
+});</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --include src/app/services/interceptor
+ FAIL  |angular| src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; does not attach a stale token to the login call
+AssertionError: expected true to be false // Object.is equality
+ ❯ src/app/services/interceptor/auth.interceptor.spec.ts:70:54
+      Tests  1 failed | 4 passed (5)</code></pre></figure>
+
+<p>Is it the right failure? Yes: line 70 is the header check, so the request was sent and the header was on it. Had <code>expectOne</code> failed instead, we'd have had a typo in the URL, not a reproduction.</p>
+
+<h3>Green, then refactor</h3>
+
+<p>The least code is one more condition: <code>if (!token || req.url.endsWith(environment.api.authUrl))</code>. 5 passed. Now that it's green, give the condition a name, so the next reader doesn't have to work out why a URL matters here:</p>
+
+<figure class="code"><figcaption>auth.interceptor.ts (the fix; not in the repo)</figcaption>
+<pre><code class="language-typescript">import { HttpInterceptorFn } from '@angular/common/http';
+import { getStoredToken } from '../auth-storage';
+import { environment } from '../../../environments/environment';
+
+export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  const isLoginCall = req.url.endsWith(environment.api.authUrl);
+  if (!token || isLoginCall) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre></figure>
+
+<p>Still 5 passed, and the whole suite went from 47 to 48 with nothing else red. The URL comes from the same <code>environment</code> the service uses, so the two can't drift apart.</p>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>There are two bugs here, and we fixed ours. The backend shouldn't fall over because a public endpoint received a bad token. Be careful with Chapter 9's mission, though: it turns bad tokens into a clean 401, and with the unfixed interceptor our login page would then tell Jane her <em>password</em> is wrong. Fix the client too. When a bug crosses a boundary, write one red test on each side.</p></div>
+
+<div class="exercise"><p class="t">Do it test-first: signing up with an expired token</p>
+<p>Our fix only covers login. <code>POST /api/v1/customers</code> is public as well, so sign-up with a dead token runs into the same filter. You can't exclude that URL, because the customers page needs the token on it. Find the better rule, write the test, then change the interceptor. Expect a surprise when it goes green.</p>
+<details><summary>Hint</summary><p>An expired token is useless to everyone. <code>isTokenExpired</code> already exists in <code>access.guard.ts</code>, and <code>jwtExpiringIn(-60)</code> builds a dead token. Then look closely at what <code>'my-jwt'</code> is.</p></details>
+<details><summary>Solution</summary><p>The test:</p>
+<pre><code class="language-typescript">// import { jwtExpiringIn, storeUser } from '../../../testing/test-helpers';
+it('never sends an expired token, so signing up still works', () =&gt; {
+  storeUser(jwtExpiringIn(-60));
+
+  http.post('http://localhost:8080/api/v1/customers', { name: 'Jane' }).subscribe();
+
+  const req = httpMock.expectOne('http://localhost:8080/api/v1/customers');
+  expect(req.request.headers.has('Authorization')).toBe(false);
+  req.flush(null);
+});</code></pre>
+<p>Red (real output, trimmed):</p>
+<pre><code class="language-bash">AssertionError: expected true to be false // Object.is equality
+      Tests  1 failed | 5 passed (6)</code></pre>
+<p>The code, plus an import of <code>isTokenExpired</code> from <code>'../guard/access.guard'</code>:</p>
+<pre><code class="language-typescript">if (!token || isLoginCall || isTokenExpired(token)) {</code></pre>
+<p>And the surprise:</p>
+<pre><code class="language-bash">AssertionError: expected null to be 'Bearer my-jwt' // Object.is equality
+      Tests  3 failed | 3 passed (6)</code></pre>
+<p>The new test passes and three old ones break. The code is right: <code>'my-jwt'</code> isn't a JWT, <code>isTokenExpired</code> treats garbage as expired, and the interceptor now refuses to send it. The old tests had an unrealistic fixture that nobody could notice until the code looked inside the token. So fix the fixture: <code>const token = jwtExpiringIn(3600)</code> at the top of the <code>describe</code>, then <code>storeUser(token)</code> and <code>toBe(`Bearer ${token}`)</code>. Use it in the login test too. With an unreadable token there, the expiry rule would hide the login rule, and you could delete <code>isLoginCall</code> without any test noticing. 6 passed.</p>
+<p>Changing old tests during green should always make you stop and ask "did I break a promise, or was the test's data wrong?" Here it's the data.</p></details></div>
 
 <h2 id="signals">Testing signals and effects</h2>
 
@@ -796,6 +884,162 @@ test('creates a customer through the drawer', async ({ page }) =&gt; {
 
 <div class="callout fact"><p class="t">Fun fact</p><p>Playwright is built at Microsoft by engineers who previously created Puppeteer on Google's Chrome team. One of the main differences they set out to make: Playwright drives Chromium, Firefox and WebKit with one API, and auto-waits on every action.</p></div>
 
+<h2 id="tdd-outside-in">Outside-in TDD: from a red browser test to green</h2>
+
+<p>So far we test-drove single pieces. <strong>Outside-in</strong> TDD starts one level up: write the user's story as a Playwright test, watch it fail, then drop down and drive the missing code with fast component tests. When the browser test turns green, the feature is done. It's two loops, one inside the other, and the outer one stays red for a while. That's fine.</p>
+
+<p>The story is the gap Chapter 15 left open. Create a customer with an email that's taken, the API answers 409, and the page says nothing at all. We want: <em>the user sees why, and keeps what they typed.</em> This isn't in the repo, so again: a copy or a branch.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 190" role="img" aria-label="Two nested loops. The outer loop is a Playwright test that stays red while the inner loop runs two red, green cycles in the component spec: show the server message, then a fallback without a body. After the inner loop, the Playwright test turns green.">
+  <defs><marker id="g16-oi" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+  <rect class="box sky" x="10" y="15" width="740" height="160" rx="12"/>
+  <text class="ttl" x="30" y="42">outer loop: Playwright, seconds per run</text>
+  <rect class="box" x="30" y="75" width="130" height="60" rx="10"/>
+  <text class="lbl" x="95" y="102" text-anchor="middle">e2e RED</text>
+  <text class="sm" x="95" y="120" text-anchor="middle">no alert found</text>
+  <rect class="box hl" x="205" y="60" width="350" height="90" rx="10"/>
+  <text class="sm" x="380" y="80" text-anchor="middle">inner loop: component spec, under a second in watch mode</text>
+  <text class="lbl" x="295" y="112" text-anchor="middle">red → green</text>
+  <text class="sm" x="295" y="130" text-anchor="middle">server's message</text>
+  <text class="lbl" x="465" y="112" text-anchor="middle">red → green</text>
+  <text class="sm" x="465" y="130" text-anchor="middle">no body: fallback</text>
+  <rect class="box" x="600" y="75" width="130" height="60" rx="10"/>
+  <text class="lbl" x="665" y="102" text-anchor="middle">e2e GREEN</text>
+  <text class="sm" x="665" y="120" text-anchor="middle">done</text>
+  <path class="ln" d="M160 105H201" marker-end="url(#g16-oi)"/>
+  <path class="ln" d="M345 108H410" marker-end="url(#g16-oi)"/>
+  <path class="ln" d="M555 105H596" marker-end="url(#g16-oi)"/>
+</svg>
+<figcaption>Outside-in: the browser test says what "done" means, and the component tests get you there.</figcaption>
+</figure>
+
+<h3>Outer red: the story in Playwright</h3>
+
+<p>If you did the create-customer exercise above, the form filling will look familiar. The new part is the 409. Its body copies the backend's real <code>ApiError</code> record (minus the timestamp) and the real message from <code>CustomerService.java</code>, not something I made up.</p>
+
+<figure class="code"><figcaption>e2e/customers.spec.ts</figcaption>
+<pre><code class="language-typescript">import { test, expect, login } from './fixtures';
+
+test('tells the user why a customer could not be saved', async ({ page }) =&gt; {
+  // Registered after the auto-fixture's mocks, so this handler sees the request first.
+  await page.route('**/api/v1/customers', route =&gt;
+    route.request().method() === 'POST'
+      ? route.fulfill({
+          status: 409,
+          json: { path: '/api/v1/customers', message: 'email already taken', statusCode: 409 }
+        })
+      : route.fallback()
+  );
+
+  await login(page);
+  await page.getByRole('button', { name: 'Create customer' }).click();
+
+  const drawer = page.getByRole('complementary');
+  await drawer.getByLabel('Name').fill('Ada Lovelace');
+  await drawer.getByLabel('Email').fill('jane@amigoscode.com');
+  await drawer.getByLabel('Age').fill('36');
+  await drawer.getByLabel('Password').fill('secret');
+  await drawer.getByRole('combobox').click();
+  await page.getByRole('option', { name: 'FEMALE' }).click();
+  await drawer.getByRole('button', { name: 'Submit' }).click();
+
+  await expect(page.getByRole('alert')).toContainText('email already taken');
+  await expect(drawer.getByLabel('Name')).toHaveValue('Ada Lovelace');
+});</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npx playwright test e2e/customers.spec.ts
+[WebServer] [vite] (client) [Unhandled error] HttpErrorResponse: Http failure response for http://localhost:8080/api/v1/customers: 409 Conflict
+  ✘  1 [chromium] › e2e/customers.spec.ts:3:1 › tells the user why a customer could not be saved (7.5s)
+
+    Error: expect(locator).toContainText(expected) failed
+    Locator: getByRole('alert')
+    Expected substring: "email already taken"
+    Error: element(s) not found
+
+    &gt; 26 |   await expect(page.getByRole('alert')).toContainText('email already taken');</code></pre></figure>
+
+<p>The right red. Every step up to Submit worked, the 409 arrived, and the only thing missing is the message. The <code>[Unhandled error]</code> line even names the cause: nobody catches it. Had the test died on <code>getByLabel('Name')</code>, we'd be fixing the test, not the app.</p>
+
+<h3>Inner cycle 1: show the server's message</h3>
+
+<p>7.5 seconds is too slow to think with, so go down a level. The component's job is to hand an error toast to <code>MessageService</code> and leave the drawer open:</p>
+
+<figure class="code"><figcaption>customer.component.spec.ts (add; also import HttpErrorResponse, and throwError from rxjs)</figcaption>
+<pre><code class="language-typescript">it('save() shows the server message when the API refuses, and keeps the drawer open', async () =&gt; {
+  await setup();
+  const component = fixture.componentInstance;
+  const add = vi.spyOn(TestBed.inject(MessageService), 'add');
+  customerService.registerCustomer.mockReturnValue(
+    throwError(() =&gt; new HttpErrorResponse({ status: 409, error: { message: 'email already taken' } }))
+  );
+  component.createCustomer();
+
+  component.save({ name: 'Ada', email: 'jane@amigoscode.com' });
+
+  expect(add).toHaveBeenCalledWith(
+    expect.objectContaining({ severity: 'error', detail: 'email already taken' })
+  );
+  expect(component.display()).toBe(true);
+});</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --include src/app/components/customer/customer.component.spec.ts
+AssertionError: expected "add" to be called with arguments: [ ObjectContaining{…} ]
+Number of calls: 0
+
+Vitest caught 1 unhandled error during the test run.
+HttpErrorResponse: Http failure response for (unknown url): 409 undefined
+      Tests  1 failed | 5 passed (6)</code></pre></figure>
+
+<p>Same two symptoms as in the browser, in a much faster test. <strong>Green:</strong> give <code>save()</code> an <code>error</code> callback that calls <code>messageService.add</code> with <code>detail: err.error.message</code>. 6 passed.</p>
+
+<h3>Inner cycle 2: what if there's no message?</h3>
+
+<p>Writing <code>err.error.message</code> should make you itch. A dead network has no response body. Don't patch it quietly. Add the line to the list and get a red:</p>
+
+<figure class="code"><figcaption>customer.component.spec.ts (add)</figcaption>
+<pre><code class="language-typescript">it('save() falls back to a generic message when there is no response body', async () =&gt; {
+  await setup();
+  const add = vi.spyOn(TestBed.inject(MessageService), 'add');
+  customerService.registerCustomer.mockReturnValue(
+    throwError(() =&gt; new HttpErrorResponse({ status: 0, error: null }))
+  );
+
+  fixture.componentInstance.save({ name: 'Ada' });
+
+  expect(add).toHaveBeenCalledWith(expect.objectContaining({ severity: 'error', detail: 'Please try again' }));
+});</code></pre></figure>
+<figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">AssertionError: expected "add" to be called with arguments: [ ObjectContaining{…} ]
+Number of calls: 0
+
+TypeError: Cannot read properties of null (reading 'message')
+ ❯ Object.error src/app/components/customer/customer.component.ts:70:29
+      Tests  1 failed | 6 passed (7)</code></pre></figure>
+
+<p>Our error handler had an error of its own, on precisely the day the user needs it. <strong>Green:</strong></p>
+
+<figure class="code"><figcaption>customer.component.ts (next to the existing next: callback in save())</figcaption>
+<pre><code class="language-typescript">error: (err: HttpErrorResponse) =&gt;
+  this.messageService.add({
+    severity: 'error',
+    summary: 'Could not save',
+    detail: err.error?.message ?? 'Please try again'
+  })</code></pre></figure>
+
+<p>7 passed. <strong>Refactor:</strong> nothing worth doing. There's only one error toast. When <code>deleteCustomer</code> gets one too (it swallows errors the same way), pull out a small <code>showError</code> method.</p>
+
+<h3>Outer green</h3>
+
+<figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ npx playwright test e2e/customers.spec.ts
+  ✓  1 [chromium] › e2e/customers.spec.ts:3:1 › tells the user why a customer could not be saved (2.5s)
+  1 passed (6.0s)</code></pre></figure>
+
+<p>What did the outer test add? The component tests stop at "we called <code>MessageService.add</code>". Only the browser shows that a <code>&lt;p-toast&gt;</code> is on the page, that it has the <code>alert</code> role a screen reader announces, and that Ada's name is still in the form.</p>
+
+<div class="callout senior"><p class="t">Senior's note: where outside-in pays, and where it doesn't</p><p>I use it for a story that crosses pieces, where I'm unsure what "done" looks like. One outer test per story, and all the edge cases inside: the empty-body case has no Playwright test, and shouldn't. I don't use it for a one-line rule (the stale token needed no browser), and never for looks. Commit only when the outer test is green too, because a red e2e test on <code>main</code> teaches a team to ignore red. While you work, run one file with <code>npx playwright test e2e/customers.spec.ts</code> and leave <code>npm start</code> running, so Playwright reuses your dev server.</p></div>
+
 <h2 id="ci">CI: the workflow in its final form</h2>
 
 <figure class="code"><figcaption>.github/workflows/frontend-angular-ci.yml (matches the repo)</figcaption>
@@ -927,7 +1171,7 @@ concurrency:
 <tr><td>Whole system</td><td>Chapter 20 <code>e2e-tests</code></td><td>(Ch 20)</td><td>full-stack E2E</td><td>real browser → real API → Postgres → Kafka → notification service</td></tr>
 </tbody></table></div>
 
-<p>The exercises in this chapter and Chapter 15 add a routing spec, the interceptor login-gap test, register specs, error-path service tests, a sign-out test and a create-customer e2e. With all of them in a copy of the repo I ran 57 Vitest tests in 15 files, all green. They aren't in the repo; they're yours to add.</p>
+<p>The TDD sections and exercises in this chapter and Chapter 15 add a routing spec, two interceptor tests, two save-error tests, the portrait wrap, register specs, error-path service tests, a sign-out test and two customer e2e tests. With all the Vitest ones in a copy of the repo (leaving out Chapter 15's AuthStore mission) I ran 61 tests in 15 files, all green. They aren't in the repo; they're yours to add.</p>
 
 <h2 id="mission">Mission: an integration test for the register flow</h2>
 
@@ -978,7 +1222,7 @@ describe('Register flow (component + services + interceptor)', () =&gt; {
     httpMock.verify();
   });
 });</code></pre>
-<p>It passes against the repo's code (I ran it alongside the other exercise solutions: 15 files, 57 tests, all green). Compare it with the stubbed version from Chapter 15. That one would still pass if someone swapped <code>switchMap</code> for <code>mergeMap</code> plus a parallel call, or broke the service URLs. This one wouldn't. The price is that it knows URLs and request shapes, so it breaks when they change. That's the integration trade-off in one file. Keep both: the stubbed test pins the component's UI behaviour, and this one pins the flow.</p></details></div>
+<p>It passes against the repo's code (I ran it alongside the other additions: 15 files, 61 tests, all green). Compare it with the stubbed version from Chapter 15. That one would still pass if someone swapped <code>switchMap</code> for <code>mergeMap</code> plus a parallel call, or broke the service URLs. This one wouldn't. The price is that it knows URLs and request shapes, so it breaks when they change. That's the integration trade-off in one file. Keep both: the stubbed test pins the component's UI behaviour, and this one pins the flow.</p></details></div>
 
 <h2 id="recap">Recap</h2>
 
@@ -993,6 +1237,7 @@ describe('Register flow (component + services + interceptor)', () =&gt; {
   <li><code>ng test</code> compiles specs with the app's esbuild pipeline and runs them in Vitest on jsdom, zoneless, with a setup file that keeps tests isolated. Karma is history.</li>
   <li>TestBed is a per-test injector: substitute with <code>useValue</code>, drive with <code>setInput</code>, and always <code>await fixture.whenStable()</code> before asserting on the DOM.</li>
   <li><code>HttpTestingController</code> fakes only the last hop. <code>expectOne</code>/<code>match</code>/<code>expectNone</code> find requests, <code>flush</code>/<code>error</code> answer them, and <code>verify</code> catches leftovers.</li>
+  <li>You used TDD two ways: a failing interceptor test before a bug fix, and outside-in from a red Playwright test, through two component cycles, to a green browser.</li>
   <li>Unit, component, integration-style and e2e each catch a different class of bug. You've seen which is which in our own code, and which ones cost more.</li>
   <li>Coverage pointed at real gaps (sign-out, register, routes), and also showed how much the reported number depends on what you include.</li>
   <li>Playwright drives the real app with <code>page.route</code> mocks through an auto-fixture, and the same specs can run against a real stack. CI runs build, unit and e2e on every change, and you know how to remove its double trigger.</li>
