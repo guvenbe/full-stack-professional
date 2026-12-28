@@ -1,0 +1,5 @@
+# cp terraform.tfvars.example terraform.tfvars
+environment          = "prod"
+region               = "eu-west-1"
+customer_bucket_name = "fsp-prod-customer-images-<your-account-id>"
+image_tag            = "<git-sha>"

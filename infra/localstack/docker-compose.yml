@@ -1,0 +1,62 @@
+# LocalStack Pro for the course's Terraform infrastructure.
+#
+#   docker compose -f infra/localstack/docker-compose.yml up -d     (or: infra/scripts/up.sh)
+#   docker compose -f infra/localstack/docker-compose.yml down      (or: infra/scripts/down.sh)
+#
+# Needs LOCALSTACK_AUTH_TOKEN in your shell (Pro features: RDS, MSK, ECS, ECR, ELBv2).
+name: fsp-localstack
+
+services:
+  localstack:
+    # Needs a 2026.x LocalStack (Postgres 18 for RDS, ELBv2 attributes sent by AWS provider 6.x).
+    # A stale cached ":latest" (e.g. 4.5 from 2025) fails on the ALB; then either `docker pull`
+    # or run with LOCALSTACK_IMAGE=localstack/localstack-pro:dev (what the course was verified with).
+    image: ${LOCALSTACK_IMAGE:-localstack/localstack-pro:latest}
+    container_name: fsp-localstack
+    ports:
+      - "127.0.0.1:4566:4566"            # the single AWS API "edge" endpoint
+      - "127.0.0.1:4510-4559:4510-4559"  # external service ports (RDS Postgres, MSK brokers, ...)
+    environment:
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:?set LOCALSTACK_AUTH_TOKEN}
+      DEBUG: ${DEBUG:-0}
+      # Regions/accounts are free-form in LocalStack; we use the same region as the app.
+      AWS_DEFAULT_REGION: eu-west-1
+      # Persist nothing between restarts: `down` really means a clean slate.
+      PERSISTENCE: 0
+    volumes:
+      # LocalStack downloads engines (Postgres for RDS, Kafka for MSK) into this
+      # directory at runtime. It is a host bind mount, so it does not consume
+      # space inside the Docker Desktop VM.
+      - "${LOCALSTACK_VOLUME_DIR:-./.volume}:/var/lib/localstack"
+      # Needed for services that spin up sibling containers (ECS tasks, Lambda).
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    tmpfs:
+      # Keeps scratch files off the container's writable layer (helps when the
+      # Docker VM disk is nearly full).
+      - /tmp:size=2g
+
+  # Fallback Kafka for when the LocalStack license has no MSK. Plain Apache Kafka
+  # in KRaft mode (no ZooKeeper). Data lives in tmpfs: gone after `down`.
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: fsp-kafka
+    ports:
+      - "127.0.0.1:19092:19092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,HOST://:19092
+      # HOST -> apps running on your machine; INTERNAL -> containers on this network
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://fsp-kafka:9092,HOST://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    tmpfs:
+      - /var/lib/kafka/data:size=1g,mode=1777
+      - /opt/kafka/logs:size=256m,mode=1777
+      - /tmp:size=256m,mode=1777

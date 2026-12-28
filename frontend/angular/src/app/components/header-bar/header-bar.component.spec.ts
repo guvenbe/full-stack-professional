@@ -1,23 +1,25 @@
-import { ComponentFixture, TestBed } from '@angular/core/testing';
-
+import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { HeaderBarComponent } from './header-bar.component';
+import { storeUser } from '../../../testing/test-helpers';
 
 describe('HeaderBarComponent', () => {
-  let component: HeaderBarComponent;
-  let fixture: ComponentFixture<HeaderBarComponent>;
+  beforeEach(() => TestBed.configureTestingModule({ providers: [provideRouter([])] }));
 
-  beforeEach(async () => {
-    await TestBed.configureTestingModule({
-      declarations: [ HeaderBarComponent ]
-    })
-    .compileComponents();
+  it('shows the stored username and first role', async () => {
+    storeUser('jwt');
+    const fixture = TestBed.createComponent(HeaderBarComponent);
+    await fixture.whenStable();
 
-    fixture = TestBed.createComponent(HeaderBarComponent);
-    component = fixture.componentInstance;
-    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="header-username"]').textContent)
+      .toContain('jane@amigoscode.com');
+    expect(fixture.nativeElement.textContent).toContain('ROLE_USER');
   });
 
-  it('should create', () => {
-    expect(component).toBeTruthy();
+  it('falls back to "--" when nobody is logged in', async () => {
+    const fixture = TestBed.createComponent(HeaderBarComponent);
+    await fixture.whenStable();
+    expect(fixture.componentInstance.username).toBe('--');
+    expect(fixture.componentInstance.userRole).toBe('--');
   });
 });

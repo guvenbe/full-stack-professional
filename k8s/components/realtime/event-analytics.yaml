@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-analytics
+  labels:
+    app.kubernetes.io/name: event-analytics
+    app.kubernetes.io/component: realtime
+spec:
+  # stats live in memory: more than one replica would split them
+  replicas: 1
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: event-analytics
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: event-analytics
+        app.kubernetes.io/component: realtime
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532   # "nonroot" in distroless
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: event-analytics
+          image: amigoscode/event-analytics:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8084
+            - name: grpc
+              containerPort: 50051
+          env:
+            - name: HTTP_ADDR
+              value: 0.0.0.0:8084
+            - name: GRPC_ADDR
+              value: 0.0.0.0:50051
+            # the browser reaches /api/stats through the Gateway (same origin); this is only
+            # for the Dioxus dashboard when it runs with `dx serve` on the laptop
+            - name: CORS_ALLOWED_ORIGINS
+              value: http://localhost:8085,http://127.0.0.1:8085
+            - name: RUST_LOG
+              value: info
+            - name: LOG_FORMAT
+              value: json
+          resources:
+            requests:
+              cpu: 20m
+              memory: 16Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+---
+# HTTP: reachable through the Gateway (/api/stats)
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-analytics
+  labels:
+    app.kubernetes.io/name: event-analytics
+spec:
+  selector:
+    app.kubernetes.io/name: event-analytics
+  ports:
+    - name: http
+      port: 8084
+      targetPort: http
+---
+# gRPC: a separate ClusterIP Service that NO route points at, so it is internal-only.
+# The NetworkPolicy in this component additionally lets only event-gateway pods in.
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-analytics-grpc
+  labels:
+    app.kubernetes.io/name: event-analytics
+spec:
+  selector:
+    app.kubernetes.io/name: event-analytics
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c

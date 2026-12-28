@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Full Stack Professional 2026</title>
+<meta name="claude:search" content="A step-by-step full stack course: Spring Boot 4.2 on Java 25, a Kafka-connected notification microservice, React 19 and Angular 22 frontends, an AI assistant with pgvector and Claude, a Rust real-time event gateway, Terraform on LocalStack and observability with Grafana, with a heavy focus on testing with Testcontainers, Vitest, Playwright and Selenium. Chapters with diagrams, code, quizzes and missions, plus a progress tracker.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+
+<section class="hero">
+  <div class="in">
+    <div>
+      <p class="kicker">Full Stack Professional · 2026 edition</p>
+      <h1>Build it, break it, prove it works</h1>
+      <p class="lede">We take the Amigoscode customer app, move it to Spring Boot 4 and Java 25, give it a second microservice that talks over Kafka, then an AI assistant and a Rust real-time gateway, and wrap the whole thing in tests you would be proud to show in a code review.</p>
+      <div class="meta"><span>Spring Boot 4.2</span><span>Java 25 LTS</span><span>Kafka 4</span><span>React 19</span><span>Angular 22</span><span>Testcontainers 2</span><span>Playwright</span><span>Rust</span><span>pgvector + Claude</span></div>
+    </div>
+    <figure>
+      <svg viewBox="0 0 520 330" role="img" aria-label="Browser apps call the customer API; the API writes customers and outbox events to Postgres in one transaction; a relay publishes events to Kafka; the notification service consumes them and stores notifications.">
+        <defs><marker id="ha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="hb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker></defs>
+        <g fill="none" stroke="currentColor" stroke-width="1.6">
+          <rect x="10" y="20" width="130" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+          <rect x="190" y="20" width="140" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+          <rect x="190" y="200" width="140" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+          <rect x="380" y="20" width="130" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+          <rect x="380" y="200" width="130" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+          <path d="M140 65H186" marker-end="url(#ha)"/>
+          <path d="M260 110V196" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#hb)"/>
+          <path d="M330 230C360 230 360 65 376 65" stroke="#ff7a1a" stroke-width="2.6" stroke-dasharray="6 4" marker-end="url(#hb)"/>
+          <path d="M445 110V196" marker-end="url(#ha)"/>
+          <path d="M75 20V8H445V16" stroke-dasharray="4 4" marker-end="url(#ha)"/>
+        </g>
+        <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+          <text x="75" y="58">React</text><text x="75" y="80">Angular</text>
+          <text x="260" y="58">Customer API</text><text x="260" y="80" font-size="13" font-weight="400" font-family="Inter,sans-serif">Spring Boot 4</text>
+          <text x="260" y="236">Postgres</text><text x="260" y="256" font-size="12" font-weight="400" font-family="Inter,sans-serif">customer + outbox</text>
+          <text x="445" y="58">Kafka</text><text x="445" y="80" font-size="12" font-weight="400" font-family="Inter,sans-serif">customer.events</text>
+          <text x="445" y="236">Notification</text><text x="445" y="256" font-size="12" font-weight="400" font-family="Inter,sans-serif">service + DB</text>
+        </g>
+        <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+          <text x="163" y="56" text-anchor="middle">JWT</text>
+          <text x="268" y="160">one transaction</text>
+          <text x="352" y="150" text-anchor="middle" transform="rotate(-78 352 150)">relay</text>
+          <text x="453" y="160">consume</text>
+          <text x="260" y="300" text-anchor="middle">Activity page reads notifications with the same JWT ↑</text>
+        </g>
+      </svg>
+    </figure>
+  </div>
+</section>
+
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="hello">Hey, welcome in</h2>
+<p>Here's the deal. You already have a working full stack app from the Amigoscode course: a Spring Boot API that manages customers, JWT login, profile pictures in S3, and two frontends (React and Angular) that talk to it. It works. It also dates from early 2023: Spring Boot 3.0, Java 17, Angular 15, React 18.</p>
+<p>In this course we're going to do what real teams do with a codebase like that. We'll bring it up to date, give it a sibling service that reacts to what happens in the first one, and then test it all the way people test serious software in 2026. No hand-waving, no "and the rest is left to the reader". Every step has code you can run and a test that proves the step worked.</p>
+<p>I'll talk to you the way I'd talk to a colleague sitting next to me. When a concept needs theory (why transactions isolate, why "just send it to Kafka after saving" is a bug, why we mock the network instead of <code>axios</code>), we'll stop and get it properly. Then we'll go right back to the keyboard.</p>
+
+<div class="callout human">
+  <p class="t">How to use this tutorial</p>
+  <p>Each chapter has the same rhythm: <strong>why</strong> (the problem and the theory), <strong>build</strong> (numbered steps with code), <strong>prove</strong> (a test or a command with the output you should see), and a <strong>mission</strong> (an exercise to make it stick, with hints and a solution hidden until you want them). There are quick quizzes along the way. Mark a chapter complete at the bottom and the XP bar at the top fills up. It only lives in your browser, so nobody's grading you.</p>
+  <p>Like Vim? So does this site: <kbd>j</kbd>/<kbd>k</kbd> scroll, <kbd>]</kbd><kbd>]</kbd> and <kbd>[</kbd><kbd>[</kbd> hop between sections, <kbd>H</kbd>/<kbd>L</kbd> go to the previous or next chapter, <kbd>t</kbd> opens the chapter list. Press <kbd>?</kbd> on any page for the full list. And if you code in Neovim, <a href="01-setup.html#nvim">Chapter 1</a> sets up LazyVim so the "In nvim" boxes in every chapter match your keys.</p>
+</div>
+
+<h2 id="what">What we're building</h2>
+<p>It starts small: two Spring Boot services, two frontends, one Postgres server with two databases, and Kafka in the middle. That's the core you'll build in Chapters 1 to 13, and it's the top half of the picture below. Then the system grows the way real ones do, by adding consumers instead of changing the producer: an <strong>AI assistant</strong> (a third Spring Boot service with pgvector and Claude, <a href="17-ai-assistant.html">Chapter 17</a>), and a <strong>Rust real-time pipeline</strong> that pushes events to the browser and into a live analytics dashboard (<a href="18-rust-realtime.html">Chapter 18</a>). Along the way we prove the whole thing end to end (<a href="14-e2e-fullstack.html">Chapter 14</a>), describe its AWS home in Terraform and run it on LocalStack (<a href="15-terraform-localstack.html">Chapter 15</a>), and watch it with OpenTelemetry and Grafana (<a href="16-observability.html">Chapter 16</a>).</p>
+<p>Here's the finished system on one page. Take a minute with it; we'll come back to it in almost every chapter.</p>
+
+<figure class="diagram">
+<div class="scroll">
+<svg style="min-width:760px" viewBox="0 0 1100 960" role="img" aria-label="Architecture of the finished system. Browser apps call amigoscode-api over REST with a JWT. The API writes the customer row and an outbox row in one Postgres transaction. The OutboxRelay polls the outbox with SKIP LOCKED and publishes to the Kafka topic customer.events, retrying with capped backoff until Kafka accepts. Three consumer groups read every event: the notification-service, which writes a processed_event and a notification row in one transaction and sends poison messages to a dead letter topic; the assistant-service on port 8082, which indexes events with pgvector and answers questions from the React Ask page using Claude; and the Rust event-gateway on port 8083, which pushes live events to browsers over WebSocket and SSE and streams them over gRPC to event-analytics on port 8084, whose stats the Dioxus dashboard shows. The Activity page reads notifications with the same JWT. An observability lane at the bottom: the services export OpenTelemetry to Grafana LGTM on port 3001.">
+  <defs>
+    <marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="mb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- browser -->
+  <rect class="box" x="20" y="70" width="200" height="760" rx="14"/>
+  <text class="ttl" x="40" y="98">Browser</text>
+  <rect class="box sky" x="40" y="120" width="160" height="90" rx="10"/>
+  <text class="ttl" x="120" y="150" text-anchor="middle">React 19</text>
+  <text class="sm" x="120" y="170" text-anchor="middle">Vite 8 · Chakra 3 · :5173</text>
+  <text class="sm" x="120" y="190" text-anchor="middle">Activity · Ask · Live</text>
+  <rect class="box sky" x="40" y="225" width="160" height="80" rx="10"/>
+  <text class="ttl" x="120" y="258" text-anchor="middle">Angular 22</text>
+  <text class="sm" x="120" y="280" text-anchor="middle">PrimeNG 22 · :4200</text>
+  <text class="sm" x="120" y="335" text-anchor="middle">JWT kept in localStorage</text>
+  <rect class="box sky" x="40" y="740" width="160" height="70" rx="10"/>
+  <text class="ttl" x="120" y="768" text-anchor="middle">Dioxus dashboard</text>
+  <text class="sm" x="120" y="790" text-anchor="middle">Rust → WASM · :8085</text>
+
+  <!-- api -->
+  <rect class="box" x="300" y="70" width="300" height="200" rx="14"/>
+  <text class="ttl" x="320" y="98">amigoscode-api · :8080</text>
+  <text class="sm" x="320" y="116">Spring Boot 4.2 · Java 25</text>
+  <rect class="box" x="320" y="128" width="260" height="34" rx="8"/><text class="lbl" x="335" y="150">JWT filter → CustomerController</text>
+  <rect class="box hl" x="320" y="172" width="260" height="34" rx="8"/><text class="lbl" x="335" y="194">CustomerService  @Transactional</text>
+  <rect class="box hl" x="320" y="216" width="260" height="34" rx="8"/><text class="lbl" x="335" y="238">OutboxRelay  @Scheduled</text>
+
+  <!-- customer db -->
+  <rect class="box" x="300" y="340" width="300" height="130" rx="14"/>
+  <text class="ttl" x="320" y="368">Postgres 19 · customer db</text>
+  <text class="lbl" x="320" y="394">customer  (with version column)</text>
+  <text class="lbl acc" x="320" y="418">outbox_event</text>
+  <text class="lbl" x="320" y="442">audit_log</text>
+
+  <!-- kafka -->
+  <rect class="box sky" x="670" y="70" width="180" height="120" rx="14"/>
+  <text class="ttl" x="690" y="98">Kafka 4 · KRaft</text>
+  <text class="lbl" x="690" y="124">customer.events</text>
+  <rect x="690" y="140" width="40" height="30" rx="4" class="box"/><rect x="738" y="140" width="40" height="30" rx="4" class="box"/><rect x="786" y="140" width="40" height="30" rx="4" class="box"/>
+  <text class="sm" x="710" y="160" text-anchor="middle">p0</text><text class="sm" x="758" y="160" text-anchor="middle">p1</text><text class="sm" x="806" y="160" text-anchor="middle">p2</text>
+  <rect class="box" x="705" y="215" width="150" height="50" rx="10"/>
+  <text class="lbl" x="780" y="245" text-anchor="middle">customer.events.DLT</text>
+  <rect class="box" x="705" y="284" width="150" height="52" rx="10"/>
+  <text class="lbl" x="780" y="306" text-anchor="middle">Kafka UI · :8090</text>
+  <text class="sm" x="780" y="324" text-anchor="middle">peek at topics</text>
+
+  <!-- notification -->
+  <rect class="box" x="900" y="70" width="180" height="200" rx="14"/>
+  <text class="ttl" x="915" y="98">notification-service</text>
+  <text class="sm" x="915" y="116">:8081 · Spring Boot 4.2</text>
+  <rect class="box hl" x="915" y="128" width="150" height="34" rx="8"/><text class="lbl" x="927" y="150">@KafkaListener</text>
+  <rect class="box" x="915" y="172" width="150" height="34" rx="8"/><text class="lbl" x="927" y="194">dedupe by eventId</text>
+  <rect class="box" x="915" y="216" width="150" height="34" rx="8"/><text class="lbl" x="927" y="238">REST · JWT check</text>
+
+  <!-- notification db -->
+  <rect class="box" x="900" y="340" width="180" height="130" rx="14"/>
+  <text class="ttl" x="915" y="368">Postgres 19</text>
+  <text class="sm" x="915" y="386">notification db</text>
+  <text class="lbl" x="915" y="414">notification</text>
+  <text class="lbl" x="915" y="438">processed_event</text>
+
+  <!-- assistant -->
+  <rect class="box" x="660" y="400" width="200" height="190" rx="14"/>
+  <text class="ttl" x="675" y="428">assistant-service</text>
+  <text class="sm" x="675" y="446">:8082 · Spring AI 2.1</text>
+  <rect class="box" x="675" y="458" width="170" height="34" rx="8"/><text class="lbl" x="688" y="480">@KafkaListener</text>
+  <rect class="box" x="675" y="500" width="170" height="34" rx="8"/><text class="lbl" x="688" y="522">pgvector · HNSW</text>
+  <rect class="box" x="675" y="542" width="170" height="34" rx="8"/><text class="lbl" x="688" y="564">Claude Opus 5.5</text>
+
+  <!-- rust gateway -->
+  <rect class="box" x="900" y="540" width="180" height="150" rx="14"/>
+  <text class="ttl" x="915" y="568">event-gateway</text>
+  <text class="sm" x="915" y="586">Rust · :8083 · Actix · rdkafka</text>
+  <rect class="box" x="915" y="598" width="150" height="34" rx="8"/><text class="lbl" x="927" y="620">Kafka consumer</text>
+  <rect class="box" x="915" y="640" width="150" height="34" rx="8"/><text class="lbl" x="927" y="662">WebSocket + SSE</text>
+
+  <!-- rust analytics -->
+  <rect class="box" x="900" y="740" width="180" height="90" rx="14"/>
+  <text class="ttl" x="915" y="768">event-analytics</text>
+  <text class="sm" x="915" y="786">Rust · :8084 · tonic + axum</text>
+  <text class="sm" x="915" y="808">windows, rates, quantiles</text>
+
+  <!-- core arrows -->
+  <path class="ln" d="M200 160H296" marker-end="url(#ma)"/>
+  <text class="sm" x="248" y="150" text-anchor="middle">REST + JWT</text>
+  <path class="ln" d="M200 265H260V180H296" marker-end="url(#ma)"/>
+  <path class="ln acc" d="M410 270V336" marker-end="url(#mb)"/>
+  <text class="lbl acc" x="418" y="300">① one transaction:</text>
+  <text class="lbl acc" x="418" y="318">customer + outbox row</text>
+  <path class="ln dash" d="M560 336V254" marker-end="url(#ma)"/>
+  <text class="sm" x="566" y="300">② poll, SKIP LOCKED</text>
+  <path class="ln acc" d="M580 233H630V130H666" marker-end="url(#mb)"/>
+  <text class="lbl acc" x="636" y="225">③ publish</text>
+  <path class="ln" d="M850 145H911" marker-end="url(#ma)"/>
+  <text class="sm" x="875" y="136" text-anchor="middle">④</text>
+  <path class="ln dash" d="M915 240H859" marker-end="url(#ma)"/>
+  <text class="sm" x="884" y="258" text-anchor="middle">poison</text>
+  <path class="ln" d="M990 270V336" marker-end="url(#ma)"/>
+  <text class="sm" x="996" y="300">⑤ one tx</text>
+  <path class="ln dash" d="M780 284V269" marker-end="url(#ma)"/>
+  <path class="ln dash" d="M120 70V36H990V66" marker-end="url(#ma)"/>
+  <text class="sm" x="560" y="28" text-anchor="middle">⑥ Activity page: GET /api/v1/notifications with the same JWT</text>
+
+  <!-- more consumer groups -->
+  <path class="ln" d="M688 190V396" marker-end="url(#ma)"/>
+  <path class="ln" d="M688 360H880V605H911" marker-end="url(#ma)"/>
+  <text class="sm" x="694" y="378">own consumer groups</text>
+  <path class="ln" d="M220 520H656" marker-end="url(#ma)"/>
+  <text class="sm" x="438" y="510" text-anchor="middle">⑦ Ask: question in, SSE answer out (JWT)</text>
+  <path class="ln" d="M900 657H224" marker-end="url(#ma)"/>
+  <text class="sm" x="560" y="647" text-anchor="middle">⑧ live events pushed: WebSocket / SSE (JWT)</text>
+  <path class="ln" d="M990 690V736" marker-end="url(#ma)"/>
+  <text class="sm" x="998" y="718">gRPC stream</text>
+  <path class="ln" d="M200 785H896" marker-end="url(#ma)"/>
+  <text class="sm" x="560" y="775" text-anchor="middle">⑨ dashboard polls the stats API</text>
+
+  <!-- observability lane -->
+  <rect class="box" x="20" y="860" width="1060" height="84" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="40" y="886">Observability</text>
+  <text class="sm" x="40" y="904">Chapter 16 overlay</text>
+  <rect class="box" x="200" y="876" width="250" height="52" rx="10"/>
+  <text class="lbl" x="325" y="898" text-anchor="middle">api · notification · Rust</text>
+  <text class="sm" x="325" y="916" text-anchor="middle">OpenTelemetry SDKs</text>
+  <rect class="box sky" x="510" y="876" width="250" height="52" rx="10"/>
+  <text class="lbl" x="635" y="898" text-anchor="middle">OTel Collector</text>
+  <text class="sm" x="635" y="916" text-anchor="middle">Prometheus · Loki · Tempo</text>
+  <rect class="box hl" x="820" y="876" width="240" height="52" rx="10"/>
+  <text class="lbl" x="940" y="898" text-anchor="middle">Grafana LGTM · :3001</text>
+  <text class="sm" x="940" y="916" text-anchor="middle">dashboards · alerts</text>
+  <path class="ln" d="M450 902H506" marker-end="url(#ma)"/>
+  <text class="sm" x="478" y="894" text-anchor="middle">OTLP</text>
+  <path class="ln" d="M760 902H816" marker-end="url(#ma)"/>
+</svg>
+</div>
+<figcaption>The orange path is the one that must never lose data. The customer row and its event are committed together (①). A relay ships the event to Kafka later (②③), retrying with capped backoff until Kafka takes it, so a Kafka outage can't fail your sign-up or drop the event. Every consumer group gets its own copy of the stream: the notification service dedupes (④⑤), because Kafka may deliver the same event twice; the assistant-service indexes it for semantic search and answers the Ask page with Claude (⑦); the Rust event-gateway pushes it live to browsers (⑧) and streams it over gRPC to event-analytics, which feeds the Dioxus dashboard (⑨). Underneath it all, OpenTelemetry sends metrics, logs and traces to Grafana.</figcaption>
+</figure>
+
+<h3>A day in the life of one sign-up</h3>
+<p>Diagrams are nice, but a story sticks better. Let's follow Jamila as she signs up in the React app.</p>
+<ol class="steps">
+  <li><h4>The browser posts the form</h4><p>React sends <code>POST /api/v1/customers</code> to the API. Sign-up is one of the few endpoints that doesn't need a token.</p></li>
+  <li><h4>One transaction, two rows</h4><p><code>CustomerService.addCustomer</code> runs inside <code>@Transactional</code>. It inserts Jamila into <code>customer</code> and a <code>CUSTOMER_REGISTERED</code> event into <code>outbox_event</code>. Either both rows commit or neither does. That single sentence is the heart of <a href="07-kafka-outbox.html">Chapter 7</a>, and <a href="05-transactions.html">Chapter 5</a> explains why databases can promise it.</p></li>
+  <li><h4>The response goes back immediately</h4><p>Notice what <em>didn't</em> happen: nobody waited for Kafka. If Kafka is down right now, Jamila still gets her account.</p></li>
+  <li><h4>The relay wakes up</h4><p>Every 500 ms the <code>OutboxRelay</code> grabs unpublished rows with <code>SELECT … FOR UPDATE SKIP LOCKED</code>, sends them to the <code>customer.events</code> topic keyed by customer id, and marks them published. If Kafka says no, the row stays put and the relay tries again later, backing off exponentially up to a cap. It never gives up on an event.</p></li>
+  <li><h4>The notification service reacts</h4><p>Its <code>@KafkaListener</code> receives the JSON. In one database transaction it records the event id in <code>processed_event</code> and saves a "Welcome, Jamila!" notification. If the same event arrives twice, the second one is politely ignored.</p></li>
+  <li><h4>Jamila sees it</h4><p>The Activity page polls the notification service every few seconds with the same JWT the API issued, and a new item appears on the timeline.</p></li>
+  <li><h4>Everyone else hears about it too</h4><p>The same event reaches two more consumer groups, each with its own copy of the stream. The assistant-service turns it into a sentence with a vector, so a search for "who joined recently?" finds it by meaning. The Rust event-gateway pushes it over WebSocket to anyone watching the live view, and streams it to event-analytics, where the "sign-ups in the last 5 minutes" counter on the Dioxus dashboard ticks up. The API didn't change a line for any of this.</p></li>
+</ol>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Kafka is down for ten minutes. What happens to people who sign up during that time?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Sign-up fails with a 500 error until Kafka is back</button>
+    <button data-k="b" type="button">They get an account, but their welcome notification is lost forever</button>
+    <button data-k="c" type="button">They get an account, and their welcome notification shows up after Kafka recovers</button>
+  </div>
+  <p class="explain">Right. The event is safely in <code>outbox_event</code>, committed with the customer. The relay keeps retrying with capped exponential backoff (it never parks an event for good) and catches up when Kafka returns. That's the whole point of the Transactional Outbox. An earlier version did give up after ten attempts; <a href="16-observability.html">Chapter 16</a>'s chaos drill caught that bug.</p>
+</div>
+
+<h2 id="versions">The versions we're moving to</h2>
+<p>I checked all of these against Maven Central, npm and Adoptium in December 2026. Java 25 is the newest long-term-support release (26, 27 and 28 are short-lived feature releases; the next LTS is 29 in late 2027). Spring Boot 4.2.0 is the current GA release.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Piece</th><th>Before</th><th>After</th><th>Biggest change for us</th></tr></thead>
+  <tbody>
+    <tr><td>Java</td><td>17</td><td><b>25 LTS</b></td><td>Records, pattern matching, virtual threads, all of it available</td></tr>
+    <tr><td>Spring Boot</td><td>3.0.0</td><td><b>4.2.0</b></td><td>Modular starters, per-technology test starters</td></tr>
+    <tr><td>Spring Framework</td><td>6.0</td><td>7.1.0</td><td>RestTestClient, JSpecify null-safety</td></tr>
+    <tr><td>Spring Security</td><td>6.0</td><td>7.2.0</td><td>Lambda DSL only; <code>and()</code> is gone</td></tr>
+    <tr><td>Jackson</td><td>2.14</td><td>3.1</td><td>New package <code>tools.jackson</code></td></tr>
+    <tr><td>Hibernate</td><td>6.1</td><td>7.4</td><td>Stricter schema validation</td></tr>
+    <tr><td>Kafka</td><td>none</td><td>Spring Kafka 4.2 · Kafka 4 (KRaft, no ZooKeeper)</td><td>Brand new for this course</td></tr>
+    <tr><td>Testcontainers</td><td>1.17.6</td><td>2.0.5</td><td>Modules renamed <code>testcontainers-*</code>, <code>@ServiceConnection</code></td></tr>
+    <tr><td>JUnit</td><td>5.9</td><td>6.1</td><td>Same annotations you know</td></tr>
+    <tr><td>jjwt</td><td>0.11.5</td><td>0.13.0</td><td>New builder and parser API</td></tr>
+    <tr><td>React</td><td>18.2</td><td><b>19.3</b></td><td>Vite 8, Chakra UI 3 (a rewrite), react-router 8</td></tr>
+    <tr><td>Angular</td><td>15.1</td><td><b>22.3</b></td><td>Standalone, signals, zoneless, Vitest by default</td></tr>
+    <tr><td>Node.js</td><td>18</td><td>24 LTS</td><td>Angular 22 refuses to run on older Node</td></tr>
+    <tr><td>Postgres · Kafka images</td><td>14.1 · none</td><td>19.0 · apache/kafka 4.4</td><td>KRaft single node in Docker</td></tr>
+    <tr><td>pgvector</td><td>none</td><td>1.0 (<code>pgvector/pgvector:1.0.0-pg19</code>)</td><td>Vectors and HNSW indexes inside the same Postgres 19</td></tr>
+    <tr><td>Spring AI · Anthropic Java SDK</td><td>none</td><td>2.1 · 3.21, with Claude Opus 5.5</td><td>Local embeddings, answers with citations, streamed over SSE</td></tr>
+    <tr><td>Rust</td><td>none</td><td>1.100.1</td><td>Tokio 1.54, Actix Web 4.23, rdkafka 0.40, tonic 0.14, Dioxus 0.7</td></tr>
+    <tr><td>Grafana LGTM</td><td>none</td><td>0.43 (<code>grafana/otel-lgtm</code>)</td><td>OpenTelemetry Collector, Prometheus, Loki, Tempo and Grafana in one container</td></tr>
+    <tr><td>Terraform · LocalStack</td><td>none</td><td>1.15 · 2026.9</td><td>RDS, Secrets Manager, S3, MSK and ECS on your laptop, tested with <code>terraform test</code></td></tr>
+    <tr><td>Editor</td><td>IntelliJ</td><td>+ Neovim with LazyVim</td><td>Every chapter has "In nvim" boxes with the exact keys</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="testing">Why so much testing?</h2>
+<p>Because "it works on my machine" doesn't survive two services, a message broker and two frontends. The old course had decent backend tests. We're going much further, and we'll do it the way the industry actually does it now:</p>
+<div class="tiles">
+  <div class="tile"><b>Real databases</b><span>Testcontainers starts Postgres and Kafka in Docker for each test run. No H2 pretending to be Postgres.</span></div>
+  <div class="tile"><b>Slices</b><span><code>@WebMvcTest</code>, <code>@DataJpaTest</code>, <code>@JsonTest</code> boot only the part you're testing</span></div>
+  <div class="tile"><b>Network mocks</b><span>MSW intercepts HTTP in React tests. HttpTestingController does it in Angular.</span></div>
+  <div class="tile"><b>Real browsers</b><span>Playwright for modern E2E, Selenium because you'll meet it at work</span></div>
+  <div class="tile"><b>Architecture rules</b><span>ArchUnit fails the build when a controller sneaks around the service layer</span></div>
+  <div class="tile"><b>Proofs of theory</b><span>Tests that <em>show</em> a rollback, a lost update prevented, a duplicate ignored</span></div>
+  <div class="tile"><b>Evals for AI</b><span>The assistant's retrieval is scored (recall@5, MRR) in CI, without calling Claude</span></div>
+  <div class="tile"><b>Infrastructure tests</b><span><code>terraform test</code> with mocked providers, then a real apply on LocalStack</span></div>
+  <div class="tile"><b>Failure on purpose</b><span>Kafka outages, poison pills, k6 load and a chaos drill, watched in Grafana</span></div>
+</div>
+<p>By the last chapter that adds up to <strong>434 automated tests</strong> across seven suites (backend 101, notification-service 43, assistant-service 92, Rust 62, React 75, Angular 53, full-stack E2E 8), all green in one clean run, plus the Terraform checks. <a href="20-cicd-next.html#wrap-up">Chapter 20</a> lays them side by side.</p>
+
+<h2 id="map">The course map</h2>
+<p>Twenty chapters. Go in order the first time: each one leans on the one before. Afterwards, jump around as you like.</p>
+<ol class="map" id="course-map"></ol>
+
+<div class="callout tip">
+  <p class="t">Before you start</p>
+  <p>You'll need Docker running with some free disk space. Testcontainers pulls Postgres and Kafka images, and a full Docker disk is the number one reason those tests fail with confusing errors. <a href="01-setup.html">Chapter 1</a> shows how to check.</p>
+</div>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

@@ -1,0 +1,70 @@
+# Observability overlay (Chapter 16): Grafana + Loki + Tempo + Prometheus + OTel Collector.
+#
+#   docker compose -p fsp-obs -f docker-compose.yml -f docker-compose.observability.yml up -d
+#
+# Grafana:  http://localhost:3001  (anonymous admin: a dev-only setting baked into otel-lgtm)
+# Webhook receiver (see alert notifications arrive):  docker compose -p fsp-obs logs -f alert-webhook
+#
+# The base file stays untouched: this overlay only ADDS two services and some env vars
+# to the two Spring Boot apps (Compose merges `environment` maps key by key).
+services:
+  lgtm:
+    container_name: lgtm
+    # one container, five processes: OTel Collector, Prometheus, Loki, Tempo, Grafana (+ Pyroscope)
+    image: grafana/otel-lgtm:0.43.0
+    ports:
+      - "3001:3000"   # Grafana UI (host 3000 is taken by the React app)
+      - "4317:4317"   # OTLP gRPC  -> collector
+      - "4318:4318"   # OTLP HTTP  -> collector (what our apps use)
+      - "9090:9090"   # Prometheus UI/API (handy for PromQL experiments)
+      - "3100:3100"   # Loki API   (LogQL from curl / logcli)
+      - "3200:3200"   # Tempo API
+    volumes:
+      # our dashboard + alerting provisioning, next to the datasources otel-lgtm already provisions
+      - ./observability/grafana/provisioning/dashboards/full-stack-professional.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/full-stack-professional.yaml:ro
+      - ./observability/grafana/dashboards:/otel-lgtm/fsp-dashboards:ro
+      - ./observability/grafana/provisioning/alerting:/otel-lgtm/grafana/conf/provisioning/alerting:ro
+    tmpfs:
+      # all telemetry lives in RAM: nothing to clean up, nothing filling your disk
+      - /data:size=1g
+    networks:
+      - backend
+    restart: unless-stopped
+
+  alert-webhook:
+    container_name: alert-webhook
+    # echoes every HTTP request it receives to stdout: our "pager" for Grafana alerts
+    image: mendhak/http-https-echo:39
+    environment:
+      HTTP_PORT: 8080
+      LOG_IGNORE_PATH: /ping
+    ports:
+      - "8091:8080"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  amigoscode-api:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      # JSON logs on stdout (docker logs); Loki gets the logs via OTLP either way
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    depends_on:
+      lgtm:
+        condition: service_started
+
+  notification-service:
+    environment:
+      OBSERVABILITY_ENABLED: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      DEPLOYMENT_ENVIRONMENT: compose
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: ecs
+    # !override replaces the base "8081:8081" (Compose >= 2.24). Set NOTIFICATION_HOST_PORT
+    # if 8081 is busy on your machine, e.g. NOTIFICATION_HOST_PORT=18081 (not 8082: assistant-service uses it).
+    ports: !override
+      - "${NOTIFICATION_HOST_PORT:-8081}:8081"
+    depends_on:
+      lgtm:
+        condition: service_started

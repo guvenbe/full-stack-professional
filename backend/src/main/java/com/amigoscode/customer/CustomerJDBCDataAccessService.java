@@ -1,13 +1,22 @@
 package com.amigoscode.customer;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @Repository("jdbc")
 public class CustomerJDBCDataAccessService implements CustomerDao {
+
+    private static final Logger log = LoggerFactory.getLogger(CustomerJDBCDataAccessService.class);
+
+    private static final String SELECT_COLUMNS =
+            "SELECT id, name, email, password, age, gender, profile_image_id, version FROM customer";
 
     private final JdbcTemplate jdbcTemplate;
     private final CustomerRowMapper customerRowMapper;
@@ -20,43 +29,35 @@ public class CustomerJDBCDataAccessService implements CustomerDao {
 
     @Override
     public List<Customer> selectAllCustomers() {
-        var sql = """
-                SELECT id, name, email, password, age, gender, profile_image_id
-                FROM customer
-                LIMIT 1000
-                """;
-
+        var sql = SELECT_COLUMNS + " LIMIT 1000";
         return jdbcTemplate.query(sql, customerRowMapper);
     }
 
     @Override
     public Optional<Customer> selectCustomerById(Integer id) {
-        var sql = """
-                SELECT id, name, email, password, age, gender, profile_image_id
-                FROM customer
-                WHERE id = ?
-                """;
+        var sql = SELECT_COLUMNS + " WHERE id = ?";
         return jdbcTemplate.query(sql, customerRowMapper, id)
                 .stream()
                 .findFirst();
     }
 
     @Override
-    public void insertCustomer(Customer customer) {
+    public Integer insertCustomer(Customer customer) {
+        // PostgreSQL's RETURNING hands us the generated id in the same round trip
         var sql = """
                 INSERT INTO customer(name, email, password, age, gender)
                 VALUES (?, ?, ?, ?, ?)
+                RETURNING id
                 """;
-        int result = jdbcTemplate.update(
+        return jdbcTemplate.queryForObject(
                 sql,
+                Integer.class,
                 customer.getName(),
                 customer.getEmail(),
                 customer.getPassword(),
                 customer.getAge(),
                 customer.getGender().name()
         );
-
-        System.out.println("insertCustomer result " + result);
     }
 
     @Override
@@ -89,46 +90,46 @@ public class CustomerJDBCDataAccessService implements CustomerDao {
                 WHERE id = ?
                 """;
         int result = jdbcTemplate.update(sql, customerId);
-        System.out.println("deleteCustomerById result = " + result);
+        log.debug("deleteCustomerById({}) affected {} row(s)", customerId, result);
     }
 
+    /**
+     * Optimistic locking, done by hand: one UPDATE that only matches the row if
+     * its version is still the one we read, and bumps it. 0 rows updated means
+     * somebody else won the race (or the row is gone) → OptimisticLockingFailureException.
+     * COALESCE keeps the column's current value for fields left null.
+     */
     @Override
     public void updateCustomer(Customer update) {
-        if (update.getName() != null) {
-            String sql = "UPDATE customer SET name = ? WHERE id = ?";
-            int result = jdbcTemplate.update(
-                    sql,
-                    update.getName(),
-                    update.getId()
-            );
-            System.out.println("update customer name result = " + result);
+        Objects.requireNonNull(update.getVersion(),
+                "optimistic locking needs the version that was read");
+        var sql = """
+                UPDATE customer
+                SET name    = COALESCE(?, name),
+                    email   = COALESCE(?, email),
+                    age     = COALESCE(?, age),
+                    version = version + 1
+                WHERE id = ? AND version = ?
+                """;
+        int updated = jdbcTemplate.update(
+                sql,
+                update.getName(),
+                update.getEmail(),
+                update.getAge(),
+                update.getId(),
+                update.getVersion()
+        );
+        if (updated == 0) {
+            throw new OptimisticLockingFailureException(
+                    "customer [%s] was updated or deleted by another transaction (expected version %s)"
+                            .formatted(update.getId(), update.getVersion()));
         }
-        if (update.getAge() != null) {
-            String sql = "UPDATE customer SET age = ? WHERE id = ?";
-            int result = jdbcTemplate.update(
-                    sql,
-                    update.getAge(),
-                    update.getId()
-            );
-            System.out.println("update customer age result = " + result);
-        }
-        if (update.getEmail() != null) {
-            String sql = "UPDATE customer SET email = ? WHERE id = ?";
-            int result = jdbcTemplate.update(
-                    sql,
-                    update.getEmail(),
-                    update.getId());
-            System.out.println("update customer email result = " + result);
-        }
+        update.setVersion(update.getVersion() + 1);
     }
 
     @Override
     public Optional<Customer> selectUserByEmail(String email) {
-        var sql = """
-                SELECT id, name, email, password, age, gender, profile_image_id
-                FROM customer
-                WHERE email = ?
-                """;
+        var sql = SELECT_COLUMNS + " WHERE email = ?";
         return jdbcTemplate.query(sql, customerRowMapper, email)
                 .stream()
                 .findFirst();

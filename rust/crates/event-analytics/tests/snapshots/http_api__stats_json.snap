@@ -1,0 +1,84 @@
+---
+source: crates/event-analytics/tests/http_api.rs
+expression: json
+---
+{
+  "eventsPerSecond": "[rate]",
+  "generatedAt": "[now]",
+  "latest": [
+    {
+      "customerId": 1,
+      "eventId": "00000000-0000-0000-0000-000000000003",
+      "name": "Customer 1",
+      "occurredAt": "2026-12-13T10:15:30Z",
+      "type": "CUSTOMER_UPDATED"
+    },
+    {
+      "customerId": 2,
+      "eventId": "00000000-0000-0000-0000-000000000002",
+      "name": "Customer 2",
+      "occurredAt": "2026-12-13T10:15:30Z",
+      "type": "CUSTOMER_REGISTERED"
+    },
+    {
+      "customerId": 1,
+      "eventId": "00000000-0000-0000-0000-000000000001",
+      "name": "Customer 1",
+      "occurredAt": "2026-12-13T10:15:30Z",
+      "type": "CUSTOMER_REGISTERED"
+    }
+  ],
+  "signupsPerMinute": [
+    {
+      "count": 0,
+      "minute": "[minute]"
+    },
+    {
+      "count": 0,
+      "minute": "[minute]"
+    },
+    {
+      "count": 2,
+      "minute": "[minute]"
+    }
+  ],
+  "totals": {
+    "deleted": 0,
+    "registered": 2,
+    "unknown": 0,
+    "updated": 1
+  },
+  "uniqueCustomers": 2,
+  "windows": [
+    {
+      "counts": {
+        "deleted": 0,
+        "registered": 2,
+        "unknown": 0,
+        "updated": 1
+      },
+      "label": "1m",
+      "seconds": 60
+    },
+    {
+      "counts": {
+        "deleted": 0,
+        "registered": 2,
+        "unknown": 0,
+        "updated": 1
+      },
+      "label": "5m",
+      "seconds": 300
+    },
+    {
+      "counts": {
+        "deleted": 0,
+        "registered": 2,
+        "unknown": 0,
+        "updated": 1
+      },
+      "label": "15m",
+      "seconds": 900
+    }
+  ]
+}

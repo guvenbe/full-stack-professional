@@ -1,0 +1,4 @@
+target/
+**/*.rs.bk
+crates/analytics-dashboard/dist/
+.git

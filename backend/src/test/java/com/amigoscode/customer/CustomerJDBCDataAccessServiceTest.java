@@ -4,11 +4,14 @@ import com.amigoscode.AbstractTestcontainers;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import org.springframework.dao.OptimisticLockingFailureException;
+
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
 
@@ -204,6 +207,7 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
         // When age is name
         Customer update = new Customer();
         update.setId(id);
+        update.setVersion(0); // freshly inserted rows start at version 0
         update.setName(newName);
 
         underTest.updateCustomer(update);
@@ -243,6 +247,7 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
         // When email is changed
         Customer update = new Customer();
         update.setId(id);
+        update.setVersion(0); // freshly inserted rows start at version 0
         update.setEmail(newEmail);
 
         underTest.updateCustomer(update);
@@ -282,6 +287,7 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
         // When age is changed
         Customer update = new Customer();
         update.setId(id);
+        update.setVersion(0); // freshly inserted rows start at version 0
         update.setAge(newAge);
 
         underTest.updateCustomer(update);
@@ -319,6 +325,7 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
         // When update with new name, age and email
         Customer update = new Customer();
         update.setId(id);
+        update.setVersion(0); // freshly inserted rows start at version 0
         update.setName("foo");
         String newEmail = UUID.randomUUID().toString();
         update.setEmail(newEmail);
@@ -360,6 +367,7 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
         // When update without no changes
         Customer update = new Customer();
         update.setId(id);
+        update.setVersion(0); // freshly inserted rows start at version 0
 
         underTest.updateCustomer(update);
 
@@ -403,5 +411,67 @@ class CustomerJDBCDataAccessServiceTest extends AbstractTestcontainers {
                 .hasValueSatisfying(
                         c -> assertThat(c.getProfileImageId()).isEqualTo("2222")
                 );
+    }
+
+    @Test
+    void insertCustomerReturnsGeneratedId() {
+        // Given
+        String email = FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID();
+        Customer customer = new Customer(FAKER.name().fullName(), email, "password", 20, Gender.MALE);
+
+        // When
+        Integer id = underTest.insertCustomer(customer);
+
+        // Then
+        assertThat(id).isNotNull();
+        assertThat(underTest.selectCustomerById(id))
+                .hasValueSatisfying(c -> {
+                    assertThat(c.getEmail()).isEqualTo(email);
+                    assertThat(c.getVersion()).isZero();
+                });
+    }
+
+    @Test
+    void updateIncrementsVersion() {
+        // Given
+        Integer id = underTest.insertCustomer(new Customer(
+                FAKER.name().fullName(),
+                FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID(),
+                "password", 20, Gender.MALE));
+        Customer loaded = underTest.selectCustomerById(id).orElseThrow();
+
+        // When
+        loaded.setName("new name");
+        underTest.updateCustomer(loaded);
+
+        // Then
+        assertThat(loaded.getVersion()).isEqualTo(1);
+        assertThat(underTest.selectCustomerById(id))
+                .hasValueSatisfying(c -> assertThat(c.getVersion()).isEqualTo(1));
+    }
+
+    @Test
+    void updateWithStaleVersionThrowsOptimisticLockingFailure() {
+        // Given two users who both loaded the customer at version 0
+        Integer id = underTest.insertCustomer(new Customer(
+                FAKER.name().fullName(),
+                FAKER.internet().safeEmailAddress() + "-" + UUID.randomUUID(),
+                "password", 20, Gender.MALE));
+        Customer userA = underTest.selectCustomerById(id).orElseThrow();
+        Customer userB = underTest.selectCustomerById(id).orElseThrow();
+
+        // When user A saves first
+        userA.setName("A");
+        underTest.updateCustomer(userA);
+
+        // Then user B's update, based on version 0, is rejected...
+        userB.setName("B");
+        assertThatThrownBy(() -> underTest.updateCustomer(userB))
+                .isInstanceOf(OptimisticLockingFailureException.class)
+                .hasMessageContaining("expected version 0");
+
+        // ...and A's change is not overwritten (no "lost update")
+        assertThat(underTest.selectCustomerById(id))
+                .hasValueSatisfying(c -> assertThat(c.getName()).isEqualTo("A"));
     }
 }

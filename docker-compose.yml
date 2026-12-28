@@ -1,30 +1,222 @@
 services:
   db:
     container_name: postgres
-    image: postgres:14.1
+    # Postgres 19 + the pgvector 1.0.0 extension (same layout as the official image, which it is built on).
+    # assistant-service needs it for VECTOR(384) columns and HNSW indexes; the other databases don't care.
+    image: pgvector/pgvector:1.0.0-pg19
     environment:
       POSTGRES_USER: amigoscode
       POSTGRES_PASSWORD: password
-      PGDATA: /data/postgres
     volumes:
-      - db:/data/postgres
+      # Postgres 18+ images keep data in /var/lib/postgresql/<major>/docker (no PGDATA override) -> mount the parent dir
+      - db:/var/lib/postgresql
+      # creates the "customer", "notification" and "assistant" databases on first start
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
       - "5332:5432"
     networks:
-      - db
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U amigoscode -d notification"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
+
+  kafka:
+    container_name: kafka
+    image: apache/kafka:4.4.0
+    environment:
+      # single node KRaft cluster (no ZooKeeper): this node is both broker and controller
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # HOST     -> clients on your laptop:            localhost:9092
+      # DOCKER   -> clients inside the compose network: kafka:29092
+      KAFKA_LISTENERS: HOST://0.0.0.0:9092,DOCKER://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://localhost:9092,DOCKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: HOST:PLAINTEXT,DOCKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: DOCKER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      # write the log where the named volume is mounted, or topics and offsets
+      # live in the container's /tmp/kafka-logs and vanish when it's recreated
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka:/var/lib/kafka/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  kafka-ui:
+    container_name: kafka-ui
+    image: kafbat/kafka-ui:latest
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    ports:
+      - "8090:8080"
+    networks:
+      - backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
   amigoscode-api:
     container_name: amigoscode-api
     image: amigoscode/amigoscode-api
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/customer
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # both services MUST share the same HMAC secret (backend signs, notification-service verifies)
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
     ports:
       - "8088:8080"
     networks:
-      - db
+      - backend
     depends_on:
-      - db
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
+
+  notification-service:
+    container_name: notification-service
+    image: amigoscode/notification-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/notification
+      SPRING_DATASOURCE_USERNAME: amigoscode
+      SPRING_DATASOURCE_PASSWORD: password
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # both services MUST share the same HMAC secret (backend signs, notification-service verifies)
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+    ports:
+      - "8081:8081"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -> plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8081 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  assistant-service:
+    container_name: assistant-service
+    image: amigoscode/assistant-service
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/assistant
+      SPRING_DATASOURCE_USERNAME: amigoscode
+      SPRING_DATASOURCE_PASSWORD: password
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # same HMAC secret as the backend: this service verifies the backend's tokens
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+      # empty = no Claude: the assistant answers with the top passages only (retrieval-only mode)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ASSISTANT_CORPUS_PATH: /corpus
+      # the embedding model (~87 MB) and DJL's native libs (~200 MB) are downloaded once into this volume
+      ASSISTANT_MODEL_CACHE: /models/onnx
+      DJL_CACHE_DIR: /models/djl
+    volumes:
+      # the tutorial chapters ARE the knowledge base; read-only, re-index with POST /api/v1/assistant/reindex
+      - ./tutorial:/corpus:ro
+      - assistant-models:/models
+    ports:
+      - "8082:8082"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      # eclipse-temurin:25 has no curl/wget -> plain HTTP request via bash's /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8082 && printf 'GET /actuator/health/readiness HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      # first start downloads the model and embeds the whole course
+      start_period: 120s
+    restart: unless-stopped
+
+  # --- Rust real-time pipeline (rust/) ------------------------------------
+  event-analytics:
+    container_name: event-analytics
+    image: amigoscode/event-analytics
+    build:
+      context: rust
+      dockerfile: crates/event-analytics/Dockerfile
+    environment:
+      HTTP_ADDR: 0.0.0.0:8084
+      GRPC_ADDR: 0.0.0.0:50051
+      # the Dioxus dashboard (dx serve --port 8085) calls the stats API from the browser
+      CORS_ALLOWED_ORIGINS: http://localhost:8085,http://127.0.0.1:8085
+      RUST_LOG: info
+      LOG_FORMAT: json
+    ports:
+      - "8084:8084"
+    # gRPC stays on the compose network: only the gateway talks to it
+    expose:
+      - "50051"
+    networks:
+      - backend
+    restart: unless-stopped
+
+  event-gateway:
+    container_name: event-gateway
+    image: amigoscode/event-gateway
+    build:
+      context: rust
+      dockerfile: crates/event-gateway/Dockerfile
+    environment:
+      HTTP_ADDR: 0.0.0.0:8083
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # same HMAC secret as the backend: browsers connect with the backend's tokens
+      JWT_SECRET: ${JWT_SECRET:-foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+      ANALYTICS_GRPC_URL: http://event-analytics:50051
+      RUST_LOG: info,rdkafka=warn
+      LOG_FORMAT: json
+    ports:
+      - "8083:8083"
+    networks:
+      - backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+      event-analytics:
+        condition: service_started
+    healthcheck:
+      # debian-slim has bash but no curl -> plain HTTP request via /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8083 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+
   amigoscode-react:
     container_name: amigoscode-react
     image: amigoscode/amigoscode-react
@@ -32,15 +224,21 @@ services:
       context: frontend/react
       args:
         api_base_url: http://localhost:8088
+        notification_api_base_url: http://localhost:8081
+        assistant_api_base_url: http://localhost:8082
     ports:
       - "3000:5173"
     depends_on:
       - amigoscode-api
+      - notification-service
+      - assistant-service
     restart: unless-stopped
 
 networks:
-  db:
+  backend:
     driver: bridge
 
 volumes:
   db:
+  kafka:
+  assistant-models:

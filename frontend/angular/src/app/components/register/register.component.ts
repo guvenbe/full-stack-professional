@@ -1,50 +1,67 @@
-import { Component } from '@angular/core';
+import { Component, inject, signal } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
+import { NonNullableFormBuilder, ReactiveFormsModule, Validators } from '@angular/forms';
 import { Router } from '@angular/router';
-import { CustomerRegistrationRequest } from '../../models/customer-registration-request';
+import { switchMap } from 'rxjs';
+import { AvatarModule } from 'primeng/avatar';
+import { ButtonModule } from 'primeng/button';
+import { InputTextModule } from 'primeng/inputtext';
+import { MessageModule } from 'primeng/message';
+import { SelectModule } from 'primeng/select';
 import { CustomerService } from '../../services/customer/customer.service';
 import { AuthenticationService } from '../../services/authentication/authentication.service';
-import { AuthenticationRequest } from '../../models/authentication-request';
+import { storeAuthenticatedUser } from '../../services/auth-storage';
 
 @Component({
   selector: 'app-register',
+  imports: [ReactiveFormsModule, AvatarModule, ButtonModule, InputTextModule, MessageModule, SelectModule],
   templateUrl: './register.component.html',
-  styleUrls: ['./register.component.scss']
+  styleUrl: './register.component.scss'
 })
 export class RegisterComponent {
-  errorMsg = '';
-  customer: CustomerRegistrationRequest = {};
-  constructor(
-    private router: Router,
-    private customerService: CustomerService,
-    private authenticationService: AuthenticationService
-  ) {
-  }
+  private readonly router = inject(Router);
+  private readonly customerService = inject(CustomerService);
+  private readonly authenticationService = inject(AuthenticationService);
 
-  login() {
+  readonly errorMsg = signal('');
+  readonly genders = [
+    { label: 'MALE', value: 'MALE' as const },
+    { label: 'FEMALE', value: 'FEMALE' as const }
+  ];
+
+  readonly form = inject(NonNullableFormBuilder).group({
+    name: ['', Validators.required],
+    email: ['', [Validators.required, Validators.email]],
+    age: [null as number | null, [Validators.required, Validators.min(1)]],
+    password: ['', Validators.required],
+    gender: [null as 'MALE' | 'FEMALE' | null, Validators.required]
+  });
+
+  login(): void {
     this.router.navigate(['login']);
   }
 
-  createAccount() {
-    this.customerService.registerCustomer(this.customer)
-    .subscribe({
-      next: () => {
-        const authReq: AuthenticationRequest = {
-          username: this.customer.email,
-          password: this.customer.password
+  createAccount(): void {
+    if (this.form.invalid) {
+      this.form.markAllAsTouched();
+      return;
+    }
+    this.errorMsg.set('');
+    const { name, email, age, password, gender } = this.form.getRawValue();
+    this.customerService
+      .registerCustomer({ name, email, password, age: age ?? undefined, gender: gender ?? undefined })
+      .pipe(switchMap(() => this.authenticationService.login({ username: email, password })))
+      .subscribe({
+        next: authenticationResponse => {
+          storeAuthenticatedUser(authenticationResponse);
+          this.router.navigate(['customers']);
+        },
+        error: (err: HttpErrorResponse) => {
+          const unauthorized = err.status === 401 || err.error?.statusCode === 401;
+          this.errorMsg.set(unauthorized
+            ? 'Login and / or password is incorrect'
+            : err.error?.message ?? 'Registration failed, please try again');
         }
-        this.authenticationService.login(authReq)
-        .subscribe({
-          next: (authenticationResponse) => {
-            localStorage.setItem('user', JSON.stringify(authenticationResponse));
-            this.router.navigate(['customers']);
-          },
-          error: (err) => {
-            if (err.error.statusCode === 401) {
-              this.errorMsg = 'Login and / or password is incorrect';
-            }
-          }
-        });
-      }
-    });
+      });
   }
 }

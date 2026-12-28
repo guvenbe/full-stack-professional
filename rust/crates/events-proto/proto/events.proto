@@ -1,0 +1,46 @@
+// The internal, binary contract between event-gateway (client) and
+// event-analytics (server). The public contract on Kafka is JSON (owned by the
+// Spring backend); inside our Rust pipeline we switch to protobuf: smaller on
+// the wire, schema-checked at compile time, and fast to (de)serialize.
+syntax = "proto3";
+
+package events.v1;
+
+// proto3 style guide: prefix enum values with the enum name and reserve 0 for
+// "unspecified". prost strips the prefix, so Rust sees EventType::CustomerRegistered.
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_CUSTOMER_REGISTERED = 1;
+  EVENT_TYPE_CUSTOMER_UPDATED = 2;
+  EVENT_TYPE_CUSTOMER_DELETED = 3;
+}
+
+// Mirrors the backend's JSON CustomerEvent record field by field.
+message CustomerEvent {
+  string event_id = 1;           // UUID as text
+  EventType type = 2;
+  int64 customer_id = 3;
+  optional string name = 4;      // proto3 `optional` -> Option<String> in Rust
+  optional string email = 5;
+  int64 occurred_at_micros = 6;  // Unix epoch, microseconds (UTC)
+}
+
+// The gateway batches events: one HTTP/2 frame per ~hundreds of events
+// instead of one per event. batch_id lets the server ack a batch.
+message EventBatch {
+  uint64 batch_id = 1;
+  repeated CustomerEvent events = 2;
+}
+
+message Ack {
+  uint64 batch_id = 1;
+  uint32 accepted = 2;  // events applied to the aggregates
+  uint32 rejected = 3;  // events the server could not decode (bad uuid, ...)
+}
+
+service EventIngest {
+  // Bidirectional streaming: ONE long-lived HTTP/2 stream carries batches one
+  // way and acks the other way, fully independently. No per-request overhead,
+  // and the client can keep several batches in flight (pipelining).
+  rpc Stream(stream EventBatch) returns (stream Ack);
+}

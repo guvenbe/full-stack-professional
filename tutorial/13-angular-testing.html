@@ -1,0 +1,1232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 13: Testing Angular · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Testing the Angular 22 app: moving from Karma and Jasmine to Vitest with the @angular/build:unit-test builder, TestBed with standalone components in a zoneless app, HttpTestingController as Angular's answer to MSW, testing functional interceptors and guards, component tests for login, customers, forms and the Activity timeline, a CDK component harness, and Playwright end-to-end tests with mocked or real backends.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 13</p>
+    <h1>Testing Angular: fake the network, not your code</h1>
+    <p class="lede">We swap Karma for Vitest, write 47 unit tests that run in seconds without a browser, then let Playwright click through the real app in Chromium. You'll know which layer to fake for each kind of test, and why.</p>
+    <div class="meta"><span>~60 min</span><span>Vitest 5</span><span>TestBed</span><span>HttpTestingController</span><span>Playwright 1.66</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Three test layers for the Angular app. Unit tests run components and services in jsdom with HttpTestingController faking the backend. End-to-end tests run the real app in Chromium with page.route faking the APIs. Full-stack tests in Chapter 14 use real services.">
+      <defs>
+        <marker id="c13h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="c13h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="20" width="230" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="280" y="20" width="230" height="80" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="10" y="130" width="230" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="280" y="130" width="230" height="80" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="10" y="240" width="230" height="70" rx="12" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="280" y="240" width="230" height="70" rx="12" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <path d="M240 60H276" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#c13h-b)"/>
+        <path d="M240 170H276" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#c13h-b)"/>
+        <path d="M240 275H276" marker-end="url(#c13h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="125" y="54">Vitest + jsdom</text>
+        <text x="395" y="54">HttpTestingController</text>
+        <text x="125" y="164">Playwright + Chromium</text>
+        <text x="395" y="164">page.route()</text>
+        <text x="125" y="270">Chapter 14</text>
+        <text x="395" y="270">real services</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="125" y="78">TestBed, components, services</text>
+        <text x="395" y="78">fake backend inside HttpClient</text>
+        <text x="125" y="188">the real app, real browser</text>
+        <text x="395" y="188">fake APIs at the network</text>
+        <text x="125" y="292">Testcontainers stack</text>
+        <text x="395" y="292">Playwright and Selenium</text>
+        <text x="258" y="50">HTTP</text>
+        <text x="258" y="160">HTTP</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why Karma had to go</h2>
+<p>Here's every test the Angular app had before the upgrade. Well, here's one; the other twelve were identical apart from the class name.</p>
+<figure class="code"><figcaption>main branch: src/app/components/login/login.component.spec.ts</figcaption>
+<pre><code class="language-typescript">describe('LoginComponent', () =&gt; {
+  let component: LoginComponent;
+  let fixture: ComponentFixture&lt;LoginComponent&gt;;
+
+  beforeEach(async () =&gt; {
+    await TestBed.configureTestingModule({
+      declarations: [ LoginComponent ]
+    })
+    .compileComponents();
+
+    fixture = TestBed.createComponent(LoginComponent);
+    component = fixture.componentInstance;
+    fixture.detectChanges();
+  });
+
+  it('should create', () =&gt; {
+    expect(component).toBeTruthy();
+  });
+});</code></pre></figure>
+<p>"Should create" proves that a class can be instantiated. It doesn't prove the login button is disabled for an empty form, that a 401 shows a message, or that the token is stored. (And look closely: the stub provides nothing, yet <code>LoginComponent</code>'s service needs <code>HttpClient</code>. I'd bet that one died with a <code>NullInjectorError</code>, and nobody noticed, because running the suite meant launching Chrome.)</p>
+<p>That last bit is the real problem with the old setup. Karma started a real Chrome, loaded a webpack bundle into it, ran Jasmine inside, and reported back over a socket. It was slow to start, painful in CI (you need a browser installed), and Karma itself was deprecated by its maintainers in 2023. Angular then built its own replacement: the <code>@angular/build:unit-test</code> builder, which compiles your specs with the same esbuild pipeline as the app and runs them with <strong>Vitest</strong>. Since Angular 21 it's the default for new projects.</p>
+
+<div class="bars">
+  <div class="row"><span>Karma + Chrome</span><div class="track"><div class="fill" style="width:100%">start a browser, bundle with webpack, then run</div></div></div>
+  <div class="row"><span>Vitest + jsdom</span><div class="track"><div class="fill acc" style="width:22%">no browser</div></div></div>
+</div>
+<p>Those bars are a picture of the moving parts, not a benchmark. Here's a real number instead: on my machine the whole suite of 46 tests runs in about 4 seconds once the build cache is warm, and a filtered run of just the 18 service tests finished in under one second.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: what jsdom is, and what it isn't</p>
+  <p>jsdom is a JavaScript implementation of the DOM and HTML standards that runs in Node. It parses HTML, fires events, supports <code>querySelector</code>, forms, <code>localStorage</code>. It does <em>not</em> do layout or painting: no real CSS, no element sizes, no scrolling. That's the trade. For a component test ("click Login, does the error message appear?") jsdom is perfect and fast. For "is the button actually visible and clickable on a real screen?", you want a real browser, and that's what Playwright is for in the second half of this chapter.</p>
+</div>
+
+<h2 id="setup">Setting up Vitest the Angular way</h2>
+<ol class="steps">
+<li><h4>Point the test target at the unit-test builder</h4>
+<figure class="code"><figcaption>frontend/angular/angular.json (test target)</figcaption>
+<pre><code class="language-json">"test": {
+  "builder": "@angular/build:unit-test",
+  "options": {
+    "tsConfig": "tsconfig.spec.json",
+    "setupFiles": ["src/test-setup.ts"]
+  }
+}</code></pre></figure>
+<p>The runner defaults to Vitest and the environment to jsdom, so that's all the config there is. No <code>karma.conf.js</code>, no <code>polyfills: ["zone.js", "zone.js/testing"]</code>. Angular's builder also initialises the TestBed environment for you (zoneless, matching the app), which used to be a hand-written <code>test.ts</code>.</p></li>
+
+<li><h4>Swap the global types</h4>
+<figure class="code"><figcaption>frontend/angular/tsconfig.spec.json</figcaption>
+<pre><code class="language-json">{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/spec",
+    "types": ["vitest/globals"]
+  },
+  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "src/test-setup.ts"]
+}</code></pre></figure>
+<p><code>"types": ["jasmine"]</code> became <code>"types": ["vitest/globals"]</code>, so <code>describe</code>, <code>it</code>, <code>expect</code> and <code>vi</code> are typed globals and you don't import them in every file.</p></li>
+
+<li><h4>A setup file and some helpers</h4>
+<figure class="code"><figcaption>frontend/angular/src/test-setup.ts</figcaption>
+<pre><code class="language-typescript">// Global test setup, runs before every spec file (see angular.json -&gt; test.options.setupFiles).
+// Angular's unit-test builder already initialises the TestBed environment (zoneless, jsdom).
+import { afterEach } from 'vitest';
+
+afterEach(() =&gt; {
+  localStorage.clear();
+});</code></pre></figure>
+<p>Our auth state lives in <code>localStorage</code>, so a test that logs someone in would leak into the next test. Clearing it after every test keeps them independent. And since the guard decodes JWTs, we need tokens with a controllable expiry, without a signing key:</p>
+<figure class="code"><figcaption>frontend/angular/src/testing/test-helpers.ts</figcaption>
+<pre><code class="language-typescript">import { AuthenticationResponse } from '../app/models/authentication-response';
+import { USER_STORAGE_KEY } from '../app/services/auth-storage';
+
+/** Builds an (unsigned) JWT whose payload contains the given claims. Good enough for jwt-decode. */
+export function fakeJwt(claims: Record&lt;string, unknown&gt;): string {
+  const encode = (obj: unknown) =&gt;
+    btoa(JSON.stringify(obj)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  return `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode(claims)}.signature`;
+}
+
+/** A JWT that expires `secondsFromNow` seconds from now (negative = already expired). */
+export function jwtExpiringIn(secondsFromNow: number): string {
+  return fakeJwt({ sub: 'jane@amigoscode.com', exp: Math.floor(Date.now() / 1000) + secondsFromNow });
+}
+
+/** Stores an AuthenticationResponse the same way LoginComponent does. */
+export function storeUser(token: string, overrides: Partial&lt;AuthenticationResponse&gt; = {}): void {
+  const response: AuthenticationResponse = {
+    token,
+    customerDTO: { id: 1, name: 'Jane', username: 'jane@amigoscode.com', roles: ['ROLE_USER'] },
+    ...overrides
+  };
+  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(response));
+}</code></pre></figure>
+<p>The three <code>replace</code> calls turn standard base64 into <em>base64url</em>, the variant JWTs use. Since <code>jwt-decode</code> never checks signatures, <code>.signature</code> is as good as a real one for the client.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>test-helpers</code> opens <code>src/testing/test-helpers.ts</code></li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>storeUser</code> lists every spec that logs someone in; <kbd>g</kbd><kbd>r</kbd> on <code>jwtExpiringIn</code> shows who needs a controllable expiry</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>USER_STORAGE_KEY</code> lands in <code>auth-storage.ts</code>: tests write the same key the app reads</li>
+  <li>Edited <code>tsconfig.spec.json</code> and <code>describe</code> is still red? <code>:LspRestart</code> makes the TypeScript server reread it</li>
+</ul></div></li>
+</ol>
+
+<h3>Jasmine to Vitest, the translation table</h3>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Jasmine / Karma</th><th>Vitest</th></tr></thead>
+  <tbody>
+    <tr><td><code>jasmine.createSpyObj('Auth', ['login'])</code></td><td><code>{ login: vi.fn() }</code></td></tr>
+    <tr><td><code>spyOn(router, 'navigate').and.returnValue(p)</code></td><td><code>vi.spyOn(router, 'navigate').mockResolvedValue(true)</code></td></tr>
+    <tr><td><code>spy.and.callFake(fn)</code></td><td><code>spy.mockImplementation(fn)</code></td></tr>
+    <tr><td><code>expect(spy).toHaveBeenCalledWith(x)</code></td><td>same</td></tr>
+    <tr><td><code>fakeAsync</code> + <code>tick()</code></td><td><code>await fixture.whenStable()</code> (or <code>vi.useFakeTimers()</code> for real timers)</td></tr>
+    <tr><td><code>HttpClientTestingModule</code></td><td><code>provideHttpClient()</code> + <code>provideHttpClientTesting()</code></td></tr>
+    <tr><td><code>declarations: [LoginComponent]</code></td><td><code>imports: [LoginComponent]</code> (standalone)</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="zoneless-testing">Testing a zoneless app: whenStable is your friend</h2>
+<p>In the old world you'd write <code>fixture.detectChanges()</code> after every change and wrap async work in <code>fakeAsync</code> with <code>tick()</code>. Both depended on zone.js knowing about pending async tasks. Our app has no zone, so the tests don't either. The rule that replaces all of it is short:</p>
+<div class="callout tip">
+  <p class="t">The one rule</p>
+  <p>After you change something (an input, a signal, a click, a flushed HTTP response), <code>await fixture.whenStable()</code> before you look at the DOM. In a zoneless TestBed it waits for Angular's scheduler to run change detection and settle, exactly like the real app would.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 300" role="img" aria-label="Sequence: the test clicks the Login button; the component's handler sets a signal; Angular schedules a render; the test awaits fixture.whenStable which resolves after change detection ran; then the test reads the DOM and sees the error message.">
+  <defs>
+    <marker id="c13d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c13d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="40" y="20" width="140" height="36" rx="8"/><text class="ttl" x="110" y="44" text-anchor="middle">Test</text>
+  <rect class="box" x="300" y="20" width="160" height="36" rx="8"/><text class="ttl" x="380" y="44" text-anchor="middle">LoginComponent</text>
+  <rect class="box sky" x="580" y="20" width="200" height="36" rx="8"/><text class="ttl" x="680" y="44" text-anchor="middle">Angular scheduler</text>
+  <path class="ln dash" d="M110 56V285"/><path class="ln dash" d="M380 56V285"/><path class="ln dash" d="M680 56V285"/>
+  <path class="ln" d="M110 85H376" marker-end="url(#c13d1-a)"/><text class="sm" x="120" y="78">button.click()</text>
+  <path class="ln acc" d="M380 120H676" marker-end="url(#c13d1-b)"/><text class="lbl acc" x="390" y="113">errorMsg.set('…incorrect')</text>
+  <text class="sm" x="690" y="140">render scheduled</text>
+  <path class="ln" d="M110 160H676" marker-end="url(#c13d1-a)"/><text class="sm" x="120" y="153">await fixture.whenStable()</text>
+  <rect class="box" x="640" y="172" width="80" height="34" rx="6"/><text class="sm" x="680" y="194" text-anchor="middle">change det.</text>
+  <path class="ln" d="M676 225H114" marker-end="url(#c13d1-a)"/><text class="sm" x="430" y="218">promise resolves: DOM is up to date</text>
+  <text class="lbl" x="120" y="260">expect(el.querySelector('[data-testid="login-error"]'))</text>
+  <text class="lbl" x="120" y="278">  .toContain('incorrect')  ✓</text>
+</svg>
+<figcaption>Signals schedule the render; <code>whenStable()</code> waits for it. Read the DOM only after the await.</figcaption>
+</figure>
+
+<p>Two more zoneless habits you'll see in every spec below:</p>
+<ul>
+  <li><strong>Assert signals by calling them.</strong> <code>expect(component.customers()).toEqual(customers)</code>. A signal is a function; <code>expect(component.customers)</code> compares the function itself and is always truthy.</li>
+  <li><strong>Set signal inputs with <code>setInput</code>.</strong> <code>fixture.componentRef.setInput('customer', jane)</code>. You can't assign to an <code>input()</code> (it's read-only), and <code>setInput</code> also notifies the scheduler, just like a parent template binding would.</li>
+</ul>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer-card/customer-card.component.spec.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">beforeEach(async () =&gt; {
+  fixture = TestBed.createComponent(CustomerCardComponent);
+  // Signal inputs are set with setInput(), not by assigning the property.
+  fixture.componentRef.setInput('customer', jane);
+  fixture.componentRef.setInput('customerIndex', 3);
+  await fixture.whenStable();
+});
+
+it('derives the avatar URL from gender and index (computed signal)', () =&gt; {
+  expect(fixture.componentInstance.customerImage()).toBe('https://randomuser.me/api/portraits/women/3.jpg');
+  fixture.componentRef.setInput('customer', { ...jane, gender: 'MALE' });
+  expect(fixture.componentInstance.customerImage()).toBe('https://randomuser.me/api/portraits/men/3.jpg');
+});</code></pre></figure>
+<p>Look at the second test: no <code>whenStable</code> between <code>setInput</code> and reading the computed. A <code>computed</code> is pulled on demand, so reading it always gives the fresh value. Only the <em>DOM</em> waits for a render.</p>
+<div class="callout vim"><p class="t">In nvim: running Angular specs</p><ul>
+  <li>The neotest Vitest adapter from <a href="01-setup.html#nvim">Chapter 1</a> drives plain Vitest, but these specs need Angular's builder to compile templates first. So run them with <code>ng test</code> in a terminal, not <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd></li>
+  <li><kbd>Space</kbd><kbd>|</kbd>, <code>:term</code>, <code>cd frontend/angular &amp;&amp; npm run test:watch</code>; <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> between spec and watcher, and every <code>:w</code> reruns</li>
+  <li>In <code>customer-card.component.spec.ts</code>, <kbd>g</kbd><kbd>d</kbd> on <code>customerImage</code> jumps to the <code>computed</code> in the component; <kbd>Ctrl</kbd>+<kbd>o</kbd> back</li>
+  <li><kbd>K</kbd> on <code>setInput</code> shows its signature and docs</li>
+</ul></div>
+
+<h2 id="http">Faking the backend: HttpTestingController</h2>
+<p>If you did <a href="11-react-testing.html">Chapter 11</a>, you mocked the network in React with MSW, and we argued that you should fake the <em>network</em> rather than <code>axios</code>, so your real request code runs in the test. Angular's version of that idea is built in.</p>
+<div class="callout theory">
+  <p class="t">Theory: why HttpTestingController is Angular's MSW</p>
+  <p>Every request in Angular goes <code>HttpClient → interceptors → HttpBackend</code>. The backend is the only part that touches the real network (<code>fetch</code> or XHR). <code>provideHttpClientTesting()</code> swaps that last piece for a recording fake. Everything above it is real: your service builds the URL, the interceptor adds the header, HttpClient serialises the body. The test then <em>inspects</em> the outgoing request and <em>answers</em> it. MSW does the same trick one layer lower, at <code>fetch</code> itself. Either way, the code under test can't tell it's in a test, and that's the point.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 260" role="img" aria-label="Angular request path: component, service, HttpClient, authInterceptor, then HttpBackend. In tests the backend is replaced by HttpTestingController which the test inspects with expectOne and answers with flush. In React the request path ends at fetch, where MSW intercepts.">
+  <defs>
+    <marker id="c13d2-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="c13d2-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="30">Angular unit test</text>
+  <rect class="box" x="20" y="48" width="120" height="44" rx="8"/><text class="lbl" x="80" y="75" text-anchor="middle">Component</text>
+  <rect class="box" x="170" y="48" width="130" height="44" rx="8"/><text class="lbl" x="235" y="75" text-anchor="middle">Notification-</text>
+  <text class="sm" x="235" y="88" text-anchor="middle">Service</text>
+  <rect class="box" x="330" y="48" width="110" height="44" rx="8"/><text class="lbl" x="385" y="75" text-anchor="middle">HttpClient</text>
+  <rect class="box" x="470" y="48" width="140" height="44" rx="8"/><text class="lbl" x="540" y="75" text-anchor="middle">authInterceptor</text>
+  <rect class="box hl" x="640" y="48" width="200" height="44" rx="8"/><text class="lbl acc" x="740" y="68" text-anchor="middle">HttpTestingController</text><text class="sm" x="740" y="84" text-anchor="middle">replaces HttpBackend</text>
+  <path class="ln" d="M140 70H166" marker-end="url(#c13d2-a)"/>
+  <path class="ln" d="M300 70H326" marker-end="url(#c13d2-a)"/>
+  <path class="ln" d="M440 70H466" marker-end="url(#c13d2-a)"/>
+  <path class="ln acc" d="M610 70H636" marker-end="url(#c13d2-b)"/>
+  <rect class="box sky" x="640" y="120" width="200" height="56" rx="8"/>
+  <text class="lbl" x="652" y="142">test: expectOne(URL)</text>
+  <text class="lbl" x="652" y="162">      .flush(body)</text>
+  <path class="ln dash" d="M740 92V116" marker-end="url(#c13d2-a)"/>
+  <text class="sm" x="20" y="130">real code ←————————————————————— everything left of the orange arrow runs for real</text>
+
+  <text class="ttl" x="20" y="214">React (Chapter 11)</text>
+  <rect class="box" x="170" y="196" width="130" height="40" rx="8"/><text class="lbl" x="235" y="221" text-anchor="middle">axios client</text>
+  <rect class="box" x="330" y="196" width="110" height="40" rx="8"/><text class="lbl" x="385" y="221" text-anchor="middle">fetch / XHR</text>
+  <rect class="box hl" x="470" y="196" width="140" height="40" rx="8"/><text class="lbl acc" x="540" y="221" text-anchor="middle">MSW handlers</text>
+  <path class="ln" d="M300 216H326" marker-end="url(#c13d2-a)"/>
+  <path class="ln acc" d="M440 216H466" marker-end="url(#c13d2-b)"/>
+</svg>
+<figcaption>Same strategy, different seam: fake the very last step before the network, keep everything above it real.</figcaption>
+</figure>
+
+<p>Here's the simplest example, a service test. Notice it checks the <em>method</em>, the <em>URL</em> and the response mapping: exactly what a real backend would care about.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/notification/notification.service.spec.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">const URL = 'http://localhost:8081/api/v1/notifications';
+
+// a real notification-service response, from the shared contracts/ fixture
+const notification: Notification = contractNotifications[0];
+
+describe('NotificationService', () =&gt; {
+  let service: NotificationService;
+  let httpMock: HttpTestingController;
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()]
+    });
+    service = TestBed.inject(NotificationService);
+    httpMock = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() =&gt; httpMock.verify());
+
+  it('unwraps a Spring Page ({ content: [...] })', () =&gt; {
+    let result: Notification[] = [];
+    service.findAll().subscribe(n =&gt; (result = n));
+    httpMock.expectOne(URL).flush({ content: [notification], totalElements: 1, number: 0, size: 20 });
+    expect(result).toEqual([notification]);
+  });
+});</code></pre></figure>
+<p>Three methods do almost all the work:</p>
+<ul>
+  <li><code>expectOne(url)</code> asserts exactly one matching request is pending and hands it to you. Zero or two is a failure, which catches accidental double requests.</li>
+  <li><code>req.flush(body, { status, statusText })</code> answers it. Pass <code>status: 503</code> and HttpClient produces a real <code>HttpErrorResponse</code>.</li>
+  <li><code>verify()</code> in <code>afterEach</code> fails the test if any request was made that nobody expected. It's the cheapest bug detector you'll ever add.</li>
+</ul>
+
+<h2 id="interceptor-guard">Testing the interceptor and the guard</h2>
+<h3>The interceptor: does the header arrive?</h3>
+<p>To test an interceptor, don't call it directly. Register it the way the app does, make a request through a real <code>HttpClient</code>, and look at what reaches the fake backend.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/interceptor/auth.interceptor.spec.ts</figcaption>
+<pre><code class="language-typescript">describe('authInterceptor', () =&gt; {
+  let http: HttpClient;
+  let httpMock: HttpTestingController;
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({
+      providers: [
+        // Order matters: the real client with our interceptor, then the testing backend.
+        provideHttpClient(withInterceptors([authInterceptor])),
+        provideHttpClientTesting()
+      ]
+    });
+    http = TestBed.inject(HttpClient);
+    httpMock = TestBed.inject(HttpTestingController);
+  });
+
+  afterEach(() =&gt; httpMock.verify());
+
+  it('adds "Authorization: Bearer &lt;token&gt;" when a user is stored', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('http://localhost:8080/api/v1/customers').subscribe();
+
+    const req = httpMock.expectOne('http://localhost:8080/api/v1/customers');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush([]);
+  });
+
+  it('also authenticates calls to the notification service', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('http://localhost:8081/api/v1/notifications').subscribe();
+
+    const req = httpMock.expectOne('http://localhost:8081/api/v1/notifications');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush([]);
+  });
+
+  it('keeps existing headers (unlike the old `new HttpHeaders(...)` version)', () =&gt; {
+    storeUser('my-jwt');
+
+    http.get('/api/x', { headers: { 'X-Trace': 'abc' } }).subscribe();
+
+    const req = httpMock.expectOne('/api/x');
+    expect(req.request.headers.get('X-Trace')).toBe('abc');
+    expect(req.request.headers.get('Authorization')).toBe('Bearer my-jwt');
+    req.flush({});
+  });
+
+  it('leaves the request untouched when nobody is logged in', () =&gt; {
+    http.get('/api/x').subscribe();
+
+    const req = httpMock.expectOne('/api/x');
+    expect(req.request.headers.has('Authorization')).toBe(false);
+    req.flush({});
+  });
+});</code></pre></figure>
+<p>The third test is a <em>regression test</em> for the header-wiping bug from <a href="12-angular.html">Chapter 12</a>. It would fail against the old interceptor. When you fix a bug, write the test that would have caught it; that's how bugs stay fixed.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: provider order matters</p>
+  <p><code>provideHttpClientTesting()</code> must come <strong>after</strong> <code>provideHttpClient(...)</code>. The testing provider overrides the backend; if it comes first, <code>provideHttpClient</code> registers the real backend on top of it and your requests try to hit the actual network. And use these providers, not <code>HttpClientTestingModule</code>, which is deprecated.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim: see the gotcha for yourself</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>auth.interceptor.spec</code>, then <kbd>Space</kbd><kbd>|</kbd> and <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>auth.interceptor.ts</code> to have test and code side by side</li>
+  <li>On the <code>provideHttpClientTesting()</code> line: <kbd>d</kbd><kbd>d</kbd>, <kbd>k</kbd>, <kbd>P</kbd> to paste it above <code>provideHttpClient(...)</code>, then <kbd>A</kbd><kbd>,</kbd><kbd>Esc</kbd> to fix the comma</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> and <code>npx ng test --watch=false --include='src/app/services/interceptor/**'</code>, then see what breaks</li>
+  <li><kbd>u</kbd> three times puts the providers back in the right order</li>
+</ul></div>
+
+<h3>The guard: runInInjectionContext</h3>
+<p>A functional guard calls <code>inject(Router)</code>, and <code>inject()</code> only works inside an injection context. In a test, <code>TestBed.runInInjectionContext</code> gives you one:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/services/guard/access.guard.spec.ts</figcaption>
+<pre><code class="language-typescript">describe('accessGuard', () =&gt; {
+  // Functional guards must run inside an injection context.
+  const runGuard = () =&gt;
+    TestBed.runInInjectionContext(() =&gt;
+      accessGuard({} as ActivatedRouteSnapshot, {} as RouterStateSnapshot)
+    );
+
+  beforeEach(() =&gt; {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+  });
+
+  it('allows navigation with a non-expired token', () =&gt; {
+    storeUser(jwtExpiringIn(60 * 60));
+    expect(runGuard()).toBe(true);
+  });
+
+  it('redirects to /login when the token is expired', () =&gt; {
+    storeUser(jwtExpiringIn(-60));
+
+    const result = runGuard();
+
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(TestBed.inject(Router).serializeUrl(result as UrlTree)).toBe('/login');
+  });
+
+  it('redirects to /login when nobody is logged in', () =&gt; {
+    const result = runGuard() as UrlTree;
+    expect(TestBed.inject(Router).serializeUrl(result)).toBe('/login');
+  });
+
+  it('redirects to /login when the token is garbage', () =&gt; {
+    storeUser('not-a-jwt');
+    expect(runGuard()).toBeInstanceOf(UrlTree);
+  });
+});
+
+describe('isTokenExpired', () =&gt; {
+  const now = Date.UTC(2026, 0, 1);
+
+  it('is false before exp and true at/after exp', () =&gt; {
+    const token = fakeJwt({ exp: now / 1000 + 10 });
+    expect(isTokenExpired(token, now)).toBe(false);
+    expect(isTokenExpired(token, now + 10_000)).toBe(true);
+  });
+
+  it('treats a token without exp as non-expiring (same as @auth0/angular-jwt)', () =&gt; {
+    expect(isTokenExpired(fakeJwt({ sub: 'x' }), now)).toBe(false);
+  });
+});</code></pre></figure>
+<p>This is where <a href="12-angular.html">Chapter 12</a>'s design choices pay off. Because the guard <em>returns</em> a <code>UrlTree</code> instead of calling <code>navigate()</code>, we assert on a value, not on a spy. Because <code>isTokenExpired</code> takes <code>now</code> as a parameter, the boundary test ("true at exactly exp") needs no fake timers. And "garbage token" is the test you only think of when you're testing the function directly: it's a corrupted <code>localStorage</code>, which happens.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">You call <code>accessGuard(route, state)</code> directly in a test, outside <code>runInInjectionContext</code>. What happens?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It works, because TestBed provides a global injector</button>
+    <button data-k="b" type="button">It throws: <code>inject()</code> must be called from an injection context</button>
+    <button data-k="c" type="button">It returns <code>undefined</code> because the router isn't configured</button>
+  </div>
+  <p class="explain">Right. <code>inject()</code> looks up the "current" injector, which only exists while Angular is constructing something or running code inside <code>runInInjectionContext</code>. Outside, there is none, so Angular throws error NG0203.</p>
+</div>
+
+<h2 id="components">Component tests: login, customers, forms, activity</h2>
+<h3>LoginComponent: validation, error, navigation</h3>
+<p>For the login page we fake <code>AuthenticationService</code> with a plain object, because we want to control success and failure directly. Notice how the test types into inputs the way a user would, instead of calling <code>form.setValue</code>, so the template wiring (<code>formControlName</code>, the <code>id</code>s) is under test too.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/login/login.component.spec.ts (trimmed: imports and two tests omitted)</figcaption>
+<pre><code class="language-typescript">describe('LoginComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;LoginComponent&gt;;
+  let component: LoginComponent;
+  let el: HTMLElement;
+  const authService = { login: vi.fn() };
+
+  const response: AuthenticationResponse = {
+    token: 'jwt',
+    customerDTO: { id: 1, username: 'jane@amigoscode.com', roles: ['ROLE_USER'] }
+  };
+
+  /** Types into an input the way a user would (sets value + fires `input`). */
+  function type(selector: string, value: string): void {
+    const input = el.querySelector&lt;HTMLInputElement&gt;(selector)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new Event('blur'));
+  }
+
+  const loginButton = () =&gt;
+    [...el.querySelectorAll('button')].find(b =&gt; b.textContent?.includes('Login'))!;
+
+  beforeEach(async () =&gt; {
+    authService.login.mockReset();
+    await TestBed.configureTestingModule({
+      imports: [LoginComponent],
+      providers: [provideRouter([]), { provide: AuthenticationService, useValue: authService }]
+    }).compileComponents();
+
+    fixture = TestBed.createComponent(LoginComponent);
+    component = fixture.componentInstance;
+    el = fixture.nativeElement;
+    await fixture.whenStable();
+  });
+
+  it('starts invalid with a disabled Login button', () =&gt; {
+    expect(component.form.invalid).toBe(true);
+    expect(loginButton().disabled).toBe(true);
+  });
+
+  it('shows a validation message for an invalid email', async () =&gt; {
+    type('#email', 'not-an-email');
+    await fixture.whenStable();
+
+    expect(component.form.controls.username.hasError('email')).toBe(true);
+    expect(el.querySelector('[data-testid="email-error"]')?.textContent).toContain('valid email');
+  });
+
+  it('stores the response under "user" and navigates to /customers on success', async () =&gt; {
+    authService.login.mockReturnValue(of(response));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+
+    type('#email', 'jane@amigoscode.com');
+    type('#password', 'password');
+    await fixture.whenStable();
+    loginButton().click();
+    await fixture.whenStable();
+
+    expect(authService.login).toHaveBeenCalledWith({ username: 'jane@amigoscode.com', password: 'password' });
+    expect(JSON.parse(localStorage.getItem('user')!)).toEqual(response);
+    expect(navigate).toHaveBeenCalledWith(['customers']);
+  });
+
+  it('shows an error message on 401', async () =&gt; {
+    authService.login.mockReturnValue(
+      throwError(() =&gt; new HttpErrorResponse({ status: 401, statusText: 'Unauthorized' }))
+    );
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigate');
+
+    component.form.setValue({ username: 'jane@amigoscode.com', password: 'wrong' });
+    component.login();
+    await fixture.whenStable();
+
+    expect(component.errorMsg()).toBe('Login and / or password is incorrect');
+    expect(el.querySelector('[data-testid="login-error"]')?.textContent).toContain('incorrect');
+    expect(navigate).not.toHaveBeenCalled();
+    expect(localStorage.getItem('user')).toBeNull();
+  });
+});</code></pre></figure>
+<p>The 401 test checks four things, and each one guards against a different bug: the right message (copy changed?), it's actually on screen (template broke?), we didn't navigate (logic inverted?), and nothing was stored (a half-logged-in state). Also note <code>provideRouter([])</code>: the component injects <code>Router</code>, and an empty route table is enough because we spy on <code>navigate</code>.</p>
+<div class="callout tip">
+  <p class="t">Why <code>dispatchEvent(new Event('blur'))</code>?</p>
+  <p>The email error only shows once the field is <em>touched</em>, and Angular marks a control touched on blur. Without that line, the "invalid email" test would see a valid-looking page and fail, which is exactly what a user would see too until they leave the field.</p>
+</div>
+
+<h3>CustomerComponent: a mocked service and a Subject for "still loading"</h3>
+<p>For the customer page we fake <code>CustomerService</code>. The interesting trick is testing the loading state: if the fake returns <code>of(customers)</code>, the data arrives synchronously and you never see the spinner. Hand it a <code>Subject</code> instead and <em>you</em> decide when the response arrives.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/customer/customer.component.spec.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">async function setup(findAll$ = of(customers)) {
+  customerService = {
+    findAll: vi.fn().mockReturnValue(findAll$),
+    registerCustomer: vi.fn().mockReturnValue(of(undefined)),
+    updateCustomer: vi.fn().mockReturnValue(of(undefined)),
+    deleteCustomer: vi.fn().mockReturnValue(of(undefined))
+  };
+  await TestBed.configureTestingModule({
+    imports: [CustomerComponent],
+    providers: [
+      provideRouter([]),
+      MessageService,
+      ConfirmationService,
+      { provide: CustomerService, useValue: customerService }
+    ]
+  }).compileComponents();
+  fixture = TestBed.createComponent(CustomerComponent);
+  el = fixture.nativeElement;
+  await fixture.whenStable();
+}
+
+it('renders one card per customer returned by the service', async () =&gt; {
+  await setup();
+
+  const cards = el.querySelectorAll('[data-testid="customer-card"]');
+  expect(cards.length).toBe(2);
+  expect(cards[0].textContent).toContain('Jane');
+  expect(cards[1].textContent).toContain('john@amigoscode.com');
+  expect(fixture.componentInstance.customers()).toEqual(customers);
+});
+
+it('shows a spinner while loading and the empty state afterwards', async () =&gt; {
+  const response$ = new Subject&lt;CustomerDTO[]&gt;();
+  await setup(response$);
+
+  expect(fixture.componentInstance.loading()).toBe(true);
+  expect(el.querySelector('p-progress-spinner')).not.toBeNull();
+
+  response$.next([]);
+  await fixture.whenStable();
+
+  expect(fixture.componentInstance.loading()).toBe(false);
+  expect(el.querySelector('[data-testid="no-customers"]')).not.toBeNull();
+});
+
+it('deleteCustomer() deletes after the user confirms', async () =&gt; {
+  await setup();
+  const confirm = vi
+    .spyOn(TestBed.inject(ConfirmationService), 'confirm')
+    .mockImplementation(c =&gt; { c.accept?.(); return TestBed.inject(ConfirmationService); });
+
+  fixture.componentInstance.deleteCustomer(customers[1]);
+
+  expect(confirm).toHaveBeenCalled();
+  expect(customerService.deleteCustomer).toHaveBeenCalledWith(2);
+});</code></pre></figure>
+<p>The delete test shows how to test code behind a confirm dialog without clicking through PrimeNG's overlay: spy on <code>ConfirmationService.confirm</code> and immediately call the <code>accept</code> callback it was given. You're testing <em>your</em> logic ("deletes after the user confirms"), not PrimeNG's dialog, which PrimeTek tests already.</p>
+<div class="callout human">
+  <p class="t">Mock the service or mock HTTP?</p>
+  <p>We do both in this suite, deliberately. <code>CustomerComponent</code> mocks the service: fast, and it lets us script awkward timing with a <code>Subject</code>. <code>ActivityComponent</code> (below) mocks at the HTTP layer and runs the real <code>NotificationService</code>, so the Page-unwrapping and URL are covered too. My rule of thumb: mock at HTTP by default, because it tests more real code; drop to a service mock when you need control the HTTP fake makes clumsy.</p>
+</div>
+
+<h3>ManageCustomerComponent: validators that change with the mode</h3>
+<p>The form needs password and gender in create mode but not in update mode, and that switch happens in the <code>effect</code> from <a href="12-angular.html">Chapter 12</a>. That's exactly the kind of logic worth testing in both modes:</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/manage-customer/manage-customer.component.spec.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">describe('create mode', () =&gt; {
+  it('requires name, email, age, password and gender', async () =&gt; {
+    expect(component.form.invalid).toBe(true);
+    expect(submitButton().disabled).toBe(true);
+
+    component.form.patchValue({ name: 'Jane', email: 'jane@amigoscode.com', age: 30 });
+    expect(component.form.invalid).toBe(true); // password + gender still missing
+
+    component.form.patchValue({ password: 'secret', gender: 'FEMALE' });
+    await fixture.whenStable();
+    expect(component.form.valid).toBe(true);
+    expect(submitButton().disabled).toBe(false);
+  });
+
+  it('rejects an invalid email and a non-positive age', () =&gt; {
+    component.form.patchValue({ email: 'nope', age: 0 });
+    expect(component.form.controls.email.hasError('email')).toBe(true);
+    expect(component.form.controls.age.hasError('min')).toBe(true);
+  });
+});
+
+describe('update mode', () =&gt; {
+  beforeEach(async () =&gt; {
+    fixture.componentRef.setInput('operation', 'update');
+    fixture.componentRef.setInput('customer', { id: 5, name: 'John', email: 'john@amigoscode.com', age: 40 });
+    await fixture.whenStable();
+  });
+
+  it('pre-fills the form from the customer input and is valid without password/gender', () =&gt; {
+    expect(component.form.controls.name.value).toBe('John');
+    expect(component.form.valid).toBe(true);
+    expect(fixture.nativeElement.querySelector('#customer-password')).toBeNull();
+  });
+
+  it('emits only updatable fields plus the id', () =&gt; {
+    const save = vi.fn();
+    component.save.subscribe(save);
+    component.form.patchValue({ name: 'Johnny' });
+
+    component.onSubmit();
+
+    expect(save).toHaveBeenCalledWith({ id: 5, name: 'Johnny', email: 'john@amigoscode.com', age: 40 });
+  });
+});</code></pre></figure>
+<p>The update-mode <code>beforeEach</code> is the effect test: <code>setInput</code> twice, <code>whenStable</code> once, and the effect has run, reset the form and relaxed the validators. And "emits only updatable fields" protects a real backend contract: <code>CustomerUpdateRequest</code> has no password or gender, so sending them would be ignored at best and rejected at worst. You subscribe to an <code>output()</code> exactly like an <code>EventEmitter</code>.</p>
+
+<h3>ActivityComponent: the timeline, through real HTTP code</h3>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.spec.ts</figcaption>
+<pre><code class="language-typescript">import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { provideRouter } from '@angular/router';
+import { ActivityComponent, TYPE_META } from './activity.component';
+import { contractNotifications as notifications } from '../../../testing/notification-contract';
+
+const URL = 'http://localhost:8081/api/v1/notifications';
+
+describe('ActivityComponent', () =&gt; {
+  let fixture: ComponentFixture&lt;ActivityComponent&gt;;
+  let httpMock: HttpTestingController;
+  let el: HTMLElement;
+
+  beforeEach(async () =&gt; {
+    // Here we go through the real NotificationService and mock at the HTTP layer instead.
+    TestBed.configureTestingModule({
+      imports: [ActivityComponent],
+      providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()]
+    });
+    httpMock = TestBed.inject(HttpTestingController);
+    fixture = TestBed.createComponent(ActivityComponent);
+    el = fixture.nativeElement;
+    await fixture.whenStable();
+  });
+
+  afterEach(() =&gt; httpMock.verify());
+
+  it('renders one timeline item per notification, newest first', async () =&gt; {
+    httpMock.expectOne(URL).flush({ content: notifications }); // Spring Page shape
+    await fixture.whenStable();
+
+    const items = el.querySelectorAll&lt;HTMLElement&gt;('[data-testid="notification-item"]');
+    expect(items.length).toBe(3);
+    // newest first: PROFILE_UPDATED (11:00), WELCOME (10:00), GOODBYE (09:00)
+    expect([...items].map(i =&gt; i.dataset['type'])).toEqual(['PROFILE_UPDATED', 'WELCOME', 'GOODBYE']);
+    expect(items[0].textContent).toContain('Your profile was updated');
+    expect(items[0].textContent).toContain('Updated');
+    expect(items[1].textContent).toContain('Welcome to Amigoscode, Jamila!');
+    expect(items[1].textContent).toContain('Registered');
+    expect(items[1].textContent).toContain('jamila@amigoscode.com');
+    expect(items[2].textContent).toContain('Deleted');
+  });
+
+  it('has a label for every type the real notification-service returns (contract guard)', () =&gt; {
+    httpMock.expectOne(URL).flush([]);
+    // The fixture is the shared contracts/notification-response.example.json.
+    const apiTypes = [...new Set(notifications.map(n =&gt; n.type))];
+    expect(apiTypes.length).toBe(3); // the fixture covers every NotificationType
+    for (const type of apiTypes) {
+      expect(Object.keys(TYPE_META), `no label for API type ${type}`).toContain(type);
+    }
+  });
+
+  it('shows the empty state when there is no activity', async () =&gt; {
+    httpMock.expectOne(URL).flush([]);
+    await fixture.whenStable();
+
+    expect(el.querySelector('[data-testid="activity-empty"]')).not.toBeNull();
+    expect(el.querySelector('p-timeline')).toBeNull();
+  });
+
+  it('shows an error message when the request fails', async () =&gt; {
+    httpMock.expectOne(URL).flush(null, { status: 503, statusText: 'Service Unavailable' });
+    await fixture.whenStable();
+
+    expect(fixture.componentInstance.error()).toContain('503');
+    expect(el.querySelector('[data-testid="activity-error"]')).not.toBeNull();
+  });
+
+  it('reloads when Refresh is clicked', async () =&gt; {
+    httpMock.expectOne(URL).flush([]);
+    await fixture.whenStable();
+
+    const refresh = [...el.querySelectorAll('button')].find(b =&gt; b.textContent?.includes('Refresh'))!;
+    refresh.click();
+
+    httpMock.expectOne(URL).flush(notifications);
+    await fixture.whenStable();
+    expect(el.querySelectorAll('[data-testid="notification-item"]').length).toBe(3);
+  });
+});</code></pre></figure>
+<p>One test per state from the <a href="12-angular.html">Chapter 12</a> template: data, empty, error, refresh. The fixture data is deliberately <em>not</em> sorted (10:00, 11:00, 09:00), so "newest first" is actually tested and not true by accident. And the first test flushes a <code>Page</code> while the Refresh test flushes a plain array, so both branches of the service's mapping get exercised through the UI.</p>
+
+<h3>Where the fixture comes from: one contract for both frontends</h3>
+<p>The <code>notifications</code> above aren't typed out in the spec. They come from a JSON file at the repo root that the React tests import too, through one small test-only helper:</p>
+<figure class="code"><figcaption>frontend/angular/src/testing/notification-contract.ts</figcaption>
+<pre><code class="language-typescript">// Test-only. The notification-service response every spec mocks with comes from ONE
+// shared fixture at the repo root, also used by the React tests, so both frontends
+// test against the same shape. It mirrors notification-service's NotificationResponse
+// record + NotificationType enum (WELCOME / PROFILE_UPDATED / GOODBYE).
+// Next step: replace this hand-written fixture with a consumer-driven contract
+// (Pact, or Spring Cloud Contract stubs) verified against the real service in CI.
+import contract from '../../../../contracts/notification-response.example.json';
+import { Notification } from '../app/models/notification';
+
+/** GET /api/v1/notifications as the real service returns it. */
+export const contractNotifications: Notification[] = contract as Notification[];</code></pre></figure>
+<p>Two config lines make it work: <code>"resolveJsonModule": true</code> and <code>"src/testing/**/*.ts"</code> in <code>tsconfig.spec.json</code>'s <code>include</code>, plus <code>"src/testing/**"</code> in <code>tsconfig.app.json</code>'s <code>exclude</code> so the production build never sees it.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>f</kbd> on the path in <code>import contract from '../../../../contracts/…'</code> opens the same JSON the React tests use</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> on <code>PROFILE_UPDATED</code> there lists everyone who depends on that name</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>contractNotifications</code> lists the specs that mock with it</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>tsconfig.spec.json</code> to check the <code>resolveJsonModule</code> and <code>src/testing/**/*.ts</code> lines</li>
+</ul></div>
+<div class="callout warn">
+  <p class="t">The bug the E2E suite caught</p>
+  <p>These specs used to define their own notifications with <code>type: 'CUSTOMER_REGISTERED'</code>, the <em>Kafka event</em> type. The real <code>GET /api/v1/notifications</code> returns the notification-service's enum: <code>WELCOME</code>, <code>PROFILE_UPDATED</code>, <code>GOODBYE</code>. The React tests had the same wrong values and the notification-service tests asserted the right ones. The mocks on each side agreed with themselves but not with each other, so every suite was green while the real Activity page showed only unlabelled items.</p>
+  <p>Only the full-stack suite in <a href="14-e2e-fullstack.html">chapter 14</a>, running the real services together, caught it. The fix: the frontends adapt to the API (the API is the source of truth), and both frontends' unit tests mock with this one fixture, written from <code>NotificationResponse</code> and the enum. The "contract guard" test above fails if the service's fixture ever has a type with no label. What's still hand-written is the fixture itself; a consumer-driven contract test (Pact, Spring Cloud Contract) would verify it against the running service.</p>
+</div>
+
+<h2 id="harness">How-to: a component harness for the login page</h2>
+<p>Look back at the login spec. It's full of <code>querySelector('#email')</code> and "find the button whose text includes Login". If someone renames an id, ten tests break. The fix is to put all that DOM knowledge in one class that speaks the language of the page: <code>fillIn</code>, <code>submit</code>, <code>errorText</code>. That's a <em>harness</em> (or <em>page object</em>; same idea).</p>
+<p>Angular's CDK, which we already have because PrimeNG needs it, ships a harness framework. PrimeNG doesn't publish harnesses for its components, but nothing stops us writing one for our own:</p>
+<figure class="code"><figcaption>src/app/components/login/login.harness.ts (new, not in the repo yet)</figcaption>
+<pre><code class="language-typescript">import { ComponentHarness } from '@angular/cdk/testing';
+
+/** Speaks "login form", so tests don't have to speak "querySelector". */
+export class LoginHarness extends ComponentHarness {
+  static hostSelector = 'app-login';
+
+  private readonly email = this.locatorFor('#email');
+  private readonly password = this.locatorFor('#password');
+  private readonly submitButton = this.locatorFor('button[type="submit"]');
+  private readonly error = this.locatorForOptional('[data-testid="login-error"]');
+
+  async fillIn(username: string, password: string): Promise&lt;void&gt; {
+    await (await this.email()).setInputValue(username);
+    await (await this.email()).dispatchEvent('input');
+    await (await this.password()).setInputValue(password);
+    await (await this.password()).dispatchEvent('input');
+  }
+
+  async canSubmit(): Promise&lt;boolean&gt; {
+    return !(await (await this.submitButton()).getProperty&lt;boolean&gt;('disabled'));
+  }
+
+  async submit(): Promise&lt;void&gt; {
+    await (await this.submitButton()).click();
+  }
+
+  async errorText(): Promise&lt;string | null&gt; {
+    const error = await this.error();
+    return error ? (await error.text()).trim() : null;
+  }
+}</code></pre></figure>
+<figure class="code"><figcaption>src/app/components/login/login.harness.spec.ts (new)</figcaption>
+<pre><code class="language-typescript">import { TestBed } from '@angular/core/testing';
+import { HttpErrorResponse } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
+import { TestbedHarnessEnvironment } from '@angular/cdk/testing/testbed';
+import { throwError } from 'rxjs';
+import { LoginComponent } from './login.component';
+import { LoginHarness } from './login.harness';
+import { AuthenticationService } from '../../services/authentication/authentication.service';
+
+describe('LoginComponent (harness)', () =&gt; {
+  const authService = { login: vi.fn() };
+
+  async function setup(): Promise&lt;LoginHarness&gt; {
+    TestBed.configureTestingModule({
+      imports: [LoginComponent],
+      providers: [provideRouter([]), { provide: AuthenticationService, useValue: authService }]
+    });
+    const fixture = TestBed.createComponent(LoginComponent);
+    return TestbedHarnessEnvironment.harnessForFixture(fixture, LoginHarness);
+  }
+
+  it('only lets you submit a valid form', async () =&gt; {
+    const login = await setup();
+    expect(await login.canSubmit()).toBe(false);
+
+    await login.fillIn('jane@amigoscode.com', 'password');
+
+    expect(await login.canSubmit()).toBe(true);
+  });
+
+  it('shows the 401 message', async () =&gt; {
+    authService.login.mockReturnValue(throwError(() =&gt; new HttpErrorResponse({ status: 401 })));
+    const login = await setup();
+
+    await login.fillIn('jane@amigoscode.com', 'wrong');
+    await login.submit();
+
+    expect(await login.errorText()).toBe('Login and / or password is incorrect');
+  });
+});</code></pre></figure>
+<p>Notice what's missing: not a single <code>whenStable()</code>. Every harness method is async because the harness environment waits for the fixture to be stable before and after each interaction. That's the other big win, beyond readability: you can't forget the await-the-render step. I dropped these two files into a copy of the project and ran the suite: both pass alongside the existing 46.</p>
+<div class="callout vim"><p class="t">In nvim: create the harness files</p><ul>
+  <li><kbd>Space</kbd><kbd>e</kbd>, walk to <code>src/app/components/login/</code>, press <kbd>a</kbd> and type <code>login.harness.ts</code> to create the file in neo-tree; again for <code>login.harness.spec.ts</code></li>
+  <li>In the spec, type <code>LoginHarness</code> and <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> adds the import from <code>./login.harness</code>; same for <code>TestbedHarnessEnvironment</code></li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd> formats what you pasted; <kbd>K</kbd> on <code>locatorForOptional</code> explains how it differs from <code>locatorFor</code></li>
+</ul></div>
+<div class="callout theory">
+  <p class="t">Pattern: Page Object (a.k.a. harness)</p>
+  <p>Tests describe <em>intent</em> (log in, see the error); the page object owns <em>mechanics</em> (which selector, which event). When the markup changes, you fix one class. It was born in the Selenium world, which is a good reason to remember it for <a href="14-e2e-fullstack.html">Chapter 14</a>.</p>
+</div>
+
+<h2 id="run-unit">Prove it: run the unit tests</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: npm test</p>
+  <p>With Node 24 on your <code>PATH</code> (<a href="12-angular.html">Chapter 12</a>), from <code>frontend/angular</code>:</p>
+  <figure class="code"><figcaption>Terminal (real output from a cold run)</figcaption>
+<pre><code class="language-bash">$ npm test
+
+&gt; angular@0.0.0 test
+&gt; ng test --watch=false
+
+✔ Building...
+Application bundle generation complete. [42.832 seconds]
+
+ RUN  v5.1.2 /Users/…/full-stack-professional/frontend/angular
+
+ Test Files  12 passed (12)
+      Tests  46 passed (46)
+   Duration  19.47s (environment 88%, setup 6%, import 4%, transform 1%, tests 1%, worker 1%)</code></pre></figure>
+  <p>(On the finished repo the summary reads <code>Tests 47 passed (47)</code>: one more Activity test landed after this run, the contract guard that checks every notification type the real service returns has a label.) That first run was cold (empty build cache, nothing in the OS file cache), hence the 43-second build. Look at where the 19 seconds went: 88% was setting up jsdom environments, 1% was running tests. Run it again and it's a different story. Here's a warm run filtered to the services, with the verbose reporter so you can see the names:</p>
+  <figure class="code"><figcaption>Terminal (real output, trimmed)</figcaption>
+<pre><code class="language-bash">$ npx ng test --watch=false --reporters=verbose --include='src/app/services/**/*.spec.ts'
+Application bundle generation complete. [0.809 seconds]
+
+ ✓  angular  src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; adds "Authorization: Bearer &lt;token&gt;" when a user is stored 11ms
+ ✓  angular  src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; also authenticates calls to the notification service 2ms
+ ✓  angular  src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; keeps existing headers (unlike the old `new HttpHeaders(...)` version) 1ms
+ ✓  angular  src/app/services/interceptor/auth.interceptor.spec.ts &gt; authInterceptor &gt; leaves the request untouched when nobody is logged in 2ms
+ ✓  angular  src/app/services/guard/access.guard.spec.ts &gt; accessGuard &gt; allows navigation with a non-expired token 11ms
+ ✓  angular  src/app/services/guard/access.guard.spec.ts &gt; accessGuard &gt; redirects to /login when the token is expired 3ms
+ ✓  angular  src/app/services/guard/access.guard.spec.ts &gt; accessGuard &gt; redirects to /login when nobody is logged in 1ms
+ ✓  angular  src/app/services/guard/access.guard.spec.ts &gt; accessGuard &gt; redirects to /login when the token is garbage 1ms
+ ...
+ Test Files  5 passed (5)
+      Tests  18 passed (18)
+   Duration  912ms</code></pre></figure>
+  <p>Under a second. In watch mode (<code>npm run test:watch</code>), that's the loop you'll live in.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>-</kbd>, <code>:term</code>, <code>cd frontend/angular &amp;&amp; npm run test:watch</code>; <kbd>Ctrl</kbd>+<kbd>k</kbd> back up to your code</li>
+  <li>Working on one area? <kbd>Ctrl</kbd>+<kbd>/</kbd> and <code>npx ng test --watch=false --include='src/app/components/activity/**'</code> runs just those specs</li>
+  <li>In either terminal, <kbd>Esc</kbd><kbd>Esc</kbd> then <code>/FAIL</code> and <kbd>n</kbd> jump between failures in the scrollback; <kbd>i</kbd> returns to the shell</li>
+</ul></div>
+
+<h2 id="playwright">Playwright: the real app in a real browser</h2>
+<p>Unit tests proved each piece. They can't prove the pieces fit: that the route config actually lazy-loads the Activity page, that the guard is wired to the route, that PrimeNG's Timeline really renders in Chromium, that the token survives a page navigation. That's the job of end-to-end tests. Six of them, in <code>frontend/angular/e2e/</code>.</p>
+
+<h3>The config: two env vars, three ways to run</h3>
+<figure class="code"><figcaption>frontend/angular/playwright.config.ts</figcaption>
+<pre><code class="language-typescript">import { defineConfig, devices } from '@playwright/test';
+
+/**
+ * E2E_BASE_URL  - where the app runs. Unset =&gt; Playwright starts `ng serve` on :4200 for you.
+ * E2E_REAL_BACKEND=true - don't mock the APIs with page.route(); talk to the real full stack
+ *                  (then also set E2E_USERNAME / E2E_PASSWORD for an existing customer).
+ */
+const externalBaseUrl = process.env['E2E_BASE_URL'];
+const baseURL = externalBaseUrl ?? 'http://localhost:4200';
+
+export default defineConfig({
+  testDir: './e2e',
+  fullyParallel: true,
+  forbidOnly: !!process.env['CI'],
+  retries: process.env['CI'] ? 1 : 0,
+  reporter: process.env['CI'] ? [['github'], ['html', { open: 'never' }]] : 'list',
+  use: {
+    baseURL,
+    trace: 'on-first-retry'
+  },
+  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  webServer: externalBaseUrl
+    ? undefined
+    : {
+        command: 'npm start -- --port 4200',
+        url: 'http://localhost:4200',
+        reuseExistingServer: !process.env['CI'],
+        timeout: 120_000
+      }
+});</code></pre></figure>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>You want to…</th><th>Run</th><th>What happens</th></tr></thead>
+  <tbody>
+    <tr><td>test the frontend alone (default, CI)</td><td><code>npm run e2e</code></td><td>Playwright starts <code>ng serve</code>, every API call is mocked</td></tr>
+    <tr><td>test an already running or deployed frontend</td><td><code>E2E_BASE_URL=http://localhost:4200 npm run e2e</code></td><td>no web server started; still mocked</td></tr>
+    <tr><td>test against the real full stack</td><td><code>E2E_BASE_URL=… E2E_REAL_BACKEND=true E2E_USERNAME=… E2E_PASSWORD=… npm run e2e</code></td><td>no mocks, real API and notification service</td></tr>
+  </tbody>
+</table>
+</div>
+<p><code>forbidOnly</code> fails CI if someone commits a <code>test.only</code>, which would silently skip every other test. <code>trace: 'on-first-retry'</code> records a full trace (DOM snapshots, network, console) only when a test fails once in CI, so you get the evidence without paying for it on green runs.</p>
+
+<h3>The fixture: page.route() mocks, unless told otherwise</h3>
+<figure class="code"><figcaption>frontend/angular/e2e/fixtures.ts (trimmed: sample customers and notifications omitted)</figcaption>
+<pre><code class="language-typescript">import { test as base, expect, Page } from '@playwright/test';
+
+export const REAL_BACKEND = process.env['E2E_REAL_BACKEND'] === 'true';
+export const USERNAME = process.env['E2E_USERNAME'] ?? 'jane@amigoscode.com';
+export const PASSWORD = process.env['E2E_PASSWORD'] ?? 'password';
+
+/** Unsigned JWT, valid for an hour - enough for the client-side expiry check in accessGuard. */
+export function fakeJwt(sub = USERNAME): string {
+  const enc = (o: unknown) =&gt; Buffer.from(JSON.stringify(o)).toString('base64url');
+  return `${enc({ alg: 'HS256' })}.${enc({ sub, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+}
+
+/** Installs page.route() mocks for the customer API (:8080) and notification API (:8081). */
+async function mockApi(page: Page): Promise&lt;void&gt; {
+  await page.route('**/api/v1/auth/login', async route =&gt; {
+    const { username, password } = route.request().postDataJSON();
+    if (username === USERNAME &amp;&amp; password === PASSWORD) {
+      await route.fulfill({ json: { token: fakeJwt(username), customerDTO: customers[0] } });
+    } else {
+      await route.fulfill({ status: 401, json: { message: 'Bad credentials', statusCode: 401 } });
+    }
+  });
+  await page.route('**/api/v1/customers', route =&gt; route.fulfill({ json: customers }));
+  await page.route('**/api/v1/notifications**', route =&gt;
+    route.fulfill({ json: { content: notifications, totalElements: notifications.length } })
+  );
+}
+
+export const test = base.extend&lt;{ api: void }&gt;({
+  api: [
+    async ({ page }, use) =&gt; {
+      if (!REAL_BACKEND) {
+        await mockApi(page);
+      }
+      await use();
+    },
+    { auto: true }
+  ]
+});
+
+/** Fills the login form via accessible labels and submits it. */
+export async function login(page: Page, username = USERNAME, password = PASSWORD): Promise&lt;void&gt; {
+  await page.goto('/login');
+  await page.getByLabel('Email').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Login' }).click();
+}</code></pre></figure>
+<p>A few ideas packed in here:</p>
+<ul>
+  <li><strong><code>{ auto: true }</code></strong> makes the fixture run for every test that imports this <code>test</code>, without the test asking for it. Specs just write <code>test('…', async ({ page }) =&gt; …)</code> and the mocks are there.</li>
+  <li><strong>The login mock has logic.</strong> Right credentials get a token, wrong ones get a 401 in the same shape the Spring backend sends. That's enough to test both paths in the UI.</li>
+  <li><strong>The fake JWT has a real <code>exp</code>.</strong> The browser runs the real <code>accessGuard</code>, which decodes the token. An expired or undecodable token would bounce us back to <code>/login</code>.</li>
+  <li><strong><code>page.route()</code> intercepts inside the browser.</strong> Requests to :8080 and :8081 never leave Chromium, so no backend, no Docker, no CORS.</li>
+</ul>
+
+<h3>Locators: find things the way a user does</h3>
+<figure class="code"><figcaption>frontend/angular/e2e/login.spec.ts (trimmed: one test omitted)</figcaption>
+<pre><code class="language-typescript">import { test, expect, login, customers, REAL_BACKEND } from './fixtures';
+
+test.describe('Login', () =&gt; {
+  test('renders the sign-in form', async ({ page }) =&gt; {
+    await page.goto('/');
+
+    await expect(page).toHaveURL(/\/login$/);
+    await expect(page.getByRole('heading', { name: 'Sign in to your account' })).toBeVisible();
+    await expect(page.getByLabel('Email')).toBeVisible();
+    await expect(page.getByLabel('Password')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Login' })).toBeDisabled();
+  });
+
+  test('logs in and shows the customer cards', async ({ page }) =&gt; {
+    await login(page);
+
+    await expect(page).toHaveURL(/\/customers$/);
+    await expect(page.getByRole('button', { name: 'Create customer' })).toBeVisible();
+    const cards = page.getByTestId('customer-card');
+    if (REAL_BACKEND) {
+      await expect(cards.first()).toBeVisible();
+    } else {
+      await expect(cards).toHaveCount(customers.length);
+      await expect(cards.first()).toContainText('Jane Doe');
+      await expect(cards.nth(1)).toContainText('john@amigoscode.com');
+    }
+  });
+
+  test('redirects anonymous users from /customers to /login', async ({ page }) =&gt; {
+    await page.goto('/customers');
+    await expect(page).toHaveURL(/\/login$/);
+  });
+});</code></pre></figure>
+<p>The locator priority is the same one Testing Library taught you in <a href="11-react-testing.html">Chapter 11</a>: <strong>role</strong> first (<code>getByRole('button', { name: 'Login' })</code>), then <strong>label</strong> (<code>getByLabel('Email')</code>), and <code>data-testid</code> only when there's no accessible way to name the thing ("a customer card" isn't a role). A nice side effect: if <code>getByLabel('Email')</code> can't find the input, a screen reader user can't either. Your e2e suite doubles as a basic accessibility check.</p>
+<p>And every assertion is a web-first <code>expect(locator)</code>: <code>toBeVisible</code>, <code>toHaveCount</code>, <code>toHaveURL</code> all retry until they pass or time out. No <code>sleep(2000)</code> anywhere, because Playwright waits for the condition, not for the clock.</p>
+<p>With <code>REAL_BACKEND</code>, the content assertions relax to "at least one card", because a real database won't contain exactly our two fixtures. Same spec, two strictness levels.</p>
+
+<figure class="code"><figcaption>frontend/angular/e2e/activity.spec.ts</figcaption>
+<pre><code class="language-typescript">import { test, expect, login, REAL_BACKEND } from './fixtures';
+
+test.describe('Activity', () =&gt; {
+  test('shows notifications on a timeline', async ({ page }) =&gt; {
+    await login(page);
+    await expect(page).toHaveURL(/\/customers$/);
+
+    await page.getByRole('link', { name: 'Activity' }).click();
+
+    await expect(page).toHaveURL(/\/activity$/);
+    await expect(page.getByRole('heading', { name: 'Activity' })).toBeVisible();
+    const items = page.getByTestId('notification-item');
+    if (REAL_BACKEND) {
+      await expect(items.first()).toBeVisible();
+    } else {
+      await expect(items).toHaveCount(2);
+      // Newest first
+      await expect(items.first()).toContainText('Your profile was updated');
+      await expect(items.first()).toHaveAttribute('data-type', 'PROFILE_UPDATED');
+      await expect(items.first()).toContainText('Updated');
+      await expect(items.nth(1)).toContainText('Welcome to Amigoscode');
+      await expect(items.nth(1)).toHaveAttribute('data-type', 'WELCOME');
+      await expect(items.nth(1)).toContainText('Registered');
+    }
+  });
+
+  test('sends the Bearer token to the notification API', async ({ page }) =&gt; {
+    test.skip(REAL_BACKEND, 'Only meaningful with the mocked backend');
+    await login(page);
+    await expect(page).toHaveURL(/\/customers$/);
+
+    const request = page.waitForRequest('**/api/v1/notifications**');
+    await page.getByRole('link', { name: 'Activity' }).click();
+
+    expect((await request).headers()['authorization']).toMatch(/^Bearer .+\..+\..+/);
+  });
+});</code></pre></figure>
+<p>The second test is the end-to-end twin of the interceptor unit test. Note the order: we start <code>waitForRequest</code> <em>before</em> clicking, then await it after. Start waiting after the click and the request may already have gone by, and you'd wait forever.</p>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: npm run e2e</p>
+  <p>Once per machine, <code>npm run e2e:install</code> downloads Chromium. Then:</p>
+  <figure class="code"><figcaption>Terminal (real output)</figcaption>
+<pre><code class="language-bash">$ npm run e2e
+
+&gt; angular@0.0.0 e2e
+&gt; playwright test
+
+Running 6 tests using 5 workers
+
+[WebServer] 11:53:18 PM [vite] (client) [console.warn] [PrimeUI] PrimeUI license is not configured.
+  ✓  4 [chromium] › e2e/login.spec.ts:4:3 › Login › renders the sign-in form (759ms)
+  ✓  5 [chromium] › e2e/login.spec.ts:14:3 › Login › shows an error for wrong credentials (1.0s)
+  ✓  6 [chromium] › e2e/login.spec.ts:36:3 › Login › redirects anonymous users from /customers to /login (442ms)
+  ✓  3 [chromium] › e2e/login.spec.ts:21:3 › Login › logs in and shows the customer cards (1.3s)
+  ✓  2 [chromium] › e2e/activity.spec.ts:23:3 › Activity › sends the Bearer token to the notification API (1.4s)
+  ✓  1 [chromium] › e2e/activity.spec.ts:4:3 › Activity › shows notifications on a timeline (1.5s)
+
+  6 passed (10.3s)</code></pre></figure>
+  <p>Ten seconds including starting the dev server. The <code>[PrimeUI]</code> warnings are the licence notice from <a href="12-angular.html">Chapter 12</a>, echoed from the browser console (I trimmed a few repeats). The badge doesn't block clicks, so the tests don't care.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd>, <code>cd frontend/angular &amp;&amp; npm run e2e</code>, then <kbd>Ctrl</kbd>+<kbd>/</kbd> to hide it while <code>ng serve</code> boots</li>
+  <li>After a red run, <code>npx playwright show-report</code> in the same terminal opens the report and its traces in the browser; <kbd>Ctrl</kbd>+<kbd>c</kbd> stops serving it</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>fixtures.ts</code> in <code>e2e/</code>; <kbd>g</kbd><kbd>r</kbd> on <code>login</code> lists the specs that use the helper, <kbd>g</kbd><kbd>d</kbd> on <code>REAL_BACKEND</code> shows the switch</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> <code>test.only</code> before you commit: <code>forbidOnly</code> would fail CI on it</li>
+</ul></div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Why does the e2e fixture build a fake JWT with a real <code>exp</code> claim, instead of returning <code>token: 'abc'</code>?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Playwright validates JWT signatures on intercepted responses</button>
+    <button data-k="b" type="button">The mocked backend checks the token on every request</button>
+    <button data-k="c" type="button">The real <code>accessGuard</code> runs in the browser and decodes the token; <code>'abc'</code> would fail to decode and redirect to /login</button>
+  </div>
+  <p class="explain">Yes. Only the backend is mocked; all the frontend code is real, including the guard. <code>isTokenExpired('abc')</code> returns <code>true</code> (it can't be decoded), so you'd never reach <code>/customers</code>.</p>
+</div>
+
+<h2 id="compare">How this compares: React's setup and Chapter 14</h2>
+<p>If you did <a href="11-react-testing.html">Chapter 11</a>, the React Playwright suite will look familiar, and the differences are instructive:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th></th><th>Angular (this chapter)</th><th>React (<a href="11-react-testing.html">Chapter 11</a>)</th></tr></thead>
+  <tbody>
+    <tr><td>Unit-test network fake</td><td><code>HttpTestingController</code> inside HttpClient</td><td>MSW at <code>fetch</code>/XHR level</td></tr>
+    <tr><td>E2E mocks</td><td>auto fixture with <code>page.route()</code> per endpoint</td><td>a <code>mockBackend</code> helper with one <code>page.route(/\/api\/v1\//)</code> router</td></tr>
+    <tr><td>Real-backend switch</td><td><code>E2E_REAL_BACKEND=true</code>; the same specs run, assertions relax</td><td><code>E2E_FULLSTACK=1</code>; separate specs tagged <code>@fullstack</code>, filtered with <code>grepInvert</code></td></tr>
+    <tr><td>Point at a running app</td><td><code>E2E_BASE_URL</code></td><td><code>E2E_BASE_URL</code> (same idea)</td></tr>
+    <tr><td>Dev server</td><td><code>ng serve</code> on 4200</td><td>Vite on 5173</td></tr>
+  </tbody>
+</table>
+</div>
+<p>Neither approach is "right". Angular's "same spec, relaxed assertions" keeps one spec per behaviour, but each spec carries an <code>if (REAL_BACKEND)</code>. React's "separate tagged specs" keeps each spec simple, at the cost of some duplication. Pick one per team and stick to it.</p>
+<p>What both suites share is a limit: with mocks, they prove the frontend talks to <em>an imagined</em> backend correctly. They can't catch a backend that renamed a field, or a Kafka event that never turns into a notification. That's <a href="14-e2e-fullstack.html">Chapter 14</a>: Testcontainers starts Postgres, Kafka, both Spring services and the frontend, then Playwright drives the whole thing, and so does Selenium WebDriver, because you'll meet Selenium in plenty of real companies and it's worth seeing the same journey in both.</p>
+
+<div class="mission">
+  <p class="t">Never send a token to the login endpoint</p>
+  <p>Our interceptor attaches the stored token to <em>every</em> request, including <code>POST /api/v1/auth/login</code>. Think about the user whose session expired: the guard sends them to <code>/login</code>, but the old, expired token is still in <code>localStorage</code>, and it rides along on the login request. Reading the backend's <code>JWTAuthenticationFilter</code>, it parses any Bearer token it sees with jjwt's <code>parseSignedClaims</code>, which throws for an expired token, so as far as I can tell that login request would fail before it ever reached the login controller. Test-first: write a failing unit test proving the login request has no <code>Authorization</code> header, then change the interceptor to make it pass without breaking the four existing tests.</p>
+  <details><summary>Hint</summary>
+    <p>Copy the <code>beforeEach</code> from <code>auth.interceptor.spec.ts</code>, call <code>storeUser('stale-jwt')</code>, then <code>http.post('http://localhost:8080/api/v1/auth/login', {...})</code>. In the interceptor, the auth path is already in <code>environment.api.authUrl</code>, so check <code>req.url.endsWith('/' + environment.api.authUrl)</code> rather than hard-coding a string. A small list of public endpoints scales better than one <code>if</code>.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-typescript">// src/app/services/interceptor/auth.interceptor.ts
+import { HttpInterceptorFn } from '@angular/common/http';
+import { getStoredToken } from '../auth-storage';
+import { environment } from '../../../environments/environment';
+
+/** Endpoints that must never carry a (possibly stale) token. */
+const PUBLIC_ENDPOINTS = [`/${environment.api.authUrl}`];
+
+export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  const isPublic = PUBLIC_ENDPOINTS.some(path =&gt; req.url.endsWith(path));
+  if (!token || isPublic) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre>
+<pre><code class="language-typescript">// add to auth.interceptor.spec.ts
+it('never sends a token to the login endpoint', () =&gt; {
+  storeUser('stale-jwt');
+
+  http.post('http://localhost:8080/api/v1/auth/login', { username: 'jane@amigoscode.com', password: 'password' })
+    .subscribe();
+
+  const req = httpMock.expectOne('http://localhost:8080/api/v1/auth/login');
+  expect(req.request.headers.has('Authorization')).toBe(false);
+  req.flush({});
+});</code></pre>
+    <p>I ran this against a copy of the project: the new test passes and so do the four existing interceptor tests. Bonus round: should <code>POST /api/v1/customers</code> (sign-up) be public too? On the backend it's permitted without a token, but the same URL with <code>GET</code> needs one, so you'd have to match on method as well as path. That's why real apps often keep this list next to the security config and test it on both sides.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">An end-to-end test for registration</p>
+  <p>There's no e2e test for the register page yet. Write <code>e2e/register.spec.ts</code>: fill in the form, pick a gender, create the account, and assert you land on <code>/customers</code>. Also assert what the app <em>sent</em> to <code>POST /api/v1/customers</code>, including that <code>age</code> is a number, not a string. Skip it in real-backend mode (it would create a new customer on every run).</p>
+  <details><summary>Hint</summary>
+    <p>The fixture already mocks <code>**/api/v1/customers</code> for every method. Register your own <code>page.route</code> for the same pattern inside the test: routes added later win, and <code>route.fallback()</code> hands non-POST requests back to the fixture's handler. After registering, the app logs in with the email and password you typed, so use <code>USERNAME</code> and <code>PASSWORD</code> from the fixtures to make the mocked login succeed.</p>
+    <p>One trap, which I hit while writing the solution: <code>getByLabel('Gender')</code> times out. PrimeNG's Select renders a <code>combobox</code> whose accessible name comes from its placeholder, so it's called "Select an option", not "Gender". Look at the failure's page snapshot in <code>test-results/…/error-context.md</code> and it tells you exactly that.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-typescript">// e2e/register.spec.ts
+import { test, expect, USERNAME, PASSWORD, REAL_BACKEND } from './fixtures';
+
+test.describe('Register', () =&gt; {
+  test('creates an account and lands on /customers', async ({ page }) =&gt; {
+    test.skip(REAL_BACKEND, 'Would create a real customer every run');
+
+    // Override only POST /customers; everything else falls back to the fixture mocks.
+    let sent: unknown;
+    await page.route('**/api/v1/customers', async route =&gt; {
+      if (route.request().method() !== 'POST') {
+        return route.fallback();
+      }
+      sent = route.request().postDataJSON();
+      await route.fulfill({ status: 200 });
+    });
+
+    await page.goto('/register');
+    await page.getByLabel('Name').fill('Jane Doe');
+    await page.getByLabel('Email').fill(USERNAME);
+    await page.getByLabel('Age').fill('30');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('combobox', { name: 'Select an option' }).click();
+    await page.getByRole('option', { name: 'FEMALE' }).click();
+    await page.getByRole('button', { name: 'Create an account' }).click();
+
+    await expect(page).toHaveURL(/\/customers$/);
+    expect(sent).toMatchObject({ name: 'Jane Doe', email: USERNAME, age: 30, gender: 'FEMALE' });
+  });
+});</code></pre>
+<figure class="code"><figcaption>Terminal (real output from my run)</figcaption>
+<pre><code class="language-bash">  ✓  1 [chromium] › e2e/register.spec.ts:4:3 › Register › creates an account and lands on /customers (1.3s)
+
+  1 passed (4.8s)</code></pre></figure>
+    <p>Want the nicer locator, <code>getByLabel('Gender')</code>? Then fix the app, not the test: give the select a proper accessible name (PrimeNG's Select has an <code>ariaLabelledBy</code> input, so pointing it at an <code>id</code> on the label should do it), and the test reads better <em>and</em> screen-reader users hear "Gender". When a role-based locator is awkward, that's often an accessibility bug talking.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Karma and Jasmine are out; <code>@angular/build:unit-test</code> runs Vitest in jsdom. 47 tests, about 4 seconds warm.</li>
+  <li>Zoneless tests: <code>await fixture.whenStable()</code> after every change, call signals to assert them, <code>setInput</code> for signal inputs.</li>
+  <li><code>provideHttpClient()</code> then <code>provideHttpClientTesting()</code>; <code>expectOne</code>, <code>flush</code>, <code>verify</code>. It's Angular's MSW: fake the last hop, keep the rest real.</li>
+  <li>Interceptors are tested through a real HttpClient; guards inside <code>TestBed.runInInjectionContext</code>.</li>
+  <li>Use a <code>Subject</code> to freeze a request mid-flight and test loading states. Use a CDK harness to keep DOM details out of your tests.</li>
+  <li>Playwright with an auto fixture of <code>page.route()</code> mocks, role and label locators, <code>E2E_BASE_URL</code> and <code>E2E_REAL_BACKEND</code> to aim the same specs at different targets.</li>
+</ul>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

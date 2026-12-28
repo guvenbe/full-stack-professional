@@ -5,15 +5,18 @@ import com.amigoscode.TestConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
-import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
-import org.springframework.context.ApplicationContext;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.context.annotation.Import;
+
+import org.springframework.boot.jpa.test.autoconfigure.TestEntityManager;
 
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @DataJpaTest
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
@@ -24,12 +27,11 @@ class CustomerRepositoryTest extends AbstractTestcontainers {
     private CustomerRepository underTest;
 
     @Autowired
-    private ApplicationContext applicationContext;
+    private TestEntityManager entityManager;
 
     @BeforeEach
     void setUp() {
         underTest.deleteAll();
-        System.out.println(applicationContext.getBeanDefinitionCount());
     }
 
     @Test
@@ -132,5 +134,30 @@ class CustomerRepositoryTest extends AbstractTestcontainers {
                 .hasValueSatisfying(
                         c -> assertThat(c.getProfileImageId()).isEqualTo("2222")
                 );
+    }
+
+    @Test
+    void jpaVersionAttributeDetectsConcurrentUpdates() {
+        // Given a customer that two "users" loaded at version 0
+        Customer saved = underTest.saveAndFlush(new Customer(
+                FAKER.name().fullName(), "v-" + UUID.randomUUID() + "@amigoscode.com",
+                "password", 30, Gender.FEMALE));
+        assertThat(saved.getVersion()).isZero();
+        entityManager.clear();
+
+        Customer userA = underTest.findById(saved.getId()).orElseThrow();
+        entityManager.clear();
+        Customer userB = underTest.findById(saved.getId()).orElseThrow();
+        entityManager.clear();
+
+        // When user A saves first, Hibernate bumps the version to 1
+        userA.setName("Changed by A");
+        underTest.saveAndFlush(userA);
+        entityManager.clear();
+
+        // Then user B's stale copy (version 0) is rejected
+        userB.setName("Changed by B");
+        assertThatThrownBy(() -> underTest.saveAndFlush(userB))
+                .isInstanceOf(OptimisticLockingFailureException.class);
     }
 }

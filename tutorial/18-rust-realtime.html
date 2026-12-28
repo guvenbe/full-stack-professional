@@ -1,0 +1,2240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 18: Rust: a real-time event gateway · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Build a Rust real-time event pipeline: an actix-web gateway that consumes customer.events from Kafka with rdkafka and fans them out to browsers over WebSocket and SSE, pushes batches over a tonic gRPC bidi stream with acks, reconnect and replay to an analytics service (actor, sliding windows, HyperLogLog, axum SSE), and a Dioxus WASM dashboard. Covers async Rust theory (futures, Pin, select! cancel safety, JoinSet, CancellationToken, async closures), anyhow vs thiserror, backpressure, testing with proptest and testcontainers, and real load numbers.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 18</p>
+    <h1>Rust: a real-time event gateway</h1>
+    <p class="lede">We bolt a Rust pipeline onto the customer event stream: a gateway that takes every Kafka event and pushes it to thousands of browsers and, over gRPC, to an analytics service that feeds a live WebAssembly dashboard. You'll learn async Rust properly along the way, and we'll prove the speed claims with real numbers instead of adjectives.</p>
+    <div class="meta"><span>~2.5 h</span><span>Rust 1.100.1</span><span>edition 2024</span><span>Tokio</span><span>actix-web</span><span>tonic</span><span>rdkafka</span><span>Dioxus 0.7</span><span>anyhow</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Kafka feeds the Rust event-gateway. The gateway fans each event out to browsers over WebSocket and SSE, and streams batches over gRPC to event-analytics, which sends acks back. Analytics pushes live stats over SSE to a Dioxus WebAssembly dashboard.">
+      <defs>
+        <marker id="r18h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="r18h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="10" y="120" width="110" height="90" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="170" y="20" width="160" height="100" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="380" y="20" width="130" height="100" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="170" y="210" width="160" height="100" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="380" y="210" width="130" height="100" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M120 150C150 150 140 80 166 80" marker-end="url(#r18h1)"/>
+        <path d="M330 70H376" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#r18h2)"/>
+        <path d="M235 120V206" stroke="#ff7a1a" stroke-width="2.6" stroke-dasharray="6 4" marker-end="url(#r18h2)"/>
+        <path d="M268 208V124" marker-end="url(#r18h1)"/>
+        <path d="M330 260H376" marker-end="url(#r18h1)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="65" y="160">Kafka</text><text x="65" y="182" font-size="12" font-weight="400" font-family="Inter,sans-serif">customer.events</text>
+        <text x="250" y="60">event-gateway</text><text x="250" y="82" font-size="12" font-weight="400" font-family="Inter,sans-serif">actix-web + Tokio</text>
+        <text x="445" y="60">Browsers</text><text x="445" y="82" font-size="12" font-weight="400" font-family="Inter,sans-serif">thousands of tabs</text>
+        <text x="250" y="250">event-analytics</text><text x="250" y="272" font-size="12" font-weight="400" font-family="Inter,sans-serif">tonic + axum, an actor</text>
+        <text x="445" y="250">Dashboard</text><text x="445" y="272" font-size="12" font-weight="400" font-family="Inter,sans-serif">Dioxus, WASM</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+        <text x="353" y="60" text-anchor="middle">WS/SSE</text>
+        <text x="228" y="170" text-anchor="end">batches</text>
+        <text x="276" y="170">acks</text>
+        <text x="353" y="250" text-anchor="middle">SSE</text>
+        <text x="260" y="326" text-anchor="middle">one event in, many copies out, nobody waits for the slowest tab</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">A second pair of ears on customer.events, in Rust</h2>
+<p>Back in <a href="07-kafka-outbox.html">Chapter 7</a> the backend started publishing every customer change to the <code>customer.events</code> topic through the transactional outbox. Since then two Java services have been listening: <code>notification-service</code> sends emails, and <code>assistant-service</code> indexes activity for semantic search. Each one sits in its <em>own</em> consumer group, so each one gets <em>every</em> event. That's Kafka's pub/sub fan-out, and the nice thing about it is the producer has no idea who's listening.</p>
+<p>Now product wants something new: a live view. Open the admin page and watch sign-ups, updates and deletions appear the moment they happen, plus a dashboard with counters, sliding windows ("how many sign-ups in the last 5 minutes?") and an estimate of unique customers. Thousands of browser tabs open at once, all getting the same stream, and nobody should see a stutter when traffic spikes.</p>
+<p>That's a classic <strong>real-time gateway</strong>: one fat pipe in, many thin pipes out. It's long-lived connections, lots of tiny messages, and the latency budget is measured in milliseconds. We'll write it in Rust, as a third consumer group called <code>event-gateway</code>. The Spring backend won't change a single line.</p>
+
+<h3>Why Rust for this piece</h3>
+<ul>
+  <li><strong>Predictable latency.</strong> Rust has no garbage collector. Memory is freed the moment its owner goes out of scope, so there's no stop-the-world pause at the worst possible moment. Modern JVM collectors (ZGC, Shenandoah) are impressively good, so this isn't "Java is slow"; it's "Rust's tail latency has one fewer moving part".</li>
+  <li><strong>Small and frugal.</strong> After pushing 6.7 million events through it, the gateway process was using about 37 MB of RAM. Ten thousand idle WebSocket connections cost little more than their buffers.</li>
+  <li><strong>Memory safety without a runtime.</strong> No null pointer exceptions, no use-after-free, no data races in safe code. We even forbid <code>unsafe</code> workspace-wide.</li>
+  <li><strong>Fearless concurrency.</strong> The compiler checks which values can be shared between threads (<code>Send</code>/<code>Sync</code>). Share something you shouldn't and it won't compile. For a program whose whole job is concurrency, that's a big deal.</li>
+</ul>
+
+<div class="callout human">
+  <p class="t">When I wouldn't pick Rust</p>
+  <p>Honestly? For most CRUD services, Spring Boot is the better call: a bigger ecosystem, faster onboarding, and the JVM is plenty fast for "read a row, return JSON". Rust costs you compile times (a clean build of this workspace takes about a minute), a steeper learning curve (the borrow checker <em>will</em> argue with you for the first few weeks) and a smaller hiring pool. I reach for it when a component is long-lived, latency sensitive, high fan-out or resource constrained. A gateway ticks all four. The customer API ticks none.</p>
+</div>
+
+<p>Here's what we're building, all of it in <code>rust/</code> at the repo root as a Cargo workspace:</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Crate</th><th>Kind</th><th>Job</th></tr></thead>
+  <tbody>
+    <tr><td><code>events-proto</code></td><td>lib</td><td>The protobuf contract between gateway and analytics, plus generated tonic stubs</td></tr>
+    <tr><td><code>event-core</code></td><td>lib</td><td>The <code>CustomerEvent</code> type, errors, JWT validation, config, telemetry. Compiles to WASM too, so the dashboard shares the types</td></tr>
+    <tr><td><code>event-gateway</code></td><td>lib + bin</td><td>Kafka in; WebSocket, SSE and gRPC out. Port 8083</td></tr>
+    <tr><td><code>event-analytics</code></td><td>lib + bin</td><td>gRPC ingest, sliding windows, HyperLogLog, JSON + SSE API. gRPC 50051, HTTP 8084</td></tr>
+    <tr><td><code>analytics-dashboard</code></td><td>bin (WASM)</td><td>The live Dioxus dashboard. Dev server on 8085</td></tr>
+    <tr><td><code>loadgen</code></td><td>lib + bin</td><td>Fires N events per second at Kafka or gRPC and measures latency honestly</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="architecture">The architecture, one box at a time</h2>
+<p>Before any code, let's walk the whole road an event travels. Keep this picture open in another tab, because every section below zooms into one of its boxes.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 520" role="img" aria-label="Kafka topic customer.events is consumed by three consumer groups: notification-service, assistant-service and event-gateway. Inside event-gateway, an rdkafka consumer hands each event to the Hub, which writes a pre-serialized frame into a broadcast ring of 4096 frames read by WebSocket and SSE sessions, and sends the event into a bounded mpsc queue of 8192 read by the gRPC pusher. Poison pills go to a dead-letter topic. The pusher batches events and streams them over a tonic bidi stream to event-analytics, which acks each batch. In analytics, the ingest service sends batches to an actor that owns sliding windows, a HyperLogLog and the latest events; every second the actor publishes a snapshot into a watch channel read by axum handlers serving JSON and SSE to the Dioxus dashboard.">
+  <defs>
+    <marker id="r18a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="r18a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- left column: Kafka and siblings -->
+  <rect class="box" x="20" y="30" width="160" height="40" rx="8"/>
+  <text class="lbl" x="100" y="55" text-anchor="middle">notification-service</text>
+  <rect class="box" x="20" y="90" width="160" height="40" rx="8"/>
+  <text class="lbl" x="100" y="115" text-anchor="middle">assistant-service</text>
+  <rect class="box hl" x="20" y="170" width="160" height="80" rx="10"/>
+  <text class="ttl" x="100" y="200" text-anchor="middle">Kafka</text>
+  <text class="sm" x="100" y="220" text-anchor="middle">customer.events</text>
+  <text class="sm" x="100" y="236" text-anchor="middle">3 partitions, key = customerId</text>
+  <path class="ln dash" d="M60 170V134" marker-end="url(#r18a1)"/>
+  <path class="ln dash" d="M140 170V74" marker-end="url(#r18a1)"/>
+  <text class="sm" x="100" y="152" text-anchor="middle">own groups</text>
+  <!-- gateway container -->
+  <rect class="box sky" x="210" y="20" width="630" height="250" rx="12"/>
+  <text class="ttl" x="226" y="44">event-gateway :8083 (actix-web + Tokio)</text>
+  <rect class="box" x="230" y="80" width="140" height="56" rx="8"/>
+  <text class="lbl" x="300" y="104" text-anchor="middle">rdkafka consumer</text>
+  <text class="sm" x="300" y="122" text-anchor="middle">group event-gateway</text>
+  <rect class="box hl" x="405" y="80" width="115" height="56" rx="8"/>
+  <text class="lbl acc" x="462" y="104" text-anchor="middle">Hub</text>
+  <text class="sm" x="462" y="122" text-anchor="middle">publish()</text>
+  <rect class="box" x="555" y="55" width="135" height="50" rx="8"/>
+  <text class="lbl" x="622" y="76" text-anchor="middle">broadcast ring</text>
+  <text class="sm" x="622" y="93" text-anchor="middle">4096 frames, lossy</text>
+  <rect class="box" x="710" y="55" width="115" height="50" rx="8"/>
+  <text class="lbl" x="767" y="76" text-anchor="middle">WS / SSE</text>
+  <text class="sm" x="767" y="93" text-anchor="middle">to browsers</text>
+  <rect class="box" x="555" y="150" width="135" height="50" rx="8"/>
+  <text class="lbl" x="622" y="171" text-anchor="middle">bounded mpsc</text>
+  <text class="sm" x="622" y="188" text-anchor="middle">8192 events, lossless</text>
+  <rect class="box hl" x="710" y="150" width="115" height="50" rx="8"/>
+  <text class="lbl" x="767" y="171" text-anchor="middle">gRPC pusher</text>
+  <text class="sm" x="767" y="188" text-anchor="middle">500 ev / 25 ms</text>
+  <rect class="box" x="230" y="190" width="140" height="50" rx="8"/>
+  <text class="lbl" x="300" y="211" text-anchor="middle">DLT producer</text>
+  <text class="sm" x="300" y="228" text-anchor="middle">*.gateway.DLT</text>
+  <text class="sm" x="462" y="160" text-anchor="middle">offset stored</text>
+  <text class="sm" x="462" y="175" text-anchor="middle">after hand-off</text>
+  <text class="sm" x="767" y="222" text-anchor="middle">inflight ≤ 32 batches</text>
+  <text class="sm" x="767" y="238" text-anchor="middle">backoff + jitter, replay</text>
+  <path class="ln" d="M180 210C205 210 205 108 226 108" marker-end="url(#r18a1)"/>
+  <path class="ln" d="M370 108H401" marker-end="url(#r18a1)"/>
+  <path class="ln acc" d="M520 98L551 82" marker-end="url(#r18a2)"/>
+  <path class="ln acc" d="M520 120L551 168" marker-end="url(#r18a2)"/>
+  <path class="ln" d="M690 80H706" marker-end="url(#r18a1)"/>
+  <path class="ln" d="M690 175H706" marker-end="url(#r18a1)"/>
+  <path class="ln dash" d="M300 136V186" marker-end="url(#r18a1)"/>
+  <text class="sm" x="306" y="166">poison pill</text>
+  <!-- grpc -->
+  <path class="ln acc" d="M752 200V336" marker-end="url(#r18a2)"/>
+  <path class="ln" d="M790 336V204" marker-end="url(#r18a1)"/>
+  <text class="sm" x="746" y="292" text-anchor="end">EventBatch</text>
+  <text class="sm" x="796" y="292">Ack</text>
+  <text class="lbl acc" x="560" y="296" text-anchor="middle">tonic bidi stream (HTTP/2)</text>
+  <!-- analytics container -->
+  <rect class="box sky" x="210" y="310" width="630" height="190" rx="12"/>
+  <text class="ttl" x="226" y="334">event-analytics: gRPC :50051 (tonic) + HTTP :8084 (axum)</text>
+  <rect class="box" x="705" y="340" width="120" height="56" rx="8"/>
+  <text class="lbl" x="765" y="364" text-anchor="middle">IngestService</text>
+  <text class="sm" x="765" y="382" text-anchor="middle">try_stream!</text>
+  <rect class="box hl" x="480" y="350" width="190" height="135" rx="8"/>
+  <text class="lbl acc" x="575" y="372" text-anchor="middle">actor task</text>
+  <text class="sm" x="575" y="392" text-anchor="middle">SlidingWindow 900 × 1 s</text>
+  <text class="sm" x="575" y="410" text-anchor="middle">SlidingWindow 30 × 1 min</text>
+  <text class="sm" x="575" y="428" text-anchor="middle">HyperLogLog++ (16 KiB)</text>
+  <text class="sm" x="575" y="446" text-anchor="middle">latest 20 events</text>
+  <text class="sm" x="575" y="472" text-anchor="middle">mailbox: mpsc(1024)</text>
+  <rect class="box" x="240" y="350" width="200" height="50" rx="8"/>
+  <text class="lbl" x="340" y="371" text-anchor="middle">watch channel</text>
+  <text class="sm" x="340" y="388" text-anchor="middle">latest Arc&lt;StatsSnapshot&gt;</text>
+  <rect class="box" x="240" y="425" width="200" height="56" rx="8"/>
+  <text class="lbl" x="340" y="447" text-anchor="middle">axum handlers</text>
+  <text class="sm" x="340" y="465" text-anchor="middle">/api/stats, /api/stats/stream</text>
+  <path class="ln" d="M705 375H674" marker-end="url(#r18a1)"/>
+  <text class="sm" x="690" y="410" text-anchor="middle">ingest</text>
+  <path class="ln" d="M480 375H444" marker-end="url(#r18a1)"/>
+  <text class="sm" x="462" y="345" text-anchor="middle">every 1 s</text>
+  <path class="ln" d="M340 400V421" marker-end="url(#r18a1)"/>
+  <!-- dashboard -->
+  <rect class="box hl" x="20" y="410" width="160" height="80" rx="10"/>
+  <text class="ttl" x="100" y="440" text-anchor="middle">Dashboard</text>
+  <text class="sm" x="100" y="460" text-anchor="middle">Dioxus → WASM</text>
+  <text class="sm" x="100" y="476" text-anchor="middle">dx serve :8085</text>
+  <path class="ln acc" d="M240 453H184" marker-end="url(#r18a2)"/>
+  <text class="sm" x="212" y="445" text-anchor="middle">SSE</text>
+</svg>
+<figcaption>Three consumer groups read the same topic independently. Inside the gateway, the Hub splits each event into a lossy lane (browsers) and a lossless lane (analytics). Analytics funnels every write through one actor and publishes read-only snapshots.</figcaption>
+</figure>
+
+<p>The two ideas worth burning into memory right now:</p>
+<ol>
+  <li><strong>Two lanes, two promises.</strong> Browsers get a <em>live</em> feed: if a tab can't keep up, it skips ahead and is told so. Analytics gets a <em>complete</em> feed: every event, acknowledged, replayed after a disconnect. Different consumers deserve different delivery semantics, and the code says so explicitly.</li>
+  <li><strong>Backpressure flows backwards.</strong> If analytics slows down, the lossless lane fills up, and the gateway stops reading Kafka instead of hoarding events in RAM. The backlog stays where it's safe: on the broker's disk.</li>
+</ol>
+
+<div class="callout theory">
+  <p class="t">Theory: push vs pull, and why we switch protocols</p>
+  <p>Kafka is <strong>pull</strong>-based: consumers ask for records when they're ready, which is a built-in form of flow control. Browsers can't pull from Kafka (and shouldn't: no auth, no TCP from a tab), so the gateway converts pull into <strong>push</strong> over WebSocket or Server-Sent Events. Between our two Rust services we use gRPC streaming: one long-lived HTTP/2 stream, protobuf frames, and flow control at the HTTP/2 layer. The public contract on Kafka stays JSON, owned by the Spring backend; protobuf is our private, internal format.</p>
+</div>
+
+<h2 id="async">Async Rust in plain words</h2>
+<p>Everything in this chapter is async, so let's get the mental model right first. If you've done Java's <code>CompletableFuture</code> or JavaScript promises, some of this will feel familiar, and one part will feel very different. That part is the important one.</p>
+
+<h3>A future is a lazy state machine</h3>
+<p>An <code>async fn</code> doesn't run when you call it. It returns a <strong>future</strong>: a value that describes the work, frozen at the start line. Nothing happens until something <em>polls</em> it. Compare JavaScript, where calling an async function starts it immediately. In Rust, this does nothing at all:</p>
+<figure class="code"><figcaption>Lazy futures (illustration)</figcaption>
+<pre><code class="language-rust">let fut = hub.publish(event); // nothing sent yet: just a value
+// ... no .await, no spawn =&gt; the event is never published
+fut.await?;                   // NOW it runs, up to the first point where it would block</code></pre></figure>
+<p>Under the hood the compiler turns each <code>async fn</code> into an enum: one variant per <code>.await</code> point, holding the local variables that are alive at that point. Polling it runs code until the next <code>.await</code> that isn't ready yet, then returns <code>Poll::Pending</code> and registers a <em>waker</em> ("call me when the socket is readable"). When the waker fires, the future is polled again and resumes from that variant. No thread is blocked while it waits. That's why a single core can juggle ten thousand WebSocket sessions: each one is just a small state machine sitting in memory until its socket has something to say.</p>
+
+<h3>Executors: who does the polling</h3>
+<p>Rust ships no runtime. You pick one, and almost everyone picks <strong>Tokio</strong>. <code>#[tokio::main]</code> starts a <em>multi-thread</em> runtime: one worker thread per core, each with a queue of tasks, and idle workers <em>steal</em> tasks from busy ones. <code>tokio::spawn(fut)</code> hands a future to the runtime as an independent task, like starting a very cheap thread.</p>
+<p>In the gateway two runtime models live side by side, which is a good lesson in itself:</p>
+<ul>
+  <li>The Kafka consumer and the gRPC pusher run on Tokio's multi-thread runtime, started by <code>#[tokio::main]</code>.</li>
+  <li>actix-web starts N worker threads, each running its own <em>single-threaded</em> Tokio runtime. A WebSocket session spawned with <code>actix_web::rt::spawn</code> stays on the worker that accepted it. Because it never moves between threads, it doesn't even need to be <code>Send</code>.</li>
+</ul>
+
+<h3>Send and 'static: the two bounds you'll meet daily</h3>
+<p><code>tokio::spawn</code> requires the future to be <code>Send + 'static</code>. <strong><code>Send</code></strong> because the work-stealing scheduler may move it to another thread between polls, so everything it holds across an <code>.await</code> must be safe to move (an <code>Rc</code> or a <code>std::sync::MutexGuard</code> held across an <code>.await</code> will make it non-<code>Send</code>, and the compiler will tell you, at length). <strong><code>'static</code></strong> because the task may outlive the function that spawned it, so it can't borrow local variables: it must own its data. That's why you'll see <code>Arc</code> everywhere and things like <code>hub.clone()</code> before a spawn. Cloning a <code>Hub</code> is one atomic increment, not a copy.</p>
+
+<h3>Pin, just enough</h3>
+<p>Here's the weird part. Because a future stores its locals inside itself, it can hold a reference to <em>its own field</em> (a buffer and a slice into that buffer, say). If you moved that future in memory after it started, the reference would point at the old location. <strong><code>Pin</code></strong> is the promise "this value won't move any more". You mostly meet it in two places in our code:</p>
+<ul>
+  <li><code>std::pin::pin!(fut)</code> pins a future on the stack so you can poll it repeatedly by reference, for example <code>&amp;mut stop</code> inside a <code>select!</code> loop in <code>loadgen/src/ws_probe.rs</code>, and the backpressure test in <code>hub.rs</code>.</li>
+  <li><code>Pin&lt;Box&lt;dyn Stream&lt;...&gt; + Send&gt;&gt;</code> as the gRPC response type, because the stream that <code>try_stream!</code> generates has a type nobody can write down. Boxing it erases the type; pinning it in the box satisfies the "never moves" rule.</li>
+</ul>
+<p>If the compiler says something "cannot be unpinned", the fix is nearly always one of those two.</p>
+
+<h3>select! and cancellation safety</h3>
+<p><code>tokio::select!</code> waits on several futures at once and runs the branch of whichever finishes first. And then it <strong>drops all the others</strong>. In Rust, dropping a future <em>is</em> cancelling it: it simply never gets polled again. That's elegant (no cancellation tokens threaded through every API) and it's also the single most common async bug. A branch is <strong>cancel-safe</strong> if dropping it half-way loses nothing. A <code>recv()</code> on a channel is cancel-safe: the message waits in the channel, not inside the future. Reading into a local buffer with <code>read_exact</code> is not: half the bytes would vanish with the dropped future.</p>
+<p>Here's every <code>select!</code> branch in the gateway and analytics, sorted by that question:</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Branch future</th><th>Where</th><th>Cancel-safe?</th></tr></thead>
+  <tbody>
+    <tr><td><code>consumer.recv()</code> (rdkafka)</td><td><code>kafka.rs</code></td><td>Yes: the record stays in librdkafka's queue</td></tr>
+    <tr><td><code>frames.recv()</code> (broadcast), <code>rx.recv()</code> (mpsc)</td><td><code>ws.rs</code>, <code>sse.rs</code>, <code>pusher.rs</code>, <code>actor.rs</code></td><td>Yes: documented cancel-safe</td></tr>
+    <tr><td><code>msgs.recv()</code> (actix-ws), <code>acks.message()</code> (tonic)</td><td><code>ws.rs</code>, <code>pusher.rs</code></td><td>Yes: state lives in the stream</td></tr>
+    <tr><td><code>interval.tick()</code>, <code>cancel.cancelled()</code></td><td>everywhere</td><td>Yes</td></tr>
+    <tr><td><code>hub.publish(event)</code></td><td><code>kafka.rs</code>, raced against shutdown</td><td><strong>No</strong>, on purpose: if shutdown wins, the event may be dropped mid-send. We make it safe one level up: the Kafka offset isn't stored, so the broker redelivers it on the next start</td></tr>
+    <tr><td><code>attempt.retry(backoff)</code> (backon)</td><td><code>pusher.rs</code></td><td>Dropping it abandons a connection attempt, which only happens at shutdown. Harmless</td></tr>
+  </tbody>
+</table></div>
+<p>Note what's <em>not</em> in that table: the code inside a branch's body. Once a branch has won, its body (say, <code>session.text(frame).await</code>) runs to completion; only the losing <em>futures</em> get dropped.</p>
+
+<div class="callout tip">
+  <p class="t"><code>biased;</code> and starvation</p>
+  <p>By default <code>select!</code> polls branches in random order, for fairness. Writing <code>biased;</code> makes it go top to bottom, which is cheaper and predictable, but now order matters. In the analytics actor the tick branch comes <em>before</em> the command branch. Put it after, and a constant stream of ingest commands would always win, the tick would never run, and the dashboard would freeze precisely when traffic peaks. The cancel branch always goes first, so shutdown is never stuck behind work.</p>
+</div>
+
+<h3>JoinSet supervision and CancellationToken shutdown</h3>
+<p>A service is a handful of long-running tasks: Kafka consumer, pusher, HTTP server. If one dies, you don't want a zombie that looks healthy. <code>tokio::task::JoinSet</code> owns a group of tasks; <code>join_next()</code> hands back each result as it finishes. Our <code>RunningGateway::wait()</code> says: the first task that fails cancels everything else. It's a lightweight form of <em>structured concurrency</em>: no task outlives its parent.</p>
+<p>Cancelling is done with <code>tokio_util::sync::CancellationToken</code>: one token, cloned into every task, each <code>select!</code> loop has a <code>cancel.cancelled()</code> branch. Ctrl-C or SIGTERM (what <code>docker stop</code> sends) calls <code>cancel.cancel()</code>, and every loop winds down its own way: the Kafka loop does a final synchronous commit, the pusher drains its queue and waits (bounded) for the last acks, WebSocket sessions send a polite <code>Close(1001 Going Away)</code>.</p>
+
+<h3>Async closures and async fn in traits</h3>
+<p>Two features that used to need crates and boxing are plain Rust now:</p>
+<ul>
+  <li><strong>Async closures</strong> (<code>async || { ... }</code>, stable since Rust 1.85) with the <code>AsyncFnMut</code> bound. Our test helper <code>eventually(timeout, async || stats.total() == 30)</code> uses them, and so does the dashboard's <code>stream_stats(url, async |snap| { ... })</code>. The win over the old <code>FnMut() -&gt; Fut</code> trick: the returned future may borrow from what the closure captured.</li>
+  <li><strong>async fn in traits</strong> and its explicit cousin, return-position <code>impl Trait</code> in traits (RPITIT), stable since 1.75. The load generator's <code>Target</code> trait uses it, with no <code>#[async_trait]</code> and no per-call <code>Box</code>. You'll still see <code>#[tonic::async_trait]</code> on gRPC services, because tonic's service traits need to be object safe.</li>
+</ul>
+
+<div class="callout theory">
+  <p class="t">Edition 2024 notes</p>
+  <p>The workspace uses <code>edition = "2024"</code> (resolver 3) on Rust 1.100.1. Three edition changes touched our code: <strong>let chains</strong> (<code>if let Some(x) = a &amp;&amp; let Some(y) = b</code>) are allowed and we use them in the token extractor and the dashboard; <strong>returned <code>impl Trait</code> captures every lifetime in scope</strong> by default, which bit us once (see the gotcha in the loadgen section, fixed with <code>+ use&lt;S&gt;</code>); and <strong><code>std::env::set_var</code> became <code>unsafe</code></strong>, which collided with our workspace-wide <code>unsafe_code = "forbid"</code> in a build script.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">In the Kafka loop, <code>hub.publish(event)</code> is raced against <code>cancel.cancelled()</code> in a <code>select!</code>, and shutdown wins while publish is waiting on a full queue. What happens to that event?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It's lost forever: the dropped future took it with it.</button>
+    <button data-k="b" type="button">The future is dropped, but the offset was never stored, so Kafka redelivers the event on the next start.</button>
+    <button data-k="c" type="button"><code>select!</code> waits for <code>publish</code> to finish before it exits, so nothing is lost.</button>
+  </div>
+  <p class="explain">The publish future <em>is</em> dropped (that's how <code>select!</code> works), and the event inside it is gone from memory. But <code>store_offset_from_message</code> only runs after a successful hand-off, so the committed offset still points before this record. The next consumer in the group reads it again. The safety lives one level up, in the offset protocol, not in the future.</p>
+</div>
+
+<h2 id="crates">The crate tour: why this one and not that one</h2>
+<p>The Rust ecosystem often has two or three solid options for everything, and the "best" one depends on your constraints. Here's what we picked and why. Versions are what's pinned in <code>rust/Cargo.lock</code>.</p>
+
+<h3>actix-web vs axum: we used both, on purpose</h3>
+<p><strong>actix-web 4.23</strong> runs the gateway. It's one of the fastest Rust web frameworks, it's mature, and <code>actix-ws</code> gives first-class WebSockets without dragging in the old actor framework. Its model is N worker threads, each with a single-threaded runtime, which suits connection-heavy workloads: a session lives on one thread and never pays for cross-thread synchronisation.</p>
+<p><strong>axum 0.8.9</strong> runs the analytics HTTP API. It comes from the Tokio team and sits on <code>hyper</code> + <code>tower</code>, the exact same stack as tonic. That means our gRPC server and HTTP server share one runtime, one middleware ecosystem (<code>tower-http</code> CORS) and one mental model.</p>
+<p>Put the handlers next to each other and you'll notice they're nearly identical: extractors in (<code>web::Data&lt;AppState&gt;</code> vs <code>State&lt;HttpState&gt;</code>), something that implements <code>Responder</code>/<code>IntoResponse</code> out. The lesson: the framework matters less than people argue about online. The <em>runtime model</em> (who owns which thread) matters more.</p>
+
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Need</th><th>We used</th><th>Alternatives, and why not</th></tr></thead>
+  <tbody>
+    <tr><td>Kafka</td><td><strong>rdkafka 0.40</strong> (librdkafka, built with cmake)</td><td><code>rskafka</code> is pure Rust and async-native but deliberately minimal (you manage partitions and offsets yourself, no consumer groups at the time of writing). <code>kafka-rust</code> is older and synchronous. rdkafka wraps the same C engine as Python's and Go's confluent clients: consumer groups, cooperative rebalancing, idempotent producer. The price is a C build and FFI</td></tr>
+    <tr><td>gRPC</td><td><strong>tonic 0.14 + prost</strong></td><td>The de facto stack. Since 0.14, prost codegen and codec live in <code>tonic-prost</code> / <code>tonic-prost-build</code>, so tonic itself is codec-agnostic</td></tr>
+    <tr><td>WASM UI</td><td><strong>Dioxus 0.7.10</strong></td><td><strong>Yew</strong>: the oldest, React-like with a virtual DOM, slower moving. <strong>Leptos</strong>: fine-grained signals, superb SSR and hydration, very fast. <strong>Dioxus</strong>: React-like <code>rsx!</code> plus signals, the widest platform story (web, desktop, mobile) and the <code>dx</code> CLI with hot reload. For a React developer it's the gentlest landing</td></tr>
+    <tr><td>Retries</td><td><strong>backon 1.7</strong></td><td>Builder API, jitter, a <code>notify</code> hook for logging, and it works on a plain closure returning a future</td></tr>
+    <tr><td>JWT</td><td><strong>jsonwebtoken 12</strong> (<code>rust_crypto</code>)</td><td>The standard; since v10 you choose a crypto backend explicitly</td></tr>
+    <tr><td>Config</td><td><strong>figment 0.10</strong></td><td>Layered: typed defaults, then env vars. Testable with <code>figment::Jail</code>. <code>config-rs</code> works too</td></tr>
+    <tr><td>Logs, traces</td><td><strong>tracing</strong> + OpenTelemetry OTLP</td><td>Structured, span-aware; same trace pipeline as <a href="16-observability.html">Chapter 16</a></td></tr>
+    <tr><td>Metrics</td><td><strong>metrics</strong> + Prometheus exporter</td><td>A facade, like <code>tracing</code> but for numbers. <code>prometheus</code> crate is the lower-level alternative</td></tr>
+    <tr><td>Latency stats</td><td><strong>hdrhistogram</strong></td><td>Honest percentiles with bounded memory, the same algorithm as the JVM's HdrHistogram</td></tr>
+    <tr><td>Benchmarks</td><td><strong>criterion 0.8</strong></td><td>Statistics, warm-up, regression detection. <code>divan</code> is a newer, lighter option</td></tr>
+    <tr><td>Property tests</td><td><strong>proptest 1.12</strong></td><td>Shrinks failures to a minimal case. <code>quickcheck</code> is simpler, shrinks less well</td></tr>
+    <tr><td>Real broker in tests</td><td><strong>testcontainers 0.29</strong></td><td>The Rust port of what you used in <a href="04-backend-testing.html">Chapter 4</a></td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="errors">Errors: anyhow in binaries, thiserror in libraries</h2>
+<p>Rust has no exceptions. A function that can fail returns <code>Result&lt;T, E&gt;</code>, and the <code>?</code> operator means "if this is an error, convert it and return it now". The interesting question is what <code>E</code> should be. The community answer, and ours:</p>
+<ul>
+  <li><strong>Libraries</strong> return precise, matchable enums made with <code>thiserror</code>. A caller can <code>match</code> on <code>AuthError::Expired</code> and do something different from <code>AuthError::Invalid</code>.</li>
+  <li><strong>Binaries and top-level wiring</strong> return <code>anyhow::Result</code>. Nobody is going to <code>match</code> on "Kafka config was wrong"; a human is going to read it. What they need is <em>context</em>: what were we trying to do when it broke?</li>
+</ul>
+
+<figure class="code"><figcaption>rust/crates/event-core/src/error.rs (the library side)</figcaption>
+<pre><code class="language-rust">use thiserror::Error;
+
+/// Anything that can go wrong turning bytes into a [`crate::CustomerEvent`].
+#[derive(Debug, Error)]
+pub enum EventError {
+    /// The Kafka record had no value at all (a tombstone).
+    #[error("record has no payload (tombstone?)")]
+    EmptyPayload,
+
+    /// Not JSON, or JSON that doesn't match the contract (missing field, bad
+    /// uuid, bad timestamp...). We keep the serde error as the `source()`.
+    #[error("payload is not a valid CustomerEvent: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+
+    /// A protobuf message that can't be turned back into a domain event.
+    #[error("invalid protobuf event: {0}")]
+    InvalidProto(String),
+}</code></pre></figure>
+<p><code>#[error("...")]</code> writes <code>Display</code> for you; <code>#[from]</code> generates <code>From&lt;serde_json::Error&gt;</code>, which is what lets <code>serde_json::from_slice(payload)?</code> turn into an <code>EventError</code> automatically. Now the binary side:</p>
+
+<figure class="code"><figcaption>rust/crates/event-gateway/src/main.rs (the application side)</figcaption>
+<pre><code class="language-rust">#[tokio::main]
+async fn main() -&gt; anyhow::Result&lt;()&gt; {
+    let _telemetry =
+        event_core::telemetry::init("event-gateway").context("initializing telemetry")?;
+    let cfg: GatewayConfig = event_core::config::load().context("loading configuration")?;
+
+    let cancel = CancellationToken::new();
+    let running = event_gateway::start(cfg, cancel.clone()).await?;
+
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            event_core::shutdown::signal().await;
+            cancel.cancel();
+        }
+    });
+
+    running
+        .wait()
+        .await
+        .context("event-gateway stopped with an error")?;
+    tracing::info!("bye");
+    Ok(())
+}</code></pre></figure>
+<p><code>.context("...")</code> wraps whatever error came up in a new layer of explanation, and <code>anyhow</code> prints the whole chain. Set a weak secret and you get something like <code>JWT_SECRET is not usable: JWT secret must be at least 32 bytes for HS256, got 6</code>: our context, then the library's typed error underneath. Use <code>.with_context(|| format!(...))</code> when building the message costs something, so it's only built on failure.</p>
+
+<h3>Mapping errors to the wire</h3>
+<p>The boundary between "our error" and "what the client sees" is a <code>From</code> or trait impl, so <code>?</code> does the translation. For HTTP, actix asks the error itself for a response:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/error.rs</figcaption>
+<pre><code class="language-rust">#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("unauthorized: {0}")]
+    Unauthorized(#[from] AuthError),
+    #[error("server is at its connection limit, retry later")]
+    Overloaded,
+}
+
+impl ResponseError for ApiError {
+    fn status_code(&amp;self) -&gt; StatusCode {
+        match self {
+            ApiError::Unauthorized(_) =&gt; StatusCode::UNAUTHORIZED,
+            // 503 + Retry-After is the polite way to shed load: well-behaved
+            // clients back off instead of hammering us.
+            ApiError::Overloaded =&gt; StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn error_response(&amp;self) -&gt; HttpResponse {
+        let mut resp = HttpResponse::build(self.status_code());
+        match self {
+            ApiError::Unauthorized(_) =&gt; resp.insert_header(("WWW-Authenticate", "Bearer")),
+            ApiError::Overloaded =&gt; resp.insert_header(("Retry-After", "5")),
+        };
+        resp.json(serde_json::json!({ "error": self.to_string() }))
+    }
+}</code></pre></figure>
+<p>For gRPC, one <code>From</code> impl maps the analytics actor's "I'm shutting down" error to <code>UNAVAILABLE</code>, the status that tells a well-behaved client "retry, maybe elsewhere". That's exactly what the gateway's reconnect loop does with it:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/grpc.rs (excerpt)</figcaption>
+<pre><code class="language-rust">impl From&lt;ActorGone&gt; for Status {
+    fn from(_: ActorGone) -&gt; Self {
+        Status::unavailable("analytics is shutting down")
+    }
+}</code></pre></figure>
+<p>And one deliberate non-error: a malformed event inside a batch doesn't fail the stream. It's counted in <code>Ack.rejected</code>, and its 499 neighbours are applied. Failing the whole batch over one bad record would just cause an infinite replay loop.</p>
+
+<h2 id="contract">Build it, part 1: workspace, contract and shared types</h2>
+<p>We build in the order data flows through the types: toolchain, wire contract, the event type, auth. Then the gateway, then analytics, then the dashboard.</p>
+
+<ol class="steps">
+<li><h4>Pin the toolchain and set up the workspace</h4>
+<p>A <code>rust-toolchain.toml</code> next to the workspace makes <code>rustup</code> download and use exactly this compiler for every <code>cargo</code> command inside <code>rust/</code>, without touching your global default. CI reads the same file.</p>
+<figure class="code"><figcaption>rust/rust-toolchain.toml</figcaption>
+<pre><code class="language-toml">[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"</code></pre></figure>
+<p>The workspace pins every dependency version once; member crates write <code>tokio = { workspace = true }</code>. Trimmed to the interesting bits:</p>
+<figure class="code"><figcaption>rust/Cargo.toml (trimmed)</figcaption>
+<pre><code class="language-toml">[workspace]
+resolver = "3"
+members = [
+    "crates/events-proto",
+    "crates/event-core",
+    "crates/event-gateway",
+    "crates/event-analytics",
+    "crates/analytics-dashboard",
+    "crates/loadgen",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85" # async closures + edition 2024 landed in 1.85
+
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+actix-web = "4.23"
+actix-ws = "0.4.1"
+axum = "0.8.9"
+tonic = "0.14.10"
+rdkafka = { version = "0.40.0", features = ["cmake-build", "tokio"] }
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+# ... about 40 more
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Run <code>:LazyExtras</code> and enable <code>lang.rust</code> (rustaceanvim for rust-analyzer, crates.nvim for <code>Cargo.toml</code>) and <code>test.core</code> (neotest). Restart nvim once</li>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> and type <code>rust/Cargo.toml</code>: crates.nvim shows the newest available version as virtual text next to each dependency, and completion offers versions and feature names while you edit a version string</li>
+  <li><kbd>/</kbd><code>rdkafka</code> then <kbd>Enter</kbd> to jump to the Kafka line; <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> replaces the version string in one go</li>
+</ul></div>
+</li>
+
+<li><h4>Write the protobuf contract</h4>
+<p>Inside our pipeline we switch from JSON to protobuf: smaller on the wire, schema checked at compile time, and fast. The interesting line is the last one: one bidirectional stream.</p>
+<figure class="code"><figcaption>rust/crates/events-proto/proto/events.proto (comments trimmed)</figcaption>
+<pre><code class="language-protobuf">syntax = "proto3";
+
+package events.v1;
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_CUSTOMER_REGISTERED = 1;
+  EVENT_TYPE_CUSTOMER_UPDATED = 2;
+  EVENT_TYPE_CUSTOMER_DELETED = 3;
+}
+
+message CustomerEvent {
+  string event_id = 1;           // UUID as text
+  EventType type = 2;
+  int64 customer_id = 3;
+  optional string name = 4;      // proto3 `optional` -&gt; Option&lt;String&gt; in Rust
+  optional string email = 5;
+  int64 occurred_at_micros = 6;  // Unix epoch, microseconds (UTC)
+}
+
+message EventBatch {
+  uint64 batch_id = 1;
+  repeated CustomerEvent events = 2;
+}
+
+message Ack {
+  uint64 batch_id = 1;
+  uint32 accepted = 2;  // events applied to the aggregates
+  uint32 rejected = 3;  // events the server could not decode (bad uuid, ...)
+}
+
+service EventIngest {
+  // ONE long-lived HTTP/2 stream carries batches one way and acks the other,
+  // independently: no per-request overhead, several batches in flight.
+  rpc Stream(stream EventBatch) returns (stream Ack);
+}</code></pre></figure>
+<p>Why bidi instead of a unary <code>Ingest(batch) returns (Ack)</code>? With unary calls, each batch is its own request and you either wait for each response (slow) or juggle many concurrent requests. With one stream, batches flow out back to back and acks trickle back whenever they're ready. That's <em>pipelining</em>, and it's the reason the gRPC path sustains 200k events/s later on.</p>
+<p>A <code>build.rs</code> script generates the Rust code before the crate compiles:</p>
+<figure class="code"><figcaption>rust/crates/events-proto/build.rs</figcaption>
+<pre><code class="language-rust">fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    // prost needs a `protoc` binary. A system protoc can be broken or missing
+    // (Homebrew's was, on the machine this was written on: an abseil dylib
+    // mismatch), so unless PROTOC is set explicitly we use the binary vendored
+    // by `protoc-bin-vendored`. Same result on laptops, CI and Docker.
+    let protoc = match std::env::var_os("PROTOC") {
+        Some(path) =&gt; path.into(),
+        None =&gt; protoc_bin_vendored::protoc_bin_path()?,
+    };
+    let mut config = tonic_prost_build::Config::new();
+    config.protoc_executable(protoc);
+
+    println!("cargo:rerun-if-changed=proto/events.proto");
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .compile_with_config(config, &amp;["proto/events.proto"], &amp;["proto"])?;
+    Ok(())
+}</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: the Homebrew protoc that wasn't</p>
+  <p>The first build died inside <code>protoc</code> itself: <code>dyld: Library not loaded: libabsl_die_if_null...</code>, an abseil version mismatch in Homebrew's package. The fix is the vendored binary above, which also means CI and the Docker build need no protoc at all. The first attempt set <code>std::env::set_var("PROTOC", ...)</code> in <code>build.rs</code>, but in edition 2024 <code>set_var</code> is <code>unsafe</code> (other threads might be reading the environment), and our workspace forbids <code>unsafe</code>. Passing the path through <code>Config::protoc_executable</code> needs no global state at all.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Gotcha: tonic 0.14 moved the furniture</p>
+  <p>Codegen is <code>tonic-prost-build</code> now, not <code>tonic-build</code>, and the runtime codec <code>tonic-prost</code> must be a dependency of the proto crate, or the generated code doesn't compile. Most blog posts still show the old layout.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Open <code>events-proto/src/lib.rs</code>, put the cursor on <code>tonic::include_proto!</code> and run <code>:RustLsp expandMacro</code>: rustaceanvim shows the generated structs and the <code>EventIngest</code> trait in a split. That's how you find out what prost named things</li>
+  <li>In any file that uses it, <kbd>g</kbd><kbd>d</kbd> on <code>EventIngestClient</code> jumps straight into the generated code under <code>target/</code>; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+</ul></div>
+</li>
+
+<li><h4>The domain event: tolerant, typed serde</h4>
+<p>This struct has to read exactly what the Spring backend writes to Kafka. Two traps from <a href="07-kafka-outbox.html#contract">Chapter 7</a>: the outbox stores payloads as Postgres <code>JSONB</code>, which <em>re-orders keys</em>, and the backend may add event types in the future.</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (trimmed)</figcaption>
+<pre><code class="language-rust">#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EventType {
+    CustomerRegistered,
+    CustomerUpdated,
+    CustomerDeleted,
+    /// Forward compatibility: if the backend adds `CUSTOMER_SUSPENDED` next
+    /// year, old consumers deserialize it as `Unknown` instead of failing the
+    /// whole record. (`#[serde(other)]` only works on a unit variant.)
+    #[serde(other)]
+    Unknown,
+}
+
+/// Unknown JSON fields are ignored (serde's default), which is the tolerant
+/// reader pattern: the producer may add fields without breaking us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerEvent {
+    pub event_id: Uuid,
+    /// `type` is a keyword in Rust, hence the raw identifier `r#type`.
+    pub r#type: EventType,
+    pub customer_id: i64,
+    /// Java `String`s can be null; `Option` + `default` also accepts a missing key.
+    #[serde(default)]
+    pub name: Option&lt;String&gt;,
+    #[serde(default)]
+    pub email: Option&lt;String&gt;,
+    pub occurred_at: DateTime&lt;Utc&gt;,
+}
+
+impl CustomerEvent {
+    /// Parse a Kafka record value. Takes `&amp;[u8]`: no UTF-8 `String` copy
+    /// needed, serde_json validates UTF-8 while it parses.
+    pub fn from_json(payload: &amp;[u8]) -&gt; Result&lt;Self, EventError&gt; {
+        if payload.is_empty() {
+            return Err(EventError::EmptyPayload);
+        }
+        // `?` converts serde_json::Error into EventError via #[from]
+        Ok(serde_json::from_slice(payload)?)
+    }
+}</code></pre></figure>
+<p>serde binds JSON objects <em>by field name</em>, so key order never mattered, but "never mattered" is a claim, and claims get tests:</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/event.rs (tests, excerpt)</figcaption>
+<pre><code class="language-rust">#[test]
+fn field_order_does_not_matter_jsonb_reorders_keys() {
+    // This is what Postgres JSONB hands back: keys sorted by length, then bytes.
+    let reordered = r#"{"name": "Jamila", "type": "CUSTOMER_REGISTERED", "email": "jamila@amigoscode.com",
+        "eventId": "0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11", "customerId": 1, "occurredAt": "2026-12-13T10:15:30Z"}"#;
+    assert_eq!(
+        CustomerEvent::from_json(reordered.as_bytes()).unwrap(),
+        CustomerEvent::from_json(BACKEND_JSON.as_bytes()).unwrap()
+    );
+}
+
+#[test]
+fn unknown_type_and_extra_fields_are_tolerated() {
+    let json = r#"{"eventId":"0b6d3c52-8d5e-4c7e-9a3f-1f0d2a6b7c11","type":"CUSTOMER_SUSPENDED",
+        "customerId":7,"occurredAt":"2026-12-13T10:15:30.123456789Z","tenant":"eu-1"}"#;
+    let event = CustomerEvent::from_json(json.as_bytes()).unwrap();
+    assert_eq!(event.r#type, EventType::Unknown);
+    assert_eq!(event.name, None, "missing name becomes None");
+    // nanosecond precision from Java's Instant survives
+    assert_eq!(event.occurred_at.timestamp_subsec_nanos(), 123_456_789);
+}</code></pre></figure>
+<p>There's also a proptest that builds random events (any UUID, any id, any Unicode name, any timestamp up to 2100) and checks that JSON encode then decode gives back the identical value. Conversions to and from protobuf use the standard traits: <code>From&lt;&amp;CustomerEvent&gt; for pb::CustomerEvent</code> can't fail, <code>TryFrom&lt;pb::CustomerEvent&gt;</code> can (bad UUID, timestamp out of range), and the call sites read accordingly: <code>event.into()</code> vs <code>proto.try_into()?</code>.</p>
+</li>
+
+<li><h4>JWT validation that agrees with the Java backend</h4>
+<p>Browsers connecting to the gateway already have a token from <code>POST /api/v1/auth/login</code>. We validate it ourselves, no call to the backend needed. That only works if we check exactly what Java signs: HS256 over the raw UTF-8 bytes of <code>JWT_SECRET</code>, issuer <code>https://amigoscode.com</code>, an <code>exp</code>, optional <code>scopes</code>.</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/auth.rs (trimmed)</figcaption>
+<pre><code class="language-rust">pub const BACKEND_ISSUER: &amp;str = "https://amigoscode.com";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub iss: String,
+    pub iat: u64,
+    pub exp: u64,
+    /// Absent when the backend calls `issueToken(subject)` without scopes.
+    #[serde(default)]
+    pub scopes: Vec&lt;String&gt;,
+}
+
+impl JwtValidator {
+    pub fn new(secret: &amp;str) -&gt; Result&lt;Self, AuthError&gt; {
+        if secret.len() &lt; 32 {
+            return Err(AuthError::WeakSecret(secret.len()));
+        }
+        // Pin the algorithm! Accepting whatever `alg` the header claims is the
+        // classic JWT vulnerability (alg=none, or RS/HS confusion).
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_issuer(&amp;[BACKEND_ISSUER]);
+        validation.set_required_spec_claims(&amp;["exp", "sub", "iss"]);
+        validation.leeway = 30; // seconds of clock skew we tolerate
+        // jsonwebtoken 10+ returns a Result here (it rejects empty secrets).
+        let key = DecodingKey::from_secret(secret.as_bytes()).map_err(AuthError::Invalid)?;
+        Ok(Self { key, validation })
+    }
+
+    pub fn validate(&amp;self, token: &amp;str) -&gt; Result&lt;Claims, AuthError&gt; {
+        if token.is_empty() {
+            return Err(AuthError::Missing);
+        }
+        jsonwebtoken::decode::&lt;Claims&gt;(token, &amp;self.key, &amp;self.validation)
+            .map(|data| data.claims)
+            .map_err(|e| match e.kind() {
+                ErrorKind::ExpiredSignature =&gt; AuthError::Expired,
+                _ =&gt; AuthError::Invalid(e),
+            })
+    }
+}</code></pre></figure>
+<p>The test I like best here doesn't trust our own issuer at all. A token was generated once by <strong>Java</strong>, with jjwt 0.13 running the backend's exact <code>JWTUtil.issueToken</code> builder chain (expiry pinned to 2099 so the test never rots), and saved to <code>testdata/backend-token.txt</code>. Rust must accept it:</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/auth.rs (tests, excerpt)</figcaption>
+<pre><code class="language-rust">/// Header is `{"alg":"HS256"}`: jjwt doesn't add `"typ":"JWT"`, and that's fine.
+const REAL_BACKEND_TOKEN: &amp;str = include_str!("../testdata/backend-token.txt");
+
+#[test]
+fn accepts_a_token_signed_by_the_java_backend() {
+    let claims = JwtValidator::new(DEV_SECRET)
+        .unwrap()
+        .validate(REAL_BACKEND_TOKEN.trim())
+        .unwrap();
+    assert_eq!(claims.sub, "jamila@amigoscode.com");
+    assert_eq!(claims.scopes, ["ROLE_USER"]);
+}</code></pre></figure>
+<p>That's a <strong>cross-language contract test</strong>: if anyone changes the issuer or the key derivation on either side, this goes red. Neighbouring tests reject a wrong secret, an expired token, a foreign issuer and an HS512 token, and one checks that <code>Debug</code> never prints key material.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: jsonwebtoken 10+ wants a decision from you</p>
+  <p>You must enable a crypto backend feature (<code>rust_crypto</code> or <code>aws_lc_rs</code>), or nothing signs. And <code>DecodingKey::from_secret</code> / <code>EncodingKey::from_secret</code> now return <code>Result</code> because they reject empty secrets. Older examples that call them infallibly won't compile.</p>
+</div>
+<div class="callout theory">
+  <p class="t">Theory: shared secrets have a blast radius</p>
+  <p>HMAC is symmetric: whoever can <em>verify</em> a token can also <em>mint</em> one. Sharing <code>JWT_SECRET</code> between the backend and the gateway is fine inside one trusted system. Across team or company boundaries you'd switch to RS256 or EdDSA, where the backend signs with a private key and everyone else verifies with a public key published as a JWKS.</p>
+</div>
+</li>
+</ol>
+
+<h2 id="gateway">Build it, part 2: the gateway</h2>
+<p>The gateway is four pieces that talk through channels: the <strong>Kafka loop</strong> produces events, the <strong>Hub</strong> fans them out, <strong>sessions</strong> deliver them to browsers, and the <strong>pusher</strong> streams them to analytics. Let's start in the middle, because the Hub is where the design decisions live.</p>
+
+<ol class="steps">
+<li><h4>The Hub: one event in, two lanes out</h4>
+<p>Tokio gives us two channel types that make different promises, and we use one for each lane.</p>
+<ul>
+  <li><strong><code>tokio::sync::broadcast</code></strong> for browsers. Every subscriber sees every message from a shared ring buffer. If a subscriber falls more than <code>capacity</code> messages behind, its oldest unread messages are overwritten and its next <code>recv()</code> returns <code>Err(RecvError::Lagged(n))</code>. The sender <em>never waits</em> for a slow reader.</li>
+  <li><strong>bounded <code>tokio::sync::mpsc</code></strong> for the pusher. When it's full, <code>send().await</code> waits. Nothing is ever dropped.</li>
+</ul>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (trimmed)</figcaption>
+<pre><code class="language-rust">/// A pre-serialized JSON text frame, shared by all subscribers.
+pub type Frame = ByteString;
+
+/// What browsers receive. `tag = "kind"` gives `{"kind":"event","event":{...}}`.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum ServerFrame&lt;'a&gt; {
+    Event { event: &amp;'a CustomerEvent },
+    /// "You missed `missed` events; refetch state if you need it."
+    Resync { missed: u64 },
+}
+
+pub fn event_frame(event: &amp;CustomerEvent) -&gt; Frame {
+    ByteString::from(serde_json::to_string(&amp;ServerFrame::Event { event }).expect("serializable"))
+}
+
+/// Cheap to clone (one `Arc`), shared by the consumer and every HTTP worker.
+#[derive(Clone, Debug)]
+pub struct Hub {
+    inner: Arc&lt;Inner&gt;,
+}
+
+#[derive(Debug)]
+struct Inner {
+    browsers: broadcast::Sender&lt;Frame&gt;,
+    push: Option&lt;mpsc::Sender&lt;Arc&lt;CustomerEvent&gt;&gt;&gt;,
+}
+
+impl Hub {
+    /// Fan an event out. Resolves once the event is in the push queue (or
+    /// immediately when analytics is disabled), i.e. once it's been *handed
+    /// off*, which is when the consumer may store the Kafka offset.
+    pub async fn publish(&amp;self, event: CustomerEvent) -&gt; Result&lt;(), PushClosed&gt; {
+        let event = Arc::new(event);
+        // `send` only errors when nobody is subscribed. That's normal here.
+        let _ = self.inner.browsers.send(event_frame(&amp;event));
+        if let Some(push) = &amp;self.inner.push {
+            push.send(event).await.map_err(|_| PushClosed)?;
+            metrics::gauge!("gateway_push_queue_depth")
+                .set((push.max_capacity() - push.capacity()) as f64);
+        }
+        Ok(())
+    }
+}</code></pre></figure>
+<p>Three details that matter at scale:</p>
+<ul>
+  <li><strong>Serialize once.</strong> The frame is turned into JSON exactly once per event, into a <code>ByteString</code> (a <code>Bytes</code> that's guaranteed UTF-8). Cloning it for 10,000 subscribers is 10,000 reference-count bumps, not 10,000 copies. A unit test asserts that two subscribers receive the <em>same pointer</em>: <code>assert_eq!(fa.as_bytes().as_ptr(), fb.as_bytes().as_ptr())</code>. Zero-copy fan-out, proven.</li>
+  <li><strong>The lifetime in <code>ServerFrame&lt;'a&gt;</code></strong> lets the frame borrow the event while serializing instead of cloning it. The <code>'a</code> says "this frame can't outlive the event it points at", and since we serialize immediately, it never needs to.</li>
+  <li><strong><code>Arc&lt;CustomerEvent&gt;</code></strong> in the push lane: the event is shared, not copied, on its way to the pusher.</li>
+</ul>
+<p>Here's the whole idea in one picture:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 440" role="img" aria-label="Three lanes. Top: with a bounded queue, a slow analytics service makes the queue fill up, send waits, the Kafka consumer stops polling and the backlog stays safely on Kafka's disk. Middle: with an unbounded queue, the queue keeps growing in RAM until the process is killed for running out of memory. Bottom: the broadcast ring for browsers has 8 slots; a fast tab keeps up, a slow tab falls behind, gets Lagged(6) and receives a resync frame while nobody else waits.">
+  <defs>
+    <marker id="r18b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="r18b2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- lane 1 -->
+  <text class="ttl" x="20" y="28">bounded mpsc: what we do for analytics</text>
+  <rect class="box sky" x="20" y="44" width="130" height="56" rx="8"/>
+  <text class="lbl" x="85" y="68" text-anchor="middle">Kafka</text>
+  <text class="sm" x="85" y="86" text-anchor="middle">backlog on disk</text>
+  <rect class="box" x="200" y="44" width="120" height="56" rx="8"/>
+  <text class="lbl" x="260" y="76" text-anchor="middle">consumer</text>
+  <rect class="box hl" x="370" y="44" width="200" height="56" rx="8"/>
+  <g fill="#ff7a1a"><rect x="384" y="58" width="18" height="28"/><rect x="406" y="58" width="18" height="28"/><rect x="428" y="58" width="18" height="28"/><rect x="450" y="58" width="18" height="28"/><rect x="472" y="58" width="18" height="28"/><rect x="494" y="58" width="18" height="28"/><rect x="516" y="58" width="18" height="28"/><rect x="538" y="58" width="18" height="28"/></g>
+  <rect class="box" x="620" y="44" width="100" height="56" rx="8"/>
+  <text class="lbl" x="670" y="76" text-anchor="middle">pusher</text>
+  <rect class="box" x="760" y="44" width="80" height="56" rx="8"/>
+  <text class="lbl" x="800" y="68" text-anchor="middle">analytics</text>
+  <text class="sm" x="800" y="86" text-anchor="middle">slow</text>
+  <path class="ln" d="M150 62H196" marker-end="url(#r18b1)"/>
+  <path class="ln" d="M320 62H366" marker-end="url(#r18b1)"/>
+  <path class="ln" d="M570 62H616" marker-end="url(#r18b1)"/>
+  <path class="ln" d="M720 62H756" marker-end="url(#r18b1)"/>
+  <path class="ln acc dash" d="M616 112C560 132 380 132 324 112" marker-end="url(#r18b2)"/>
+  <path class="ln acc dash" d="M196 112C180 126 168 126 154 112" marker-end="url(#r18b2)"/>
+  <text class="sm" x="470" y="146" text-anchor="middle">queue full: send().await waits</text>
+  <text class="sm" x="175" y="146" text-anchor="middle">stops polling</text>
+  <text class="lbl acc" x="470" y="38" text-anchor="middle">8192 slots, full</text>
+  <!-- lane 2 -->
+  <text class="ttl" x="20" y="186">unbounded: what we don't do</text>
+  <rect class="box" x="200" y="200" width="120" height="50" rx="8"/>
+  <text class="lbl" x="260" y="230" text-anchor="middle">consumer</text>
+  <rect class="box" x="370" y="200" width="380" height="50" rx="8"/>
+  <g fill="currentColor" opacity=".55"><rect x="380" y="212" width="12" height="26"/><rect x="396" y="212" width="12" height="26"/><rect x="412" y="212" width="12" height="26"/><rect x="428" y="212" width="12" height="26"/><rect x="444" y="212" width="12" height="26"/><rect x="460" y="212" width="12" height="26"/><rect x="476" y="212" width="12" height="26"/><rect x="492" y="212" width="12" height="26"/><rect x="508" y="212" width="12" height="26"/><rect x="524" y="212" width="12" height="26"/><rect x="540" y="212" width="12" height="26"/><rect x="556" y="212" width="12" height="26"/><rect x="572" y="212" width="12" height="26"/><rect x="588" y="212" width="12" height="26"/><rect x="604" y="212" width="12" height="26"/><rect x="620" y="212" width="12" height="26"/><rect x="636" y="212" width="12" height="26"/><rect x="652" y="212" width="12" height="26"/></g>
+  <text class="sm" x="705" y="230" text-anchor="middle">… growing</text>
+  <rect class="box" x="760" y="200" width="80" height="50" rx="8"/>
+  <text class="lbl" x="800" y="230" text-anchor="middle">slow</text>
+  <path class="ln" d="M320 225H366" marker-end="url(#r18b1)"/>
+  <path class="ln" d="M750 225H756"/>
+  <text class="sm" x="560" y="270" text-anchor="middle">RAM grows quietly until the OOM killer ends the conversation, and the queued events die with the process</text>
+  <!-- lane 3 -->
+  <text class="ttl" x="20" y="306">broadcast ring: what browsers get</text>
+  <rect class="box hl" x="20" y="330" width="110" height="56" rx="8"/>
+  <text class="lbl acc" x="75" y="362" text-anchor="middle">Hub</text>
+  <g fill="none" stroke="currentColor" stroke-width="1.4">
+    <rect x="200" y="338" width="36" height="40"/><rect x="236" y="338" width="36" height="40"/><rect x="272" y="338" width="36" height="40"/><rect x="308" y="338" width="36" height="40"/>
+    <rect x="344" y="338" width="36" height="40"/><rect x="380" y="338" width="36" height="40"/><rect x="416" y="338" width="36" height="40"/><rect x="452" y="338" width="36" height="40"/>
+  </g>
+  <g class="sm" text-anchor="middle"><text class="sm" x="218" y="363">9</text><text class="sm" x="254" y="363">10</text><text class="sm" x="290" y="363">11</text><text class="sm" x="326" y="363">12</text><text class="sm" x="362" y="363">13</text><text class="sm" x="398" y="363">14</text><text class="sm" x="434" y="363">15</text><text class="sm" x="470" y="363">16</text></g>
+  <text class="sm" x="344" y="328" text-anchor="middle">ring of 8 (we use 4096): new frames overwrite the oldest</text>
+  <path class="ln" d="M130 358H196" marker-end="url(#r18b1)"/>
+  <rect class="box" x="560" y="318" width="280" height="40" rx="8"/>
+  <text class="lbl" x="700" y="343" text-anchor="middle">fast tab: read up to 16, keeps up</text>
+  <rect class="box hl" x="560" y="372" width="280" height="56" rx="8"/>
+  <text class="lbl" x="700" y="394" text-anchor="middle">slow tab: was at 3, gets Lagged(6)</text>
+  <text class="sm" x="700" y="414" text-anchor="middle">→ {"kind":"resync","missed":6}, resumes at 9</text>
+  <path class="ln" d="M488 348L556 338" marker-end="url(#r18b1)"/>
+  <path class="ln acc" d="M488 368L556 396" marker-end="url(#r18b2)"/>
+</svg>
+<figcaption>Bounded queues turn "slow consumer" into "slow producer", all the way back to Kafka. Unbounded queues turn it into a crash. The broadcast ring is lossy on purpose: a live view prefers fresh over complete.</figcaption>
+</figure>
+
+<div class="callout theory">
+  <p class="t">Theory: backpressure in one paragraph</p>
+  <p>Any pipeline is only as fast as its slowest required stage. When a fast stage feeds a slow one, the difference has to go <em>somewhere</em>. You have three choices: buffer it (bounded, or you'll run out of memory), drop it (fine for live data, not for analytics), or slow the producer down. <strong>Backpressure</strong> is the third: the slow stage's "I'm full" propagates upstream until it reaches something that can afford to wait. For us that's Kafka, which keeps the backlog on disk and lets us catch up later. That's why a slow or restarting analytics service costs us nothing but time: the queue that matters is the broker's, not ours.</p>
+</div>
+<p>The Hub's own tests pin both promises down. This one, I think, is the clearest demonstration of backpressure you'll find in a dozen lines:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/hub.rs (tests, excerpt)</figcaption>
+<pre><code class="language-rust">#[tokio::test]
+async fn bounded_push_queue_applies_backpressure() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let hub = Hub::new(4, Some(tx));
+    hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 1, "n", "e"))
+        .await
+        .unwrap();
+    // queue (capacity 1) is full: the second publish must wait...
+    let second = hub.publish(CustomerEvent::new(EventType::CustomerUpdated, 2, "n", "e"));
+    let mut second = std::pin::pin!(second);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), second.as_mut())
+            .await
+            .is_err(),
+        "publish should block while the queue is full"
+    );
+    // ...until the consumer makes room.
+    assert_eq!(rx.recv().await.unwrap().customer_id, 1);
+    second.await.unwrap();
+    assert_eq!(rx.recv().await.unwrap().customer_id, 2);
+}</code></pre></figure>
+<p>Notice <code>std::pin::pin!</code> doing its job: we poll <code>second</code> once through a timeout, give up, then poll the <em>same</em> future again later. Without pinning it, the first poll would consume it. Its sibling test publishes 10 events into a ring of 4 and asserts the slow subscriber gets exactly <code>Err(RecvError::Lagged(6))</code>, then continues with customer 6.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>hub.rs</code>, then <kbd>K</kbd> on <code>broadcast</code> in the <code>use</code> line: rust-analyzer shows Tokio's docs, including the lagging behaviour, in a float. Press <kbd>K</kbd> again to enter the float and scroll</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>publish</code> lists every caller: the Kafka loop and the tests. That's the whole write path of the gateway</li>
+  <li><kbd>g</kbd><kbd>y</kbd> on <code>Frame</code> jumps to the type definition of <code>ByteString</code></li>
+</ul></div>
+</li>
+
+<li><h4>The Kafka loop: offsets after hand-off, poison pills to a DLT</h4>
+<p>The consumer config carries the whole delivery story, so read its comments carefully:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/kafka.rs (config)</figcaption>
+<pre><code class="language-rust">pub fn consumer(cfg: &amp;GatewayConfig) -&gt; anyhow::Result&lt;StreamConsumer&gt; {
+    ClientConfig::new()
+        .set("bootstrap.servers", &amp;cfg.kafka_bootstrap_servers)
+        .set("group.id", &amp;cfg.kafka_group_id)
+        .set("client.id", "event-gateway")
+        .set("enable.auto.commit", "true")
+        .set("auto.commit.interval.ms", "1000")
+        .set("enable.auto.offset.store", "false")
+        .set("auto.offset.reset", &amp;cfg.kafka_auto_offset_reset)
+        // Incremental rebalancing: other partitions keep flowing while one moves.
+        .set("partition.assignment.strategy", "cooperative-sticky")
+        .set("session.timeout.ms", "10000")
+        .create()
+        .context("creating Kafka consumer")
+}</code></pre></figure>
+<p>The trick is the pair <code>enable.auto.commit = true</code> + <code>enable.auto.offset.store = false</code>. A background thread commits every second, but only offsets <em>we explicitly stored</em>. We store an offset after the Hub accepted the event. Crash before that and the event is redelivered on restart: <strong>at-least-once</strong>, without paying for a synchronous commit per message (which would be about 100 times slower). Browsers may occasionally see a duplicate; that's what <code>eventId</code> is for.</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/kafka.rs (the loop, trimmed)</figcaption>
+<pre><code class="language-rust">loop {
+    // `recv()` is cancel-safe: dropping it when the token wins loses nothing.
+    let msg = tokio::select! {
+        biased;
+        () = cancel.cancelled() =&gt; break,
+        msg = consumer.recv() =&gt; msg,
+    };
+    let msg = match msg {
+        Ok(msg) =&gt; msg,
+        Err(e) =&gt; {
+            // Broker down, rebalance hiccup... librdkafka reconnects itself.
+            tracing::warn!(error = %e, "Kafka receive error");
+            metrics::counter!("gateway_kafka_errors_total").increment(1);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+    };
+
+    match CustomerEvent::from_json(msg.payload().unwrap_or_default()) {
+        Ok(event) =&gt; {
+            // Hand off. This may wait (backpressure from the pusher), so
+            // race it against shutdown. If shutdown wins, we skip the
+            // offset store and the event is redelivered next time.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() =&gt; break,
+                res = hub.publish(event) =&gt; res.context("hub closed")?,
+            }
+        }
+        Err(e) =&gt; {
+            handle_poison_pill(&amp;msg, &amp;e, dlt.as_ref(), &amp;cfg.kafka_dlt_topic, &amp;stats).await
+        }
+    }
+
+    // Done with this record (published or dead-lettered): mark it for the next auto-commit.
+    if let Err(e) = consumer.store_offset_from_message(&amp;msg) {
+        tracing::warn!(error = %e, "failed to store offset");
+    }
+}
+
+// Flush stored offsets now instead of waiting for the next auto-commit tick.
+if let Err(e) = consumer.commit_consumer_state(CommitMode::Sync) {
+    tracing::debug!(error = %e, "final commit skipped (nothing to commit?)");
+}</code></pre></figure>
+<p>A record that can't be parsed will <em>never</em> parse, no matter how often you retry. Retrying would block the partition forever, which is why it's called a <strong>poison pill</strong>. <code>handle_poison_pill</code> logs and counts it, publishes the original bytes and key to <code>customer.events.gateway.DLT</code> with an <code>x-exception-message</code> header (the reason) and an <code>x-original-record</code> header (topic/partition/offset), with a 5-second bound so a broken DLT can't stall the live stream. Then the offset is stored and we move on.</p>
+<p>Here's one event's whole journey, including the bit where the network breaks:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 620" role="img" aria-label="Sequence diagram with lifelines Kafka, consumer loop, Hub, pusher, analytics and browser. Kafka delivers record partition 1 offset 41. The consumer parses it and calls publish. The Hub sends a broadcast frame to the browser without waiting, then sends into the bounded queue, and returns. The consumer stores offset 41, which auto-commit sends to Kafka within a second. The pusher collects events into batch 7 and streams it; analytics applies it and acks batch 7, and the pusher removes it from inflight. Batch 8 is sent but the stream breaks. The pusher backs off with jitter, reconnects, replays batch 8 first, and receives its ack. Analytics may have seen batch 8 twice.">
+  <defs>
+    <marker id="r18s1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="r18s2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="30" y="16" width="100" height="36" rx="8"/><text class="lbl" x="80" y="39" text-anchor="middle">Kafka</text>
+  <rect class="box" x="175" y="16" width="110" height="36" rx="8"/><text class="lbl" x="230" y="39" text-anchor="middle">consumer loop</text>
+  <rect class="box hl" x="320" y="16" width="100" height="36" rx="8"/><text class="lbl acc" x="370" y="39" text-anchor="middle">Hub</text>
+  <rect class="box" x="460" y="16" width="100" height="36" rx="8"/><text class="lbl" x="510" y="39" text-anchor="middle">pusher</text>
+  <rect class="box" x="600" y="16" width="100" height="36" rx="8"/><text class="lbl" x="650" y="39" text-anchor="middle">analytics</text>
+  <rect class="box" x="740" y="16" width="100" height="36" rx="8"/><text class="lbl" x="790" y="39" text-anchor="middle">browser</text>
+  <g class="ln dash"><path class="ln dash" d="M80 52V600"/><path class="ln dash" d="M230 52V600"/><path class="ln dash" d="M370 52V600"/><path class="ln dash" d="M510 52V600"/><path class="ln dash" d="M650 52V600"/><path class="ln dash" d="M790 52V600"/></g>
+  <!-- 1 -->
+  <path class="ln" d="M80 84H226" marker-end="url(#r18s1)"/><text class="sm" x="155" y="78" text-anchor="middle">record p1 @ offset 41</text>
+  <text class="sm" x="238" y="110">parse JSON (~0.36 µs)</text>
+  <path class="ln" d="M230 136H366" marker-end="url(#r18s1)"/><text class="sm" x="300" y="130" text-anchor="middle">publish(event).await</text>
+  <path class="ln acc" d="M370 160H786" marker-end="url(#r18s2)"/><text class="sm" x="600" y="154" text-anchor="middle">broadcast frame: never waits</text>
+  <path class="ln" d="M370 186H506" marker-end="url(#r18s1)"/><text class="sm" x="440" y="180" text-anchor="middle">mpsc send (waits if full)</text>
+  <path class="ln dash" d="M370 210H234" marker-end="url(#r18s1)"/><text class="sm" x="300" y="226" text-anchor="middle">Ok: handed off</text>
+  <path class="ln acc" d="M230 250H84" marker-end="url(#r18s2)"/><text class="sm" x="155" y="244" text-anchor="middle">store_offset(41)</text>
+  <text class="sm" x="155" y="266" text-anchor="middle">auto-commit within 1 s</text>
+  <!-- batch -->
+  <text class="sm" x="518" y="296">batch #7: 500 events or 25 ms</text>
+  <path class="ln" d="M510 320H646" marker-end="url(#r18s1)"/><text class="sm" x="580" y="314" text-anchor="middle">EventBatch #7</text>
+  <text class="sm" x="658" y="344">actor applies</text>
+  <path class="ln dash" d="M650 366H514" marker-end="url(#r18s1)"/><text class="sm" x="580" y="360" text-anchor="middle">Ack #7 (applied)</text>
+  <text class="sm" x="502" y="386" text-anchor="end">remove #7 from inflight</text>
+  <!-- break -->
+  <path class="ln" d="M510 414H600"/><text class="sm" x="560" y="408" text-anchor="middle">EventBatch #8</text>
+  <path d="M600 404l16 20M616 404l-16 20" stroke="#ff7a1a" stroke-width="3" fill="none"/>
+  <text class="lbl acc" x="624" y="420">stream breaks</text>
+  <text class="sm" x="502" y="450" text-anchor="end">backoff 100 ms, 200 ms, 400 ms …</text>
+  <text class="sm" x="502" y="466" text-anchor="end">each with random jitter</text>
+  <path class="ln acc" d="M510 494H646" marker-end="url(#r18s2)"/><text class="sm" x="580" y="488" text-anchor="middle">reconnect, replay #8 first</text>
+  <path class="ln dash" d="M650 524H514" marker-end="url(#r18s1)"/><text class="sm" x="580" y="518" text-anchor="middle">Ack #8</text>
+  <rect class="box" x="590" y="548" width="250" height="40" rx="8"/>
+  <text class="sm" x="715" y="566" text-anchor="middle">#8 may have been applied twice:</text>
+  <text class="sm" x="715" y="580" text-anchor="middle">at-least-once, on both hops</text>
+</svg>
+<figcaption>Offsets are stored after the hand-off to the queue, not after the analytics ack. Acks govern the gRPC hop; replay after reconnect keeps it lossless.</figcaption>
+</figure>
+
+<div class="callout warn">
+  <p class="t">The fine print: what "after hand-off" does and doesn't promise</p>
+  <p>Read the diagram once more: offset 41 is stored when the event lands in the gateway's queue, well before analytics acks batch #7. On a <em>graceful</em> shutdown that's fine, because the pusher drains the queue and waits for the final acks. But on a hard crash (<code>kill -9</code>, OOM, power cut) the events sitting in the queue and the unacked inflight batches (up to 8,192 + 32 × 500 by default) have offsets that may already be committed, so analytics would miss them. Browsers don't care (they're live-only). If analytics needed strict end-to-end at-least-once, you'd store offsets only when the batch containing them is acked: keep a per-partition "highest acked offset" in the pusher and store from there. More bookkeeping, same throughput. It's a good exercise once you've finished the chapter.</p>
+</div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: a consumer that starts before its topic</p>
+  <p>Start the gateway on a fresh broker and librdkafka logs <code>UnknownTopicOrPartition ... Subscribed topic not available</code> until something creates <code>customer.events</code>. With <code>auto.offset.reset=latest</code>, events produced before the partitions get assigned are silently skipped. The gateway defaults to <code>latest</code> on purpose (a live view shows what happens from now on, and committed offsets win after the first run), while the tests use <code>earliest</code> so nothing slips through.</p>
+</div>
+</li>
+
+<li><h4>WebSocket and SSE: auth before upgrade, load shedding, heartbeats</h4>
+<p>Browsers can't set an <code>Authorization</code> header on <code>new WebSocket(...)</code> or <code>new EventSource(...)</code>. The APIs simply don't allow it. So the gateway accepts the token three ways, in this order:</p>
+<ol>
+  <li><code>Authorization: Bearer &lt;jwt&gt;</code> for CLIs, tests and other servers;</li>
+  <li><code>Sec-WebSocket-Protocol: bearer, &lt;jwt&gt;</code>, the one header a browser <em>does</em> let you set, via <code>new WebSocket(url, ["bearer", jwt])</code>. It stays out of access logs, so it's the preferred option for WebSockets. The server must echo the chosen protocol (<code>bearer</code>) or the browser aborts the connection;</li>
+  <li><code>?token=&lt;jwt&gt;</code>, which works for SSE too, but URLs end up in proxy logs, so keep those tokens short-lived.</li>
+</ol>
+<p>Since auth is a bearer token, not a cookie, there's no cross-site WebSocket hijacking risk: a malicious page can't make the browser attach the token for it.</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/ws.rs (the handler)</figcaption>
+<pre><code class="language-rust">#[get("/ws/events")]
+pub async fn ws_events(
+    req: HttpRequest,
+    body: web::Payload,
+    state: web::Data&lt;AppState&gt;,
+) -&gt; actix_web::Result&lt;HttpResponse&gt; {
+    // 1. Authenticate BEFORE upgrading: a rejected client gets a normal 401.
+    let (token, source) =
+        extract_token(&amp;req).ok_or(ApiError::Unauthorized(event_core::auth::AuthError::Missing))?;
+    let claims = state.jwt.validate(&amp;token).map_err(ApiError::from)?;
+
+    // 2. Load shedding: a semaphore permit per connection. `try_acquire`
+    //    never waits; when we're full the client gets 503 + Retry-After.
+    //    The permit is moved into the session task and released on drop (RAII).
+    let permit = state
+        .clients
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::Overloaded)?;
+
+    // 3. Upgrade. `handle` validates the handshake and gives us the 101 response.
+    let (mut response, session, stream) = actix_ws::handle(&amp;req, body)?;
+    if source == TokenSource::Subprotocol {
+        // Echo the chosen subprotocol or the browser aborts the connection.
+        response.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            header::HeaderValue::from_static(BEARER_PROTOCOL),
+        );
+    }
+    // ... options from config ...
+    // actix workers are single-threaded runtimes: `rt::spawn` = spawn_local,
+    // so the session future doesn't even need to be `Send`.
+    actix_web::rt::spawn(run_session(
+        session,
+        stream,
+        state.hub.subscribe(),
+        permit,
+        opts,
+        state.cancel.clone(),
+    ));
+    Ok(response)
+}</code></pre></figure>
+<p>The session itself is one task running a <code>select!</code> over four sources: shutdown, a heartbeat timer, messages from the client, and frames from the Hub.</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/ws.rs (run_session, trimmed)</figcaption>
+<pre><code class="language-rust">let close_reason: Option&lt;CloseReason&gt; = loop {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() =&gt; {
+            break Some((CloseCode::Away, "server shutting down").into());
+        }
+        _ = heartbeat.tick() =&gt; {
+            // Heartbeats detect dead peers (laptop lid closed, NAT dropped
+            // the mapping) that TCP alone would only notice after minutes.
+            if last_heard.elapsed() &gt; opts.client_timeout {
+                metrics::counter!("gateway_ws_idle_timeouts_total").increment(1);
+                break Some((CloseCode::Policy, "idle timeout").into());
+            }
+            if session.ping(b"").await.is_err() { break None; }
+        }
+        msg = msgs.recv() =&gt; match msg {
+            Some(Ok(Message::Pong(_))) =&gt; last_heard = Instant::now(),
+            Some(Ok(Message::Close(reason))) =&gt; break reason, // echo the client's reason
+            Some(Ok(_)) =&gt; last_heard = Instant::now(),     // text/binary: we're push-only
+            Some(Err(_)) =&gt; break Some(CloseCode::Protocol.into()), // (debug log trimmed)
+            None =&gt; break None,
+        },
+        frame = frames.recv() =&gt; match frame {
+            // `Frame` is a ByteString: this send shares the bytes every
+            // other subscriber got.
+            Ok(frame) =&gt; if session.text(frame).await.is_err() { break None; },
+            Err(RecvError::Lagged(missed)) =&gt; {
+                metrics::counter!("gateway_broadcast_lagged_total").increment(missed);
+                if session.text(hub::resync_frame(missed)).await.is_err() { break None; }
+            }
+            Err(RecvError::Closed) =&gt; break Some(CloseCode::Away.into()),
+        },
+    }
+};
+
+let _ = session.close(close_reason).await;</code></pre></figure>
+<p>The <code>_permit: OwnedSemaphorePermit</code> parameter of <code>run_session</code> is never used, and that's the point: holding it occupies one of the 10,000 client slots, and when the function returns, the permit is dropped and the slot comes back. Acquire on connect, release on drop, no matter how the session ends. That's <strong>RAII</strong>, the same idea as try-with-resources, except the compiler enforces it everywhere.</p>
+<p>The SSE endpoint is the same feed as an HTTP response that never ends. It's written with <code>async_stream::stream!</code>, which turns a loop with <code>yield</code> into a <code>Stream</code>:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/sse.rs (the body, trimmed)</figcaption>
+<pre><code class="language-rust">let body = async_stream::stream! {
+    let _permit = permit;
+    // Decrements on drop, even when the client vanishes mid-stream and
+    // the code after the loop never runs.
+    let _gauge = GaugeGuard::new("gateway_sse_clients");
+    // Tell EventSource to wait 2 s before reconnecting, and flush headers now.
+    yield Ok::&lt;_, Infallible&gt;(Bytes::from_static(b"retry: 2000\n: connected\n\n"));
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.tick().await; // the first tick is immediate; skip it
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() =&gt; break,
+            frame = frames.recv() =&gt; match frame {
+                Ok(frame) =&gt; {
+                    // Three chunks instead of one formatted String: the
+                    // JSON in the middle is the shared, refcounted Bytes.
+                    yield Ok(Bytes::from_static(b"data: "));
+                    yield Ok(frame.into_bytes());
+                    yield Ok(Bytes::from_static(b"\n\n"));
+                }
+                Err(RecvError::Lagged(missed)) =&gt; {
+                    yield Ok(Bytes::from(format!("data: {}\n\n", &amp;*hub::resync_frame(missed))));
+                }
+                Err(RecvError::Closed) =&gt; break,
+            },
+            // Comment lines keep idle proxies from closing the connection.
+            _ = keepalive.tick() =&gt; yield Ok(Bytes::from_static(b": keep-alive\n\n")),
+        }
+    }
+};</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: code after the loop may never run</p>
+  <p>When an SSE client disconnects, actix doesn't "end" the stream; it just <em>drops</em> it. The generated state machine is freed mid-loop, so anything you wrote after the loop (like decrementing a gauge) never happens. The first version leaked the <code>gateway_sse_clients</code> gauge exactly like that. The fix is <code>GaugeGuard</code>, a tiny newtype, <code>struct GaugeGuard(&amp;'static str)</code>, that increments in <code>new</code> and decrements in <code>Drop</code>. If it must happen on disconnect, put it in a <code>Drop</code>.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>ws.rs</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> and pick <code>run_session</code>; put the cursor on the <code>{</code> after <code>tokio::select!</code> and press <kbd>%</kbd> to jump to its closing brace, a quick way to see how big each branch is</li>
+  <li><kbd>K</kbd> on <code>try_acquire_owned</code> shows why it takes <code>Arc&lt;Semaphore&gt;</code> (the permit must be <code>'static</code> to move into the task)</li>
+  <li><kbd>Space</kbd><kbd>-</kbd> opens a horizontal split; <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>sse.rs</code> so the two select loops sit one above the other. <kbd>Ctrl</kbd>+<kbd>j</kbd> / <kbd>Ctrl</kbd>+<kbd>k</kbd> to hop between them</li>
+</ul></div>
+</li>
+
+<li><h4>The gRPC pusher: batching, acks, reconnect and replay</h4>
+<p>The pusher drains the Hub's bounded queue and streams batches to analytics over one long-lived bidi stream. Its promises, straight from the module docs:</p>
+<ul>
+  <li><strong>Batch by size or time</strong>: 500 events or 25 ms, whichever comes first. Under load batches fill up (throughput); when it's quiet, the ticker flushes a partial batch (latency bound).</li>
+  <li><strong>No loss on reconnect</strong>: a batch stays in <code>inflight</code> until acked, and every unacked batch is replayed first, in order, after a reconnect.</li>
+  <li><strong>Bounded memory</strong>: at most 32 unacked batches. Beyond that the pusher stops reading the queue, and backpressure does the rest.</li>
+</ul>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/pusher.rs (buffers)</figcaption>
+<pre><code class="language-rust">#[derive(Default)]
+struct Buffers {
+    next_batch_id: u64,
+    pending: Vec&lt;pb::CustomerEvent&gt;,
+    /// BTreeMap keeps batch ids ordered, so replay preserves event order.
+    inflight: BTreeMap&lt;u64, EventBatch&gt;,
+}
+
+impl Buffers {
+    fn take_batch(&amp;mut self) -&gt; Option&lt;EventBatch&gt; {
+        if self.pending.is_empty() {
+            return None;
+        }
+        self.next_batch_id += 1;
+        let batch = EventBatch {
+            batch_id: self.next_batch_id,
+            events: std::mem::take(&amp;mut self.pending),
+        };
+        self.inflight.insert(batch.batch_id, batch.clone());
+        Some(batch)
+    }
+}</code></pre></figure>
+<p>No <code>Mutex</code> in sight: one task owns these buffers, so plain <code>&amp;mut</code> is enough. <code>std::mem::take</code> swaps an empty <code>Vec</code> in and hands back the full one without copying. Opening a link pre-loads the replay:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/pusher.rs (open_link)</figcaption>
+<pre><code class="language-rust">async fn open_link(
+    endpoint: &amp;Endpoint,
+    inflight: &amp;BTreeMap&lt;u64, EventBatch&gt;,
+    cap: usize,
+) -&gt; anyhow::Result&lt;Link&gt; {
+    let channel = endpoint
+        .connect()
+        .await
+        .context("connecting to analytics")?;
+    let mut client = EventIngestClient::new(channel);
+    // Capacity &gt; max inflight, so the replay below can never block.
+    let (tx, rx) = mpsc::channel(cap + 2);
+    for batch in inflight.values() {
+        tx.try_send(batch.clone())
+            .expect("channel sized for all inflight batches");
+    }
+    let acks = client
+        .stream(ReceiverStream::new(rx))
+        .await
+        .context("opening ingest stream")?
+        .into_inner();
+    Ok(Link { tx, acks })
+}</code></pre></figure>
+<p>And the main loop, with the reconnect wrapped in <code>backon</code>:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/pusher.rs (run, trimmed)</figcaption>
+<pre><code class="language-rust">let backoff = ExponentialBuilder::default()
+    .with_min_delay(Duration::from_millis(100))
+    .with_max_delay(cfg.max_backoff)
+    .with_jitter()
+    .without_max_times();
+
+'reconnect: loop {
+    // A plain closure returning a future: backon calls it again for every
+    // attempt. The future only *borrows* endpoint and inflight.
+    let attempt = || open_link(&amp;endpoint, &amp;buf.inflight, cfg.max_inflight_batches);
+    let link = tokio::select! {
+        biased;
+        () = cancel.cancelled() =&gt; break 'reconnect,
+        link = attempt.retry(backoff).notify(|err, after| {
+            metrics::counter!("gateway_grpc_connect_failures_total").increment(1);
+            tracing::warn!(error = %format!("{err:#}"), retry_in = ?after, "analytics unreachable");
+        }) =&gt; link?,
+    };
+    let Link { tx, mut acks } = link;
+    let mut ticker = tokio::time::interval(cfg.batch_max_wait);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() =&gt; {
+                drain(&amp;cfg, &amp;mut rx, &amp;mut buf, tx, &amp;mut acks).await;
+                break 'reconnect;
+            }
+            ack = acks.message() =&gt; match ack {
+                Ok(Some(ack)) =&gt; { buf.inflight.remove(&amp;ack.batch_id); }
+                Ok(None) | Err(_) =&gt; continue 'reconnect,   // (logging trimmed)
+            },
+            // The `if` precondition disables this branch while too many
+            // batches are unacked: we simply stop pulling (backpressure).
+            event = rx.recv(), if buf.inflight.len() &lt; cfg.max_inflight_batches =&gt; {
+                let Some(event) = event else {
+                    // Hub dropped: nothing more will come. Flush and finish.
+                    drain(&amp;cfg, &amp;mut rx, &amp;mut buf, tx, &amp;mut acks).await;
+                    break 'reconnect;
+                };
+                buf.pending.push(pb::CustomerEvent::from(&amp;*event));
+                if buf.pending.len() &gt;= cfg.batch_max_events &amp;&amp; !send_batch(&amp;mut buf, &amp;tx).await {
+                    continue 'reconnect;
+                }
+            }
+            _ = ticker.tick() =&gt; {
+                if !send_batch(&amp;mut buf, &amp;tx).await {
+                    continue 'reconnect;
+                }
+            }
+        }
+    }
+}</code></pre></figure>
+<p>Things to notice:</p>
+<ul>
+  <li><strong>Labelled loops.</strong> <code>continue 'reconnect</code> from deep inside the inner loop drops the broken link and starts over. Readable, and no state flags.</li>
+  <li><strong>The precondition branch</strong> <code>event = rx.recv(), if inflight &lt; max</code>. When it's false, <code>select!</code> doesn't even poll the queue. That one <code>if</code> is the whole backpressure mechanism of the gRPC hop.</li>
+  <li><strong>Jitter.</strong> Without it, 50 gateways restarted together would retry in lock-step (100 ms, 200 ms, 400 ms…) and hit analytics as one big wave every time: the thundering herd. Randomising each delay spreads them out.</li>
+  <li><strong>Ack means applied.</strong> Analytics acks a batch only after the actor has put it into the aggregates, so an ack is a real promise, not just "your bytes arrived".</li>
+</ul>
+<div class="callout theory">
+  <p class="t">Pattern: retry with backoff, circuit-breaker-ish</p>
+  <p>This isn't a textbook circuit breaker (no half-open probe count, no failure-rate threshold), but it behaves like one where it matters. While analytics is unreachable, the pusher stops pulling work, so nothing piles up and nothing hammers the dead service. Retries are spaced out exponentially, capped at 5 s by default. When a connection finally succeeds, traffic resumes, replay first. The "open" state is simply "not connected", and the precondition branch keeps the queue closed in the meantime.</p>
+</div>
+</li>
+
+<li><h4>Wire it together and supervise it</h4>
+<p><code>start()</code> builds the channels, spawns each task into a <code>JoinSet</code>, binds the HTTP port, and translates our cancellation token into actix's graceful stop:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/src/lib.rs (trimmed)</figcaption>
+<pre><code class="language-rust">pub async fn start(cfg: GatewayConfig, cancel: CancellationToken) -&gt; anyhow::Result&lt;RunningGateway&gt; {
+    event_core::prometheus::handle(); // install the recorder before any metric is touched
+    let cfg = Arc::new(cfg);
+    let jwt = Arc::new(JwtValidator::new(&amp;cfg.jwt_secret).context("JWT_SECRET is not usable")?);
+    let mut tasks = JoinSet::new();
+
+    let (tx, rx) = mpsc::channel(cfg.push_queue_capacity.max(1));
+    tasks.spawn(pusher::run(pusher::PusherConfig::from(&amp;*cfg), rx, cancel.clone()));
+    let hub = Hub::new(cfg.broadcast_capacity, Some(tx));
+    // (the real code skips the pusher when ANALYTICS_GRPC_URL is empty)
+    let stats = Arc::new(state::ConsumerStats::default());
+
+    if cfg.kafka_enabled {
+        tasks.spawn(kafka::run(cfg.clone(), hub.clone(), stats.clone(), cancel.clone()));
+    }
+
+    // ... `state` = web::Data&lt;AppState&gt; { hub, jwt, clients: Semaphore(max_clients), cancel, .. }
+    let listener = std::net::TcpListener::bind(&amp;cfg.http_addr)
+        .with_context(|| format!("binding HTTP on {}", cfg.http_addr))?;
+    let http_addr = listener.local_addr()?;
+    let server = http::build_server(state, listener).context("building HTTP server")?;
+    let handle = server.handle();
+    tasks.spawn(async move { server.await.context("HTTP server failed") });
+    // `stop(true)` = stop accepting, let in-flight requests finish.
+    let stop_on_cancel = cancel.clone();
+    tasks.spawn(async move {
+        stop_on_cancel.cancelled().await;
+        handle.stop(true).await;
+        Ok(())
+    });
+    Ok(RunningGateway { http_addr, hub, tasks, cancel })
+}
+
+impl RunningGateway {
+    /// Supervise: wait for all tasks; the first failure cancels the rest.
+    pub async fn wait(mut self) -&gt; anyhow::Result&lt;()&gt; {
+        let mut first_error = None;
+        while let Some(joined) = self.tasks.join_next().await {
+            if let Err(e) = joined.map_err(anyhow::Error::from).and_then(|r| r) {
+                tracing::error!(error = ?e, "task failed, shutting down");
+                self.cancel.cancel();
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}</code></pre></figure>
+<p>Binding to port <code>0</code> works too, and that's how every integration test gets its own free port: <code>start()</code> returns the real <code>http_addr</code>. The HTTP server itself is built with <code>.disable_signals()</code> (we own signal handling) and <code>.shutdown_timeout(5)</code>.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: metrics before the recorder are silently lost</p>
+  <p>The <code>metrics</code> macros send to whatever global recorder is installed <em>at the time of the call</em>. Before one exists, they go to a no-op sink, quietly. The <code>/metrics</code> test failed until <code>start()</code> installed the Prometheus recorder first thing. And since a global recorder can be installed only once per process (and tests start many gateways in one process), it lives in a <code>std::sync::LazyLock</code>.</p>
+</div>
+</li>
+</ol>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Analytics goes down for two minutes while events keep arriving at 10k/s. What does the gateway do?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It buffers everything in RAM and flushes it when analytics returns.</button>
+    <button data-k="b" type="button">It drops the analytics events but keeps the browser feed flowing.</button>
+    <button data-k="c" type="button">The pusher stops pulling at 32 unacked batches, the queue fills, <code>publish</code> waits, the consumer stops polling, and the backlog waits in Kafka.</button>
+  </div>
+  <p class="explain">Bounded everywhere: inflight caps at 32 batches, the queue at 8,192 events, then <code>publish().await</code> blocks the Kafka loop. Nothing is lost, and memory stays flat. The honest consequence: since the Kafka loop is paused, the <em>browser</em> feed pauses too. That's a deliberate trade-off (one consumer, both lanes). If live browsers mattered more than complete analytics, you'd switch the push lane to <code>try_send</code> and count drops, or run browser fan-out in its own consumer group.</p>
+</div>
+
+<h2 id="analytics">Build it, part 3: analytics, an actor with a ring of buckets</h2>
+<p>Analytics receives batches over gRPC, keeps live aggregates, and serves them to the dashboard. Three building blocks: a sliding window, an actor that owns all mutable state, and two thin network layers on top.</p>
+
+<ol class="steps">
+<li><h4>A sliding window as a ring buffer of time buckets</h4>
+<p>"How many events in the last 15 minutes?" sounds like you'd need every timestamp. You don't. Chop time into fixed buckets (1 second, say) and keep only the last N counters in a circular array. Each cell also remembers <em>which</em> time slot it holds, so a stale cell is recognised and recycled on the next write. Memory is O(N) whatever the event rate, inserts are O(1), and the window slides for free.</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (trimmed)</figcaption>
+<pre><code class="language-rust">/// Marks a never-used bucket. Any real slot is greater.
+const EMPTY: i64 = i64::MIN;
+
+#[derive(Debug, Clone, Copy)]
+struct Bucket&lt;const K: usize&gt; {
+    slot: i64,
+    counts: [u64; K],
+}
+
+#[derive(Debug, Clone)]
+pub struct SlidingWindow&lt;const K: usize&gt; {
+    width: i64,
+    buckets: Box&lt;[Bucket&lt;K&gt;]&gt;,
+}
+
+impl&lt;const K: usize&gt; SlidingWindow&lt;K&gt; {
+    /// Count one event at `ts_secs` (Unix seconds) in counter `k`.
+    /// Returns `false` if the event is too old to fit (its cell already holds
+    /// a newer slot), which only happens for events older than the capacity.
+    pub fn record(&amp;mut self, ts_secs: i64, k: usize) -&gt; bool {
+        // div_euclid/rem_euclid instead of / and %: correct for negative
+        // timestamps too (-1 / 60 == 0 in Rust, but -1 div_euclid 60 == -1).
+        let slot = ts_secs.div_euclid(self.width);
+        let idx = slot.rem_euclid(self.buckets.len() as i64) as usize;
+        let bucket = &amp;mut self.buckets[idx];
+        if bucket.slot &lt; slot {
+            // stale (or empty) cell: recycle it for the new slot
+            *bucket = Bucket { slot, counts: [0; K] };
+        } else if bucket.slot &gt; slot {
+            return false;
+        }
+        bucket.counts[k] += 1;
+        true
+    }
+
+    /// Sum of the buckets covering the last `window_secs` up to and including
+    /// `now_secs`'s bucket. Windows longer than the capacity are clamped.
+    pub fn sum(&amp;self, now_secs: i64, window_secs: i64) -&gt; [u64; K] {
+        let now_slot = now_secs.div_euclid(self.width);
+        let n = (window_secs / self.width).clamp(1, self.buckets.len() as i64);
+        let oldest = now_slot - n + 1;
+        let mut total = [0u64; K];
+        for b in self.buckets.iter().filter(|b| (oldest..=now_slot).contains(&amp;b.slot)) {
+            for (t, c) in total.iter_mut().zip(b.counts) {
+                *t += c;
+            }
+        }
+        total
+    }
+}</code></pre></figure>
+<p><code>const K: usize</code> is a <strong>const generic</strong>: the number of counters per bucket is part of the type. <code>SlidingWindow&lt;4&gt;</code> counts the four event types (900 buckets of 1 s = 15 minutes), <code>SlidingWindow&lt;1&gt;</code> counts sign-ups per minute (30 buckets of 60 s). <code>[u64; K]</code> lives inline in each bucket, so there's no heap allocation per bucket, and the criterion benchmark later clocks a <code>record</code> at about 2.5 ns.</p>
+<p>Window math is the kind of code where off-by-one bugs hide for months, so instead of a dozen hand-picked examples, we state the <em>property</em> and let proptest hunt for counter-examples:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/window.rs (proptests)</figcaption>
+<pre><code class="language-rust">proptest! {
+    /// THE property: whatever order events arrive in, the window total
+    /// equals a brute-force count of events inside the window.
+    #[test]
+    fn sum_matches_brute_force(
+        mut events in proptest::collection::vec((0i64..3_000, 0usize..3), 0..500),
+        window in 1i64..=900,
+        shuffle in any::&lt;bool&gt;(),
+    ) {
+        if !shuffle { events.sort_unstable(); }
+        let mut w = SlidingWindow::&lt;3&gt;::new(1, 900);
+        for &amp;(ts, k) in &amp;events { w.record(ts, k); }
+
+        let now = events.iter().map(|e| e.0).max().unwrap_or(0);
+        let mut expected = [0u64; 3];
+        for &amp;(ts, k) in &amp;events {
+            if ts &gt; now - window &amp;&amp; ts &lt;= now { expected[k] += 1; }
+        }
+        prop_assert_eq!(w.sum(now, window), expected);
+    }
+}</code></pre></figure>
+<div class="callout theory">
+  <p class="t">Theory: why out-of-order inserts still pass</p>
+  <p>The shuffled case is the interesting one. An event can only be rejected (<code>record</code> returns <code>false</code>) if its cell already holds a <em>newer</em> slot. But that cell is <code>len</code> slots ahead, so the rejected event is older than the window's full capacity, and therefore can't fall inside any window we're allowed to query (we clamp to the capacity). The property captures that reasoning in one line, and proptest checks it against 256 random cases per run, shrinking any failure down to the smallest input that breaks it. A sibling property checks that the per-minute <code>series</code> adds up to <code>sum</code> over the same span.</p>
+</div>
+</li>
+
+<li><h4>The actor: one owner, channels for everyone else</h4>
+<p>The aggregates are several pieces that must change together: totals, two windows, a HyperLogLog++ sketch for unique customers (precision 14, 16 KiB, about 0.8% standard error), and the latest 20 events. Rather than locks, one task owns all of it, and everyone else sends it messages. That's the <strong>actor model</strong>.</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/actor.rs (trimmed)</figcaption>
+<pre><code class="language-rust">/// Messages the actor understands.
+enum Command {
+    Ingest { events: Vec&lt;CustomerEvent&gt;, reply: oneshot::Sender&lt;usize&gt; },
+    Snapshot { reply: oneshot::Sender&lt;Arc&lt;StatsSnapshot&gt;&gt; },
+}
+
+/// Cheap-to-clone handle (two channel ends) given to gRPC and HTTP handlers.
+#[derive(Clone, Debug)]
+pub struct StatsHandle {
+    tx: mpsc::Sender&lt;Command&gt;,
+    snapshots: watch::Receiver&lt;Arc&lt;StatsSnapshot&gt;&gt;,
+}
+
+impl StatsHandle {
+    /// Apply a batch; resolves once the events are *in the aggregates*, so a
+    /// gRPC ack really means "applied", not just "queued".
+    pub async fn ingest(&amp;self, events: Vec&lt;CustomerEvent&gt;) -&gt; Result&lt;usize, ActorGone&gt; {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Ingest { events, reply })
+            .await
+            .map_err(|_| ActorGone)?;
+        rx.await.map_err(|_| ActorGone)
+    }
+
+    /// The last published snapshot (at most one tick old). Never blocks.
+    pub fn latest(&amp;self) -&gt; Arc&lt;StatsSnapshot&gt; {
+        // borrow() holds a read lock: clone the Arc and release it right away.
+        self.snapshots.borrow().clone()
+    }
+}
+
+async fn run(
+    mut agg: Aggregator,
+    mut rx: mpsc::Receiver&lt;Command&gt;,
+    snapshots: watch::Sender&lt;Arc&lt;StatsSnapshot&gt;&gt;,
+    publish_every: Duration,
+    cancel: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(publish_every);
+    // If we're late (busy), don't fire a burst of catch-up ticks.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            // `biased` = poll branches top to bottom instead of randomly.
+            // Order matters: if `rx` came before `tick`, a constant stream of
+            // commands would starve the tick and the dashboard would freeze
+            // exactly when things get interesting.
+            biased;
+            () = cancel.cancelled() =&gt; break,
+            _ = tick.tick() =&gt; {
+                // Publish even when idle: the windows slide with time.
+                snapshots.send_replace(Arc::new(agg.snapshot(Utc::now())));
+            }
+            cmd = rx.recv() =&gt; {
+                // let-else: `None` means every handle was dropped -&gt; stop.
+                let Some(cmd) = cmd else { break };
+                match cmd {
+                    Command::Ingest { events, reply } =&gt; {
+                        let now = Utc::now();
+                        for event in &amp;events {
+                            agg.ingest(event, now);
+                        }
+                        // The requester may have gone away (stream closed): fine.
+                        let _ = reply.send(events.len());
+                    }
+                    Command::Snapshot { reply } =&gt; {
+                        let _ = reply.send(Arc::new(agg.snapshot(Utc::now())));
+                    }
+                }
+            }
+        }
+    }
+}</code></pre></figure>
+<p>Three channel types, three jobs:</p>
+<ul>
+  <li><strong><code>mpsc</code></strong> (bounded, 1024) is the mailbox. Bounded, so a slow actor pushes back on the gRPC stream, which pushes back on the gateway. Same backpressure chain as before, one more link.</li>
+  <li><strong><code>oneshot</code></strong> carries a reply: "your batch is applied". That's request/response over channels.</li>
+  <li><strong><code>watch</code></strong> holds only the <em>latest</em> value. The actor publishes a fresh <code>Arc&lt;StatsSnapshot&gt;</code> once a second; readers grab it with a refcount bump and never block the writer. A slow reader simply skips intermediate snapshots, which is exactly right for "current state" data.</li>
+</ul>
+<div class="callout human">
+  <p class="t">Why not just a Mutex?</p>
+  <p>I get this question every time. A <code>Mutex&lt;Aggregator&gt;</code> would work, but: HyperLogLog needs <code>&amp;mut</code> even to <em>read</em> the estimate, so readers would serialise with writers anyway; several parts must change together, and one owner means a snapshot is always internally consistent; and readers would contend with the write path. The cost of the actor is that all writes go through one core. The benchmark says a full ingest (windows, HLL, latest list) costs about 48 ns, which is around 21 million events per second on that one core. If it ever became the bottleneck, you'd shard: N actors keyed by <code>customer_id % N</code>, merging snapshots. HyperLogLogs merge losslessly, which is half the reason they exist.</p>
+</div>
+</li>
+
+<li><h4>The tonic service: a bidi stream written as a loop</h4>
+<p>A bidi stream is two independent streams sharing one HTTP/2 stream. We get <code>Streaming&lt;EventBatch&gt;</code> in, and we return any <code>Stream</code> of <code>Result&lt;Ack, Status&gt;</code> out. <code>async_stream::try_stream!</code> lets us write that output stream as a plain loop with <code>yield</code> and <code>?</code>:</p>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/grpc.rs (trimmed)</figcaption>
+<pre><code class="language-rust">#[tonic::async_trait]
+impl EventIngest for IngestService {
+    /// A boxed, pinned stream: we can't name the anonymous type that
+    /// `try_stream!` produces, so we erase it behind `dyn Stream`.
+    type StreamStream = Pin&lt;Box&lt;dyn Stream&lt;Item = Result&lt;Ack, Status&gt;&gt; + Send + 'static&gt;&gt;;
+
+    async fn stream(
+        &amp;self,
+        request: Request&lt;Streaming&lt;EventBatch&gt;&gt;,
+    ) -&gt; Result&lt;Response&lt;Self::StreamStream&gt;, Status&gt; {
+        let mut inbound = request.into_inner();
+        let stats = self.stats.clone();
+
+        let outbound = async_stream::try_stream! {
+            // `message().await?` yields Ok(None) when the client half-closes,
+            // which ends the loop and therefore our response stream too.
+            while let Some(batch) = inbound.message().await? {
+                let (batch_id, events, rejected) = decode(batch);
+                let accepted = stats.ingest(events).await? as u32; // ActorGone -&gt; Status via From
+                yield Ack { batch_id, accepted, rejected };
+            }
+        };
+        Ok(Response::new(Box::pin(outbound)))
+    }
+}</code></pre></figure>
+<p>That <code>?</code> on <code>stats.ingest(events).await?</code> is the <code>From&lt;ActorGone&gt; for Status</code> impl from the errors section doing its job: the domain error becomes <code>UNAVAILABLE</code> without a single <code>match</code>.</p>
+</li>
+
+<li><h4>The axum API: JSON and SSE from a watch channel</h4>
+<figure class="code"><figcaption>rust/crates/event-analytics/src/http.rs (excerpt)</figcaption>
+<pre><code class="language-rust">pub fn router(state: HttpState, cors_allowed_origins: &amp;str) -&gt; Router {
+    Router::new()
+        .route("/api/stats", get(get_stats))
+        .route("/api/stats/stream", get(stream_stats))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .layer(cors(cors_allowed_origins))
+        .with_state(state)
+}
+
+/// `Json&lt;Arc&lt;T&gt;&gt;` works because serde's `rc` feature implements
+/// `Serialize for Arc&lt;T&gt;`; no deep copy of the snapshot.
+async fn get_stats(State(state): State&lt;HttpState&gt;) -&gt; Json&lt;Arc&lt;StatsSnapshot&gt;&gt; {
+    Json(state.stats.latest())
+}
+
+async fn stream_stats(
+    State(state): State&lt;HttpState&gt;,
+) -&gt; Sse&lt;impl Stream&lt;Item = Result&lt;Event, Infallible&gt;&gt;&gt; {
+    let stream = WatchStream::new(state.stats.subscribe())
+        .map(|snapshot| {
+            let json = serde_json::to_string(&amp;*snapshot).unwrap_or_else(|_| "{}".into());
+            Ok(Event::default().data(json))
+        })
+        // SSE responses never end on their own; without this, graceful
+        // shutdown would wait for every open dashboard tab forever.
+        .take_until(state.cancel.cancelled_owned());
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}</code></pre></figure>
+<p>The dashboard runs on another origin (<code>localhost:8085</code>), so the browser asks permission before letting its JavaScript read our responses. That's CORS, configured from <code>CORS_ALLOWED_ORIGINS</code> with <code>tower-http</code>'s <code>CorsLayer</code>, GET only.</p>
+</li>
+</ol>
+
+<h2 id="dashboard">Build it, part 4: the Dioxus dashboard</h2>
+<p>The dashboard is Rust compiled to WebAssembly. If you've done <a href="10-react.html">Chapter 10</a>, Dioxus will feel like React with the serial numbers filed off: components are functions returning <code>Element</code>, written with the <code>rsx!</code> macro instead of JSX. The big difference is state. Dioxus uses <strong>signals</strong>: reading a signal inside a component subscribes that component, writing it re-renders exactly the subscribers. No dependency arrays, no stale closures.</p>
+<p>The best part: the dashboard imports <code>StatsSnapshot</code> from <code>event-core</code>, the very struct analytics serializes. Change a field and the dashboard stops compiling. That's end-to-end type safety without generating a client.</p>
+<figure class="code"><figcaption>rust/crates/analytics-dashboard/src/main.rs (App, trimmed)</figcaption>
+<pre><code class="language-rust">/// Analytics base URL, baked in at compile time:
+/// `ANALYTICS_URL=https://analytics.example.com dx build --release`.
+const API_BASE: &amp;str = match option_env!("ANALYTICS_URL") {
+    Some(url) =&gt; url,
+    None =&gt; "http://localhost:8084",
+};
+
+#[component]
+fn App() -&gt; Element {
+    // Signals are `Copy` handles to reactive state owned by this component.
+    let mut snapshot = use_signal(|| None::&lt;StatsSnapshot&gt;);
+    let mut conn = use_signal(|| Conn::Connecting);
+
+    // The live connection. The coroutine is spawned once and cancelled when
+    // App unmounts; the loop reconnects with backoff when the stream dies.
+    use_coroutine(move |_rx: UnboundedReceiver&lt;()&gt;| async move {
+        let mut attempt = 0u32;
+        loop {
+            let url = format!("{API_BASE}/api/stats/stream");
+            // `async |snap| { ... }` is an async closure (Rust 1.85+): the
+            // callback can itself await, and it borrows the signals mutably.
+            let ended = api::stream_stats(&amp;url, async |snap: StatsSnapshot| {
+                conn.set(Conn::Live);
+                attempt = 0;
+                snapshot.set(Some(snap));
+            })
+            .await;
+            if let Err(e) = ended {
+                dioxus::logger::tracing::warn!("stats stream error: {e}");
+            }
+            attempt += 1;
+            conn.set(Conn::Reconnecting { attempt });
+            gloo_timers::future::TimeoutFuture::new(view::backoff_ms(attempt)).await;
+        }
+    });
+
+    rsx! {
+        document::Stylesheet { href: CSS }
+        main {
+            header {
+                h1 { "Customer events, live" }
+                ConnectionBadge { conn: conn() }
+            }
+            match snapshot() {
+                None =&gt; rsx! { p { class: "muted", "Waiting for the first snapshot from {API_BASE} ..." } },
+                Some(s) =&gt; rsx! { Dashboard { snapshot: s } },
+            }
+        }
+    }
+}</code></pre></figure>
+<p>(The real <code>App</code> also does a one-shot <code>use_resource</code> fetch of <code>/api/stats</code> so the first paint has data before the stream delivers its first frame.) The browser side of SSE goes through <code>gloo-net</code>'s <code>EventSource</code> wrapper, and the callback bound is <code>AsyncFnMut</code>, the async-closure trait:</p>
+<figure class="code"><figcaption>rust/crates/analytics-dashboard/src/main.rs (api module, excerpt)</figcaption>
+<pre><code class="language-rust">pub async fn stream_stats&lt;F&gt;(url: &amp;str, mut on_snapshot: F) -&gt; Result&lt;(), String&gt;
+where
+    F: AsyncFnMut(StatsSnapshot),
+{
+    let mut source = EventSource::new(url).map_err(|e| format!("{e:?}"))?;
+    // Unnamed SSE events arrive with type "message".
+    let mut messages = source.subscribe("message").map_err(|e| format!("{e:?}"))?;
+    while let Some(item) = messages.next().await {
+        let (_, msg) = item.map_err(|e| format!("{e:?}"))?;
+        let Some(text) = msg.data().as_string() else {
+            continue;
+        };
+        match serde_json::from_str::&lt;StatsSnapshot&gt;(&amp;text) {
+            Ok(snap) =&gt; on_snapshot(snap).await,
+            Err(e) =&gt; dioxus::logger::tracing::warn!("bad snapshot JSON: {e}"),
+        }
+    }
+    source.close();
+    Ok(())
+}</code></pre></figure>
+<p>No chart library either. The sign-ups sparkline is an inline SVG <code>polyline</code> whose points come from a pure function, memoised with <code>use_memo</code> so it's only recomputed when the series changes:</p>
+<figure class="code"><figcaption>rust/crates/analytics-dashboard/src/main.rs (Sparkline)</figcaption>
+<pre><code class="language-rust">#[component]
+fn Sparkline(series: Vec&lt;event_core::stats::MinuteBucket&gt;) -&gt; Element {
+    const W: f64 = 300.0;
+    const H: f64 = 80.0;
+    // `use_memo` caches a derived value and recomputes only when its inputs
+    // (here: the props it reads) change.
+    let points = use_memo(use_reactive!(|series| view::sparkline_points(
+        &amp;series, W, H
+    )));
+    let last = series.last().map_or(0, |b| b.count);
+    rsx! {
+        svg { class: "spark", view_box: "0 0 {W} {H}", preserve_aspect_ratio: "none",
+            polyline { points: "{points}", fill: "none", stroke: "currentColor", stroke_width: "2" }
+        }
+        p { class: "muted", "this minute: {last}" }
+    }
+}</code></pre></figure>
+<p><code>view::sparkline_points</code> lives in <code>view.rs</code>, which has no Dioxus and no browser in it, so it's unit-tested natively with plain <code>cargo test</code>. That's the humble object pattern: keep the logic pure and tested, keep the rendering thin.</p>
+<div class="callout warn">
+  <p class="t">Gotchas: Dioxus features and rsx! strings</p>
+  <p>With <code>default-features = false</code> you lose <code>dioxus::logger</code>. We keep the defaults and add a <code>web = ["dioxus/web"]</code> feature that <code>dx serve --platform web</code> enables, while native <code>cargo test</code> builds without a renderer. Also, <code>rsx!</code> format strings can't contain escaped quotes: <code>"{dt.format(\"%H:%M\")}"</code> fails to parse. Compute the string in a <code>let</code> first (that's why there's a separate <code>EventRow</code> component). And if Cargo claims <code>dioxus-logger = ^0.7.10</code> doesn't exist when it clearly does, your sparse index is stale: <code>cargo update</code>.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>use_signal</code> to see every piece of state in the dashboard (there are two)</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens a floating terminal: <code>cd rust/crates/analytics-dashboard &amp;&amp; dx serve --platform web --port 8085</code>. Hide it again with <kbd>Ctrl</kbd>+<kbd>/</kbd> and keep editing; <code>dx</code> hot-reloads <code>rsx!</code> changes</li>
+  <li>rust-analyzer checks the native build without the <code>web</code> feature. To lint what the browser actually gets, run the WASM clippy command from the testing section in the same terminal</li>
+</ul></div>
+
+<h2 id="loadgen">Build it, part 5: a load generator that doesn't lie</h2>
+<p>Claims like "hyperscale" are cheap. <code>loadgen</code> produces real traffic at a fixed rate into Kafka or straight into analytics over gRPC, and measures what happens. It's also the cleanest example of a trait-based <strong>Strategy</strong> in the codebase:</p>
+<figure class="code"><figcaption>rust/crates/loadgen/src/target.rs (excerpt)</figcaption>
+<pre><code class="language-rust">pub trait Target: Send + Sync + 'static {
+    /// Deliver a batch; resolve when the target acknowledged all of it.
+    fn send_batch(
+        &amp;self,
+        events: Vec&lt;CustomerEvent&gt;,
+    ) -&gt; impl Future&lt;Output = anyhow::Result&lt;()&gt;&gt; + Send;
+}
+
+impl Target for KafkaTarget {
+    async fn send_batch(&amp;self, events: Vec&lt;CustomerEvent&gt;) -&gt; anyhow::Result&lt;()&gt; {
+        // enqueue every record into librdkafka, then await all broker acks
+        // concurrently with futures::future::join_all (body trimmed)
+    }
+}</code></pre></figure>
+<p>Why write <code>-&gt; impl Future&lt;...&gt; + Send</code> in the trait instead of <code>async fn</code>? They mean the same thing, but in a public trait <code>async fn</code> gives callers no way to require the future to be <code>Send</code>, which <code>tokio::spawn</code> needs, and the compiler warns about it (<code>async_fn_in_trait</code>). The explicit form promises <code>Send</code> in the signature, and implementors still just write <code>async fn</code>. No <code>#[async_trait]</code>, no <code>Box&lt;dyn Future&gt;</code> per call: <code>drive&lt;T: Target&gt;</code> is monomorphised for each target.</p>
+<p>The driver is <strong>open loop</strong>: every tick it computes how many events <em>should</em> have been sent by now (<code>rate × elapsed</code>), sends the difference as one batch on its own task, and doesn't wait for responses before sending more:</p>
+<figure class="code"><figcaption>rust/crates/loadgen/src/driver.rs (the pacing loop, trimmed)</figcaption>
+<pre><code class="language-rust">let start = Instant::now();
+while start.elapsed() &lt; plan.duration {
+    ticker.tick().await;
+    let due = (plan.rate as f64 * start.elapsed().as_secs_f64().min(plan.duration.as_secs_f64())) as u64;
+    let n = due.saturating_sub(report.sent);
+    if n == 0 {
+        continue;
+    }
+    let batch: Vec&lt;_&gt; = (report.sent..report.sent + n).map(|seq| make_event(seq, plan)).collect();
+    report.sent += n;
+
+    let permit = permits.clone().acquire_owned().await.expect("semaphore never closed");
+    let target = target.clone();
+    tasks.spawn(async move {
+        let t0 = Instant::now();
+        let result = target.send_batch(batch).await;
+        drop(permit);
+        (result, t0.elapsed(), n)
+    });
+    // Collect whatever already finished, without waiting.
+    while let Some(joined) = tasks.try_join_next() {
+        reap(&amp;mut report, joined);
+    }
+}</code></pre></figure>
+<p>A <code>Semaphore</code> caps in-flight batches so a dead target can't make us spawn tasks forever; if it runs dry, the achieved rate drops below the target and the report shows it. The <code>JoinSet</code>'s <code>try_join_next()</code> collects finished tasks without blocking the pacing. To measure end-to-end latency, a WebSocket probe subscribes to the gateway (with a backend-style JWT) and records <code>now - occurredAt</code> for each of its own events in an HdrHistogram. Same machine, same clock, so the difference is the true Kafka → gateway → browser latency.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: edition 2024 captures more lifetimes than you meant</p>
+  <p>The probe's <code>connect(url: &amp;str, ...)</code> returns <code>impl Future</code> that the caller spawns. In edition 2024, a returned <code>impl Trait</code> captures <em>every</em> lifetime in scope by default, including <code>url</code>'s, so <code>tokio::spawn</code> refused it ("temporary value dropped while borrowed ... requires <code>'static</code>"). The fix is precise capturing (stable since 1.82): <code>-&gt; anyhow::Result&lt;impl Future&lt;Output = ProbeReport&gt; + use&lt;S&gt;&gt;</code>, which says "this future depends only on the type <code>S</code>", true because we're done with <code>url</code> once connected.</p>
+</div>
+
+<h2 id="testing">Prove it: 62 tests, from ring buffers to a real broker</h2>
+<p>The test suite follows the same pyramid as <a href="03-testing-strategy.html">Chapter 3</a>, with a Rust accent. Unit tests live in the same file as the code (<code>#[cfg(test)] mod tests</code>), so they can reach private items like <code>Buffers</code>. Integration tests live in each crate's <code>tests/</code> folder and only see the public API, exactly like an outside user.</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Layer</th><th>Count</th><th>What it proves</th></tr></thead>
+  <tbody>
+    <tr><td>Unit (event-core)</td><td>21</td><td>serde contract incl. JSONB key order and unknown types, proto conversions, JWT incl. the Java-signed token, figment env overrides via <code>Jail</code>, the <code>eventually</code> helper</td></tr>
+    <tr><td>Unit (analytics, gateway, proto, dashboard, loadgen)</td><td>24</td><td>window math + 2 proptests, HLL within 2% on 100k ids, actor lifecycle, Hub fan-out/lag/backpressure, token extraction order, sparkline geometry, HDR quantiles, pacing</td></tr>
+    <tr><td>In-process gRPC</td><td>2 + 1</td><td>a tonic server on port 0 and a real client: acks per batch (incl. a malformed event), 4 concurrent clients × 250 batches; loadgen at 20k ev/s for 0.5 s</td></tr>
+    <tr><td>HTTP API</td><td>3</td><td><code>insta</code> JSON snapshot of <code>/api/stats</code>, SSE frames, CORS allow/deny, graceful shutdown with an SSE stream open</td></tr>
+    <tr><td>WS/SSE end to end</td><td>7</td><td>a real actix server + <code>tokio-tungstenite</code>: query-token and subprotocol auth, 401s, 503 + <code>Retry-After</code> + slot release, Close 1001 on shutdown</td></tr>
+    <tr><td>Pusher chaos</td><td>2</td><td>stream killed mid-run → replay, no loss; analytics down at start → buffered, delivered later</td></tr>
+    <tr><td>Pipeline</td><td>1</td><td>gateway → analytics in-process + WS: 300 events, order, counts, HLL ≈ 300</td></tr>
+    <tr><td>Real Kafka</td><td>1</td><td>testcontainers <code>apache/kafka:4.4.0</code>: 30 events + 1 poison pill → WS sees 30, analytics counts 30, DLT holds the pill</td></tr>
+  </tbody>
+</table></div>
+
+<h3>The helper that makes async tests readable</h3>
+<p>Async systems are eventually consistent, so tests need "wait until this becomes true, or fail after a timeout". Here it is, built on an async closure bound:</p>
+<figure class="code"><figcaption>rust/crates/event-core/src/testing.rs</figcaption>
+<pre><code class="language-rust">/// `F: AsyncFnMut() -&gt; bool` is an **async closure** bound (stable since Rust
+/// 1.85). Callers write `eventually(t, async || stats().total == 3)`, and
+/// unlike the old `F: FnMut() -&gt; Fut` trick, the returned future may borrow
+/// from the closure's captures.
+pub async fn eventually&lt;F&gt;(timeout: Duration, mut check: F) -&gt; bool
+where
+    F: AsyncFnMut() -&gt; bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await {
+            return true;
+        }
+        if tokio::time::Instant::now() &gt;= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}</code></pre></figure>
+<p>It's the Rust cousin of Awaitility from the Java chapters, in 15 lines.</p>
+
+<h3>Chaos test: kill the stream, lose nothing</h3>
+<p>To test the pusher's replay we implement the <em>generated</em> <code>EventIngest</code> trait ourselves: a fake analytics server that records every event it acks and can be told to blow up the next batch. This is the test I'd show anyone who doubts that "no loss on reconnect" is real:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/tests/pusher.rs (excerpt)</figcaption>
+<pre><code class="language-rust">#[tonic::async_trait]
+impl EventIngest for Recorder {
+    type StreamStream = Pin&lt;Box&lt;dyn Stream&lt;Item = Result&lt;Ack, Status&gt;&gt; + Send&gt;&gt;;
+
+    async fn stream(
+        &amp;self,
+        req: Request&lt;Streaming&lt;EventBatch&gt;&gt;,
+    ) -&gt; Result&lt;Response&lt;Self::StreamStream&gt;, Status&gt; {
+        let mut inbound = req.into_inner();
+        let me = self.clone();
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(batch) = inbound.message().await? {
+                *me.batches_received.lock().unwrap() += 1;
+                if me.fail_next.swap(false, Ordering::SeqCst) {
+                    Err(Status::unavailable("chaos monkey"))?;
+                }
+                let n = batch.events.len() as u32;
+                me.acked_ids.lock().unwrap().extend(batch.events.into_iter().map(|e| e.event_id));
+                yield Ack { batch_id: batch.batch_id, accepted: n, rejected: 0 };
+            }
+        })))
+    }
+}
+
+#[tokio::test]
+async fn replays_unacked_batches_after_the_stream_breaks() -&gt; anyhow::Result&lt;()&gt; {
+    let cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let recorder = Recorder::default();
+    tokio::spawn(serve(listener, recorder.clone(), cancel.clone()));
+
+    let gw = event_gateway::start(gateway_config(port), cancel.clone()).await?;
+
+    let mut sent = HashSet::new();
+    for wave in 0..5 {
+        if wave == 2 {
+            recorder.fail_next.store(true, Ordering::SeqCst); // break the stream mid-run
+        }
+        for i in 0..10 {
+            let e = CustomerEvent::new(EventType::CustomerUpdated, wave * 10 + i, "n", "e");
+            sent.insert(e.event_id.to_string());
+            gw.hub.publish(e).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let delivered = eventually(Duration::from_secs(5), async || {
+        *recorder.acked_ids.lock().unwrap() == sent
+    })
+    .await;
+    assert!(delivered, "acked {} of {} events", recorder.acked_ids.lock().unwrap().len(), sent.len());
+    // The failed batch was received once, then again after the reconnect.
+    assert!(*recorder.batches_received.lock().unwrap() &gt; 5);
+
+    cancel.cancel();
+    gw.wait().await
+}</code></pre></figure>
+<p>Notice the test returns <code>anyhow::Result&lt;()&gt;</code>, so setup steps use <code>?</code> instead of <code>.unwrap()</code> everywhere, and that it ends with <code>gw.wait().await</code>: graceful shutdown is part of what's tested, not an afterthought. Its sibling starts the gateway with <em>nothing</em> listening on the analytics port, publishes 25 events, waits 400 ms while backoff kicks in, then brings the fake server up and asserts all 25 arrive.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Open <code>tests/pusher.rs</code>, put the cursor inside <code>replays_unacked_batches_after_the_stream_breaks</code> and press <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd>: neotest runs just that test through rustaceanvim's adapter. <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows its output, including the "analytics unreachable" warnings during the chaos</li>
+  <li><code>:RustLsp testables</code> lists the tests rust-analyzer knows about in a picker; <code>:RustLsp runnables</code> does the same for binaries and benches. Pick <code>event-gateway</code> to run the service with the right cargo command</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the neotest summary tree for the whole crate; <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> reruns the last test after you change something</li>
+</ul></div>
+
+<h3>The real broker: testcontainers and tmpfs</h3>
+<p>Mocks can't tell you whether your consumer config actually works against Kafka 4.4. So one test starts a real broker in Docker, same image as the compose file, with its data directory on a tmpfs mount so nothing touches Docker's disk:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/tests/kafka_e2e.rs (setup, excerpt)</figcaption>
+<pre><code class="language-rust">// 1. Broker. `with_jvm_image` = apache/kafka (not -native); pin the tag we
+//    already have locally so nothing gets pulled.
+let kafka = Kafka::default()
+    .with_jvm_image()
+    .with_tag("4.4.0")
+    .with_env_var("KAFKA_LOG_DIRS", "/tmp/kraft-combined-logs")
+    .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
+    .with_mount(
+        Mount::tmpfs_mount("/tmp/kraft-combined-logs")
+            .with_mode(0o1777)
+            .with_size("256m"),
+    )
+    // the JVM's GC log goes to /opt/kafka/logs, which this image doesn't ship
+    .with_mount(
+        Mount::tmpfs_mount("/opt/kafka/logs")
+            .with_mode(0o1777)
+            .with_size("64m"),
+    )
+    .start()
+    .await?;
+let bootstrap = format!("127.0.0.1:{}", kafka.get_host_port_ipv4(KAFKA_PORT).await?);</code></pre></figure>
+<p>Then it creates the topics (3 partitions, like compose), starts analytics and the gateway in-process, connects a WebSocket client, and produces 30 events shaped exactly like the backend's outbox payload, <em>keys in JSONB order</em>, plus one <code>{this is not json</code>. It asserts that the WebSocket sees all 30 event ids, analytics counts 30, the DLT holds the pill with its original key and an <code>x-exception-message</code> header containing <code>not a valid CustomerEvent</code>, and <code>/health</code> reports <code>consumed: 30, poisonPills: 1</code>.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: the testcontainers Kafka module has opinions</p>
+  <p>It defaults to <code>apache/kafka-native:3.8.0</code>. <code>.with_jvm_image().with_tag("4.4.0")</code> reuses the image you already have (which mattered here: the Docker disk was full, so pulling wasn't an option). The JVM image then died with <code>Error opening log file '/opt/kafka/bin/../logs/kafkaServer-gc.log'</code>, hence the second tmpfs mount. Both mounts need <code>.with_mode(0o1777)</code> because the broker runs as uid 1000 and tmpfs is root-owned.</p>
+</div>
+
+<h3>Lint like CI does</h3>
+<p>Clippy is Rust's linter, and it's good enough that we treat every warning as an error. The dashboard gets a second pass compiled for WASM, because code behind the <code>web</code> feature is invisible to a native build:</p>
+<figure class="code"><figcaption>Terminal (from rust/)</figcaption>
+<pre><code class="language-bash">cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p analytics-dashboard --target wasm32-unknown-unknown --features web -- -D warnings</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> for a vertical split, then <code>:term cargo clippy --workspace --all-targets -- -D warnings</code> to keep the full output beside your code. <kbd>Ctrl</kbd>+<kbd>h</kbd> goes back to the code window</li>
+  <li>rust-analyzer runs a check on save and shows the results as diagnostics (set its <code>check.command</code> to <code>clippy</code> to get clippy lints there too), so <kbd>]</kbd><kbd>d</kbd> / <kbd>[</kbd><kbd>d</kbd> walk through them in the buffer and <kbd>Space</kbd><kbd>c</kbd><kbd>d</kbd> shows the full message for the current line</li>
+  <li>Many clippy lints come with a fix: <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on the squiggle offers it. <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> opens the workspace-wide list in trouble</li>
+</ul></div>
+<div class="callout warn">
+  <p class="t">Gotchas from the lint and bench trenches</p>
+  <p><strong>Clippy <code>result_large_err</code></strong> fires on <code>figment::Jail</code> test closures because <code>figment::Error</code> is 208 bytes. It's allowed on that one test module with a comment, and the public <code>config::load</code> returns <code>Box&lt;figment::Error&gt;</code>. <strong>Criterion + libtest</strong>: <code>cargo bench -- --warm-up-time 1</code> failed with <code>Unrecognized option</code> because the library's unit-test harness receives the flags too; <code>[lib] bench = false</code> fixes it. <strong>Cargo 1.100</strong> added lints like <code>unused_workspace_dependencies</code> and <code>missing_lints_inheritance</code>; every member has <code>[lints] workspace = true</code> so the workspace rules apply everywhere.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: the whole suite, real Kafka included</p>
+  <p>With Docker running, from <code>rust/</code>. A cold run takes a minute or so of compilation; the Kafka test itself takes about 7.5 seconds. Output filtered to the result lines (the five trailing <code>0 passed</code> lines are doc-tests and empty binary harnesses):</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd rust &amp;&amp; cargo test --workspace 2&gt;&amp;1 | grep -E "Running|test result"
+     Running unittests src/main.rs (target/debug/build/analytics-dashboard/…)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/build/event-analytics/…)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+     Running tests/grpc_ingest.rs (target/debug/build/event-analytics/…)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running tests/http_api.rs (target/debug/build/event-analytics/…)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running unittests src/lib.rs (target/debug/build/event-core/…)
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running unittests src/lib.rs (target/debug/build/event-gateway/…)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+     Running tests/kafka_e2e.rs (target/debug/build/event-gateway/…)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.56s
+     Running tests/pipeline.rs (target/debug/build/event-gateway/…)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+     Running tests/pusher.rs (target/debug/build/event-gateway/…)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+     Running tests/ws_sse.rs (target/debug/build/event-gateway/…)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+     Running unittests src/lib.rs (target/debug/build/events-proto/…)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/build/loadgen/…)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+     Running tests/grpc_load.rs (target/debug/build/loadgen/…)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s</code></pre></figure>
+  <p>3 + 10 + 2 + 3 + 21 + 6 + 1 + 1 + 2 + 7 + 2 + 3 + 1 = <strong>62 passed, 0 failed</strong>. If <code>kafka_e2e</code> fails with a Docker error, check that Docker is running; everything else needs no external services. <code>cargo nextest run --workspace</code> works too and runs each test in its own process.</p>
+</div>
+
+<h3>CI</h3>
+<p><code>.github/workflows/rust-ci.yml</code> runs only when <code>rust/**</code> changes. <code>rustup</code> reads <code>rust-toolchain.toml</code>, so CI builds with the same 1.100.1 you do. Docker is available on <code>ubuntu-latest</code>, so the testcontainers test runs there without service containers.</p>
+<figure class="code"><figcaption>.github/workflows/rust-ci.yml (steps, excerpt)</figcaption>
+<pre><code class="language-yaml">      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy (all crates, tests, benches)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (dashboard for WASM)
+        run: cargo clippy -p analytics-dashboard --target wasm32-unknown-unknown --features web -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Benches compile
+        run: cargo bench --workspace --no-run</code></pre></figure>
+
+<h2 id="hyperscale">Hyperscale, measured: real numbers and how to read them</h2>
+<p>Here's what actually happened on the author's Mac (Apple Silicon, Docker Desktop, single-node Kafka 4.4.0 with tmpfs storage, release builds). Each run is 20 seconds of open-loop load from <code>loadgen</code> into Kafka (<code>linger.ms=5</code>, <code>acks=all</code>), with the WebSocket probe measuring end to end and the analytics totals diffed before and after.</p>
+<figure class="code"><figcaption>Terminal (one of the runs)</figcaption>
+<pre><code class="language-bash">./target/release/loadgen --rate 20000 --duration 20s --analytics-url http://localhost:8084 \
+    kafka --bootstrap 127.0.0.1:49092 --ws-url ws://localhost:8083/ws/events
+== loadgen -&gt; Kafka 127.0.0.1:49092 topic customer.events: 20000 ev/s for 20s (linger 5 ms, acks=all)
+sent            400000 events in 20.01 s = 19990 ev/s  (acked 400000, failed 0)
+Kafka producer (send -&gt; broker ack, per batch): p50 7.59 ms  p99 146.43 ms  p99.9 326.40 ms  max 337.41 ms  (n=1988)
+gateway WS      received 400000 / 400000 acked  (missed via resync: 0)
+end-to-end      Kafka -&gt; gateway -&gt; WebSocket: p50 8.25 ms  p99 142.08 ms  p99.9 319.49 ms  max 349.69 ms  (n=400000)
+analytics       +400000 events counted (totals 240050 -&gt; 640050), unique customers ~100037, 18194 ev/s at the end</code></pre></figure>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Offered rate</th><th>Events</th><th>WS received</th><th>Producer ack p50 / p99</th><th>End to end p50</th><th>p99</th><th>p99.9</th></tr></thead>
+  <tbody>
+    <tr><td>2,000/s (first run, cold)</td><td>40,000</td><td>40,000</td><td>7.60 / 4866 ms</td><td>8.01 ms</td><td>4829 ms</td><td>5014 ms</td></tr>
+    <tr><td>2,000/s (rerun)</td><td>40,000</td><td>40,000</td><td>7.50 / 820 ms</td><td>8.04 ms</td><td>811 ms</td><td>990 ms</td></tr>
+    <tr><td>10,000/s</td><td>200,000</td><td>200,000</td><td>7.02 / 141 ms</td><td>7.39 ms</td><td>131 ms</td><td>310 ms</td></tr>
+    <tr><td>20,000/s</td><td>400,000</td><td>400,000</td><td>7.59 / 146 ms</td><td>8.25 ms</td><td>142 ms</td><td>319 ms</td></tr>
+    <tr><td>50,000/s</td><td>1,000,000</td><td>1,000,000</td><td>7.26 / 819 ms</td><td>8.04 ms</td><td>838 ms</td><td>1007 ms</td></tr>
+  </tbody>
+</table></div>
+<div class="tiles">
+  <div class="tile"><b>0</b><span>events lost at any rate (WS and analytics)</span></div>
+  <div class="tile"><b>~8 ms</b><span>end-to-end p50, Kafka to browser</span></div>
+  <div class="tile"><b>~0.5 ms</b><span>added by the gateway at p50</span></div>
+  <div class="tile"><b>200k/s</b><span>gRPC straight into analytics, ack p99 1.6 ms</span></div>
+</div>
+
+<h3>Reading it like an engineer</h3>
+<ul>
+  <li><strong>No loss, anywhere.</strong> At every rate, every produced event reached the WebSocket probe, and the analytics deltas match. Zero resync frames: the probe never fell behind the 4096-frame ring.</li>
+  <li><strong>The gateway costs about half a millisecond.</strong> End-to-end p50 (8.0 ms) minus the producer's own ack p50 (7.5 ms). Most of those 7.5 ms are <code>linger.ms=5</code>, the producer deliberately waiting to fill bigger batches.</li>
+  <li><strong>The tail belongs to the producer and broker, not to us.</strong> End-to-end p99 tracks the producer's ack p99 almost exactly: 142 vs 146 ms at 20k/s, 838 vs 819 ms at 50k/s. If the gateway were the bottleneck, end-to-end would be much worse than the producer's acks. At a gentle 800 ev/s the producer p99 was 9 ms.</li>
+  <li><strong>That 5-second tail on the first run</strong> came from a cold start: the first ~1% of batches were slow while a freshly started broker and producer warmed up. The rerun at the same rate showed ~0.8 s. Treat tail numbers from a single-node Kafka in Docker Desktop with healthy suspicion, and say so when you report them. I just did.</li>
+</ul>
+<p>And straight into analytics over gRPC, no Kafka in the way:</p>
+<figure class="code"><figcaption>Terminal (gRPC direct mode)</figcaption>
+<pre><code class="language-bash">== loadgen -&gt; gRPC http://localhost:50051: 50000 ev/s for 20s
+sent            1000000 events in 20.00 s = 49995 ev/s  (acked 1000000, failed 0)
+gRPC ingest (send -&gt; analytics ack, per batch): p50 0.53 ms  p99 2.41 ms  p99.9 6.82 ms  max 11.63 ms  (n=2000)
+
+== loadgen -&gt; gRPC http://localhost:50051: 200000 ev/s for 20s
+sent            4000000 events in 20.00 s = 199958 ev/s  (acked 4000000, failed 0)
+gRPC ingest (send -&gt; analytics ack, per batch): p50 1.18 ms  p99 1.62 ms  p99.9 5.95 ms  max 10.49 ms  (n=2001)</code></pre></figure>
+<p>Four million events in 20 seconds, each 100-event batch acked within 1.6 ms at p99, and "acked" means applied to the windows, the HLL and the latest list. After about 6.7 million events the gateway's resident memory was ~37 MB and analytics' ~146 MB.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: percentiles, and the lie called coordinated omission</p>
+  <p><strong>p99 = 142 ms</strong> means 99% of events arrived within 142 ms and 1% took longer. Averages hide that 1%, and at 20,000 events per second, 1% is 200 events <em>every second</em>. That's why we report p50 (the typical case), p99 and p99.9 (the bad days), and max. HdrHistogram records every sample in bounded memory with fixed relative precision, so the percentiles are real, not estimated from a sample.</p>
+  <p><strong>Coordinated omission</strong> is how most homemade benchmarks lie. A <em>closed-loop</em> tester sends a request, waits for the answer, then sends the next. When the server stalls for a second, the tester stops sending for that second, so the stall shows up as <em>one</em> slow sample instead of the thousands of requests that real users would have sent and that would all have waited. The server's bad moment gets edited out. Our driver is <strong>open loop</strong>: it computes how many events should have gone out by now and sends them whether or not earlier ones were answered, so a stall hits every event it should.</p>
+</div>
+
+<h3>Micro-benchmarks with criterion</h3>
+<figure class="code"><figcaption>Terminal (cargo bench -p event-core -p event-analytics -- --warm-up-time 1 --measurement-time 3)</figcaption>
+<pre><code class="language-bash">analytics_hot_path/window_record
+                        time:   [2.5349 ns 2.5453 ns 2.5575 ns]
+                        thrpt:  [391.00 Melem/s 392.88 Melem/s 394.49 Melem/s]
+analytics_hot_path/aggregator_ingest
+                        time:   [46.978 ns 47.640 ns 48.529 ns]
+                        thrpt:  [20.606 Melem/s 20.991 Melem/s 21.287 Melem/s]
+aggregator_snapshot     time:   [2.3864 µs 2.4276 µs 2.4840 µs]
+gateway_hot_path/json_parse
+                        time:   [350.31 ns 355.66 ns 363.22 ns]
+                        thrpt:  [2.7531 Melem/s 2.8117 Melem/s 2.8546 Melem/s]
+gateway_hot_path/json_to_proto
+                        time:   [402.29 ns 404.66 ns 407.65 ns]
+                        thrpt:  [2.4531 Melem/s 2.4712 Melem/s 2.4858 Melem/s]</code></pre></figure>
+<p>The three numbers in brackets are criterion's confidence interval: lower bound, best estimate, upper bound. Parsing a Kafka JSON event costs ~0.36 µs (2.8 million per second per core); a window insert 2.5 ns; a full aggregator ingest ~48 ns. Building a snapshot takes 2.4 µs, and we do that once a second. The actor isn't anywhere near being the bottleneck; the broker is.</p>
+
+<h3>Scaling out: what "more gateways" really means</h3>
+<p>One gateway on a laptop did 50k events/s without breaking a sweat, but production wants redundancy and more connections than one box holds. Two different things need to scale, and they scale differently:</p>
+<ul>
+  <li><strong>The analytics push</strong> scales with Kafka's consumer group. Add gateway instances with the same <code>group.id = event-gateway</code> and Kafka splits the partitions between them (cooperative-sticky, so a rebalance only moves the partitions that must move). The ceiling is the partition count: <code>customer.events</code> has 3, so a fourth instance would sit idle. More throughput means more partitions first.</li>
+  <li><strong>Browser fan-out</strong> is trickier, and it's the bit people get wrong. With a shared group, instance A only receives A's partitions, so a browser connected to A sees roughly a third of the events. For a feed where every browser sees everything, each instance must read <em>all</em> partitions: give each instance its own group (say <code>event-gateway-${POD_NAME}</code>) for the browser lane, and let only one shared group push to analytics. Put the instances behind a load balancer with WebSocket support; connections are long-lived, so "sticky" mostly means "don't kill the connection on every deploy" (drain gracefully, which we already do with Close 1001, and let clients reconnect with backoff).</li>
+  <li>If browsers only care about <em>their</em> customer, flip it around: route each browser to the instance that owns that customer's partition (the key is <code>customerId</code>), and the shared group works for both lanes.</li>
+</ul>
+
+<div class="quiz" data-answer="a">
+  <p class="q">At 50k ev/s, end-to-end p99 was 838 ms while the producer's own ack p99 was 819 ms. What's the most reasonable conclusion?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The tail comes from the producer and broker; the gateway adds very little on top.</button>
+    <button data-k="b" type="button">The gateway is the bottleneck and needs more actix workers.</button>
+    <button data-k="c" type="button">The WebSocket probe is too slow and lagged behind the ring buffer.</button>
+  </div>
+  <p class="explain">If the gateway were the bottleneck, end-to-end latency would be far above the time Kafka took to accept the records. Instead the two curves track each other within a few percent, and the p50s differ by only ~0.5 ms. The probe didn't lag either: "missed via resync: 0". To shrink the tail you'd tune the producer and broker (a real multi-node cluster, not Docker Desktop), not the gateway.</p>
+</div>
+
+<h2 id="run">Run it</h2>
+<p>You need Rust via <code>rustup</code> (the toolchain file installs 1.100.1 for you), <code>cmake</code> and a C compiler for librdkafka (<code>brew install cmake</code>), and Docker for Kafka. No <code>protoc</code>.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash"># 1. Kafka from the root compose file (host port 9092)
+docker compose up -d kafka
+
+# 2. analytics: gRPC :50051, HTTP :8084
+cd rust
+cargo run --release -p event-analytics
+
+# 3. gateway: HTTP :8083 (second terminal)
+KAFKA_BOOTSTRAP_SERVERS=localhost:9092 ANALYTICS_GRPC_URL=http://localhost:50051 \
+  cargo run --release -p event-gateway
+
+# 4. dashboard: the dx CLI version must match the dioxus crate's minor version
+cargo install dioxus-cli --version 0.7.12 --locked
+cd crates/analytics-dashboard &amp;&amp; dx serve --platform web --port 8085
+# open http://localhost:8085
+
+# 5. load: 10k events/s for 20 s, measuring end-to-end latency on the WebSocket
+cargo run --release -p loadgen -- --rate 10000 --duration 20s \
+  --analytics-url http://localhost:8084 \
+  kafka --bootstrap localhost:9092 --ws-url ws://localhost:8083/ws/events</code></pre></figure>
+<p>Register a customer in the React app and watch it appear on the dashboard within a second. To see the raw feed, grab a token from <code>POST /api/v1/auth/login</code> and run <code>curl -N -H "Authorization: Bearer $JWT" localhost:8083/sse/events</code>. Gateway and analytics both expose <code>/health</code> and Prometheus <code>/metrics</code> (look for <code>gateway_push_queue_depth</code> and <code>gateway_broadcast_lagged_total</code> during a load run).</p>
+<p>A production build of the dashboard is static files you can host anywhere:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd rust/crates/analytics-dashboard &amp;&amp; dx build --release --platform web
+ 63.04s  INFO Compiled [184/184]: analytics-dashboard
+ 63.19s  INFO Running wasm-bindgen...
+ 64.26s  INFO wasm-opt installed from Github
+ 65.31s  INFO Client build completed successfully! path=".../rust/target/dx/analytics-dashboard/release/web/public"</code></pre></figure>
+<p>The WASM bundle is 644 KB (263 KB gzipped) plus 60 KB of JS glue. Set <code>ANALYTICS_URL</code> at build time to point it at a real host.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: localhost tries IPv6 first</p>
+  <p>librdkafka logged <code>Connect to ipv6#[::1]:49092 failed: Connection refused</code> when the broker container was published on 127.0.0.1 only. It's harmless (it falls back to IPv4) but noisy; use <code>127.0.0.1</code> explicitly. Related: inside the Kafka container, <code>kafka-topics.sh --bootstrap-server localhost:9092</code> timed out because the broker advertises the <em>host</em> address. Create topics from the host instead.</p>
+</div>
+
+<h3>Docker and compose</h3>
+<p>Both services have multi-stage Dockerfiles built from <code>rust/</code> with <strong>cargo-chef</strong>, which splits the build so Docker can cache the (slow) dependency compile in its own layer:</p>
+<figure class="code"><figcaption>rust/crates/event-gateway/Dockerfile (trimmed)</figcaption>
+<pre><code class="language-docker">FROM rust:1.100.1-bookworm AS chef
+ENV RUSTUP_TOOLCHAIN=1.100.1
+RUN cargo install cargo-chef --locked
+WORKDIR /app
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+# librdkafka is compiled from source by rdkafka's `cmake-build` feature.
+# protoc is NOT needed: events-proto uses a vendored binary.
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends cmake &amp;&amp; rm -rf /var/lib/apt/lists/*
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json -p event-gateway
+COPY . .
+RUN cargo build --release -p event-gateway --bin event-gateway
+
+# debian slim rather than distroless: librdkafka links the system zlib
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends ca-certificates &amp;&amp; rm -rf /var/lib/apt/lists/* \
+    &amp;&amp; useradd --system --uid 10001 gateway
+COPY --from=builder /app/target/release/event-gateway /usr/local/bin/event-gateway
+USER gateway
+EXPOSE 8083
+ENTRYPOINT ["/usr/local/bin/event-gateway"]</code></pre></figure>
+<p>Analytics doesn't touch Kafka, so it gets the even smaller <code>gcr.io/distroless/cc-debian12:nonroot</code> runtime image. The root <code>docker-compose.yml</code> has both services: <code>event-analytics</code> on host port 8084 (gRPC 50051 stays on the compose network, only the gateway talks to it) and <code>event-gateway</code> on 8083, reading <code>kafka:29092</code> with a bash <code>/dev/tcp</code> healthcheck since the slim image has no curl.</p>
+<figure class="code"><figcaption>docker-compose.yml (event-gateway, excerpt)</figcaption>
+<pre><code class="language-yaml">  event-gateway:
+    container_name: event-gateway
+    image: amigoscode/event-gateway
+    build:
+      context: rust
+      dockerfile: crates/event-gateway/Dockerfile
+    environment:
+      HTTP_ADDR: 0.0.0.0:8083
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      ANALYTICS_GRPC_URL: http://event-analytics:50051
+      RUST_LOG: info,rdkafka=warn
+      LOG_FORMAT: json
+    ports:
+      - "8083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      event-analytics:
+        condition: service_started</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Honesty note: the images weren't built here</p>
+  <p>Docker's disk was full on the machine this chapter was written on, so the two images were never actually built. <code>docker compose config -q</code> passes, and every binary was built and run with <code>cargo build --release</code>, but treat the Dockerfiles as reviewed, not battle tested. If <code>docker compose build event-gateway</code> complains, the most likely suspect is a missing system library in the runtime stage.</p>
+</div>
+
+<h2 id="patterns">Design patterns you just used</h2>
+<p>Most of these have a full entry in <a href="19-design-patterns.html">Chapter 19</a>. Here's where each one lives in the Rust code:</p>
+<div class="scroll"><table class="stack">
+  <thead><tr><th>Pattern</th><th>Where</th><th>Why it's there</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Actor</strong></td><td><code>event-analytics/src/actor.rs</code></td><td>One owner of multi-part mutable state; messages in, snapshots out. No locks, consistent reads</td></tr>
+    <tr><td><strong>Publish/subscribe hub</strong></td><td><code>event-gateway/src/hub.rs</code></td><td>One publisher, N independent subscribers, serialize once, share bytes</td></tr>
+    <tr><td><strong>Bounded queue / backpressure</strong></td><td>Hub → pusher, actor mailbox, inflight cap</td><td>A slow consumer slows the producer instead of exhausting memory</td></tr>
+    <tr><td><strong>Retry with exponential backoff + jitter</strong></td><td><code>pusher.rs</code> (backon)</td><td>Recovers from outages without a thundering herd</td></tr>
+    <tr><td><strong>Circuit-breaker-ish reconnect</strong></td><td><code>pusher.rs</code> precondition branch</td><td>Stop pulling work while the downstream is unavailable</td></tr>
+    <tr><td><strong>Strategy via traits</strong></td><td><code>loadgen/src/target.rs</code></td><td>One driver, two targets (Kafka, gRPC), resolved at compile time</td></tr>
+    <tr><td><strong>Newtype / RAII guard</strong></td><td><code>GaugeGuard(&amp;'static str)</code>, <code>OwnedSemaphorePermit</code></td><td>Cleanup tied to scope, runs even when a client vanishes</td></tr>
+    <tr><td><strong>Dead letter channel</strong></td><td><code>kafka.rs</code></td><td>Poison pills parked for a human instead of blocking a partition</td></tr>
+    <tr><td><strong>Tolerant reader</strong></td><td><code>event.rs</code> (<code>#[serde(other)]</code>, ignored fields)</td><td>The producer can evolve without breaking consumers</td></tr>
+    <tr><td><strong>Load shedding</strong></td><td>WS/SSE semaphore → 503 + Retry-After</td><td>Refuse politely at the door rather than fall over inside</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: a per-customer rate limit at the gateway</p>
+  <p>A buggy batch job updates customer 42 ten thousand times a minute, and every browser tab drowns in identical "updated" events. Add a per-customer rate limit to the <em>browser</em> lane: at most 5 events per customer per second reach the broadcast ring; extra ones are counted in a metric and dropped. Analytics must still receive every event. Write a unit test first.</p>
+  <details><summary>Hint</summary><p>A <strong>token bucket</strong> per customer: each bucket refills at 5 tokens/s up to a burst of 5; an event costs one token. Keep a <code>HashMap&lt;i64, Bucket&gt;</code> inside the Kafka loop's task (one owner, no lock, like the pusher's buffers), and split <code>Hub::publish</code> so the broadcast send can be skipped while the mpsc send still happens. Think about memory: evict buckets that have been full for a while, or you've built a slow leak keyed by customer id. Pass the current <code>Instant</code> in, so tests don't need to sleep.</p></details>
+  <details><summary>Solution (sketch)</summary>
+<figure class="code"><figcaption>A sketch, not in the repo: rust/crates/event-gateway/src/limit.rs</figcaption>
+<pre><code class="language-rust">use std::{collections::HashMap, time::Instant};
+
+#[derive(Debug)]
+pub struct PerKeyLimiter {
+    rate: f64,  // tokens per second
+    burst: f64, // bucket size
+    buckets: HashMap&lt;i64, (f64, Instant)&gt;, // (tokens, last refill)
+}
+
+impl PerKeyLimiter {
+    pub fn new(rate: f64, burst: f64) -&gt; Self {
+        Self { rate, burst, buckets: HashMap::new() }
+    }
+
+    /// `true` = let it through. `now` is a parameter so tests control time.
+    pub fn allow(&amp;mut self, key: i64, now: Instant) -&gt; bool {
+        let (tokens, last) = self.buckets.entry(key).or_insert((self.burst, now));
+        let refill = now.duration_since(*last).as_secs_f64() * self.rate;
+        *tokens = (*tokens + refill).min(self.burst);
+        *last = now;
+        if *tokens &gt;= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Call every few seconds: drop buckets that are full again (idle keys).
+    pub fn evict_idle(&amp;mut self, now: Instant) {
+        let (rate, burst) = (self.rate, self.burst);
+        self.buckets.retain(|_, (t, last)| *t + now.duration_since(*last).as_secs_f64() * rate &lt; burst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn five_per_second_per_customer() {
+        let mut l = PerKeyLimiter::new(5.0, 5.0);
+        let t0 = Instant::now();
+        assert_eq!((0..10).filter(|_| l.allow(42, t0)).count(), 5);
+        assert!(l.allow(7, t0), "other customers are unaffected");
+        assert!(l.allow(42, t0 + Duration::from_millis(200)), "one token back after 200 ms");
+    }
+}</code></pre></figure>
+  <p>In <code>hub.rs</code>, add <code>publish_with(&amp;self, event, to_browsers: bool)</code>; in the Kafka loop, call it with <code>limiter.allow(event.customer_id, Instant::now())</code> and increment <code>gateway_rate_limited_total</code> when it's <code>false</code>. Analytics still gets everything, because the push lane doesn't look at the flag.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: persist analytics snapshots across restarts</p>
+  <p>Restart analytics and the dashboard drops to zero. Make it survive: write the latest <code>StatsSnapshot</code> to disk every 10 seconds, and seed the totals from it on startup.</p>
+  <details><summary>Hint</summary><p>The <code>watch</code> channel already hands you every snapshot, so persistence is just another subscriber: a task in <code>start()</code>'s <code>JoinSet</code> that loops on <code>select!</code> over an interval and the cancel token, and does a final write on shutdown. Write atomically: <code>tokio::fs::write</code> to <code>stats.json.tmp</code>, then <code>tokio::fs::rename</code>, so a crash mid-write never leaves a half file. Restoring the sliding windows and the HyperLogLog is harder than totals: check whether your HLL crate supports serde before promising unique counts survive.</p></details>
+  <details><summary>Solution (sketch)</summary>
+<figure class="code"><figcaption>A sketch, not in the repo: event-analytics persistence task</figcaption>
+<pre><code class="language-rust">async fn persist(stats: StatsHandle, path: PathBuf, cancel: CancellationToken) -&gt; anyhow::Result&lt;()&gt; {
+    let mut every = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        let stop = tokio::select! {
+            () = cancel.cancelled() =&gt; true,
+            _ = every.tick() =&gt; false,
+        };
+        let json = serde_json::to_vec(&amp;*stats.latest()).context("serializing snapshot")?;
+        let tmp = path.with_extension("json.tmp");
+        tokio::fs::write(&amp;tmp, json).await.with_context(|| format!("writing {tmp:?}"))?;
+        tokio::fs::rename(&amp;tmp, &amp;path).await.context("atomic rename")?;
+        if stop {
+            return Ok(());
+        }
+    }
+}</code></pre></figure>
+  <p>On startup, read the file if it exists and pass the totals into <code>Aggregator::new</code> (add a <code>with_totals</code> constructor). Windows can start empty: after 15 minutes nobody can tell. Test it with a <code>tempfile</code> directory: ingest, cancel, start a new instance from the same path, assert the totals.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 3: push live events into the React app (stretch: WebTransport)</p>
+  <p>Add a "Live activity" panel to the React app from <a href="10-react.html">Chapter 10</a> that shows the last 20 customer events as they happen, straight from the gateway's WebSocket, with the token in the subprotocol. Show a "missed N events" note on a resync frame. Stretch goal: add an HTTP/3 <strong>WebTransport</strong> endpoint to the gateway next to the WebSocket one and compare.</p>
+  <details><summary>Hint</summary><p>Wrap it in a custom hook, <code>useCustomerEvents(token)</code>, that opens the socket in <code>useEffect</code>, closes it in the cleanup function (React's strict mode will mount twice in dev, which is a great test of your cleanup), and reconnects with backoff on close. For the stretch: WebTransport runs over QUIC, so look at the <code>quinn</code>-based crates (<code>wtransport</code> is a popular one) and remember it needs TLS even locally. It shines when you want unreliable datagrams or many independent streams without head-of-line blocking, which is a good conversation to have before you write any code.</p></details>
+  <details><summary>Solution (sketch)</summary>
+<figure class="code"><figcaption>A sketch, not in the repo: frontend/react/src/hooks/useCustomerEvents.js</figcaption>
+<pre><code class="language-jsx">import { useEffect, useState } from "react";
+
+const GATEWAY_WS = import.meta.env.VITE_GATEWAY_WS ?? "ws://localhost:8083/ws/events";
+
+export function useCustomerEvents(token, max = 20) {
+  const [events, setEvents] = useState([]);
+  const [missed, setMissed] = useState(0);
+
+  useEffect(() =&gt; {
+    if (!token) return;
+    let ws;
+    let attempt = 0;
+    let stopped = false;
+    let timer;
+
+    const connect = () =&gt; {
+      // The browser sends "Sec-WebSocket-Protocol: bearer, &lt;jwt&gt;"; the gateway echoes "bearer".
+      ws = new WebSocket(GATEWAY_WS, ["bearer", token]);
+      ws.onopen = () =&gt; { attempt = 0; };
+      ws.onmessage = (msg) =&gt; {
+        const frame = JSON.parse(msg.data);
+        if (frame.kind === "event") {
+          setEvents((prev) =&gt; [frame.event, ...prev].slice(0, max));
+        } else if (frame.kind === "resync") {
+          setMissed((m) =&gt; m + frame.missed);
+        }
+      };
+      ws.onclose = () =&gt; {
+        if (stopped) return;
+        attempt += 1;
+        const delay = Math.min(30000, 500 * 2 ** attempt) * (0.5 + Math.random() / 2); // backoff + jitter
+        timer = setTimeout(connect, delay);
+      };
+    };
+    connect();
+
+    return () =&gt; {
+      stopped = true;
+      clearTimeout(timer);
+      ws?.close(1000, "unmount");
+    };
+  }, [token, max]);
+
+  return { events, missed };
+}</code></pre></figure>
+  <p>Test it with Vitest and a fake <code>WebSocket</code> class assigned to <code>globalThis.WebSocket</code>: assert that the subprotocols are <code>["bearer", token]</code>, that event frames are prepended and capped at 20, and that unmounting closes the socket without scheduling a reconnect. Then the end-to-end proof: register a customer in the UI and see it in the panel.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<div class="tiles">
+  <div class="tile"><b>62</b><span>Rust tests, real Kafka included</span></div>
+  <div class="tile"><b>0</b><span>events lost from 2k to 50k ev/s</span></div>
+  <div class="tile"><b>~37 MB</b><span>gateway RSS after 6.7 M events</span></div>
+  <div class="tile"><b>263 KB</b><span>gzipped Dioxus WASM bundle</span></div>
+</div>
+<ul>
+  <li>A third consumer group joined <code>customer.events</code>; the Spring backend never noticed. That's what pub/sub fan-out buys you.</li>
+  <li>Futures are lazy state machines polled by an executor; <code>select!</code> cancels by dropping, so know which branches are cancel-safe, and put the safety net (like Kafka offsets) one level up when they aren't.</li>
+  <li><code>JoinSet</code> supervises, <code>CancellationToken</code> shuts down, <code>Send + 'static</code> is the price of <code>tokio::spawn</code>, and <code>Pin</code> mostly means <code>pin!</code> or <code>Box::pin</code>.</li>
+  <li>Two lanes, two promises: broadcast for live browsers (lossy, resync), bounded mpsc for analytics (lossless, backpressure to Kafka).</li>
+  <li><code>thiserror</code> enums in libraries, <code>anyhow</code> with <code>.context()</code> in binaries, and <code>From</code>/<code>ResponseError</code> impls to turn domain errors into HTTP and gRPC statuses.</li>
+  <li>The gRPC pusher batches, keeps unacked batches, reconnects with backoff and jitter, and replays: at-least-once on the wire.</li>
+  <li>One actor owns the aggregates; readers get a <code>watch</code> snapshot. Proptest checks the window math against brute force.</li>
+  <li>Measure with an open-loop generator and HdrHistogram; report p50, p99, p99.9 and say where the tail comes from.</li>
+</ul>
+<p>The site supports Vim keys too: <kbd>]</kbd><kbd>]</kbd> and <kbd>[</kbd><kbd>[</kbd> jump between sections if you want to revisit the async theory before the missions.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

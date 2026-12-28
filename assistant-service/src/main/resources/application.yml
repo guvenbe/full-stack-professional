@@ -1,0 +1,84 @@
+server:
+  port: 8082
+
+spring:
+  application:
+    name: assistant-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: jdbc:postgresql://localhost:5332/assistant
+    username: amigoscode
+    password: password
+  flyway:
+    enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      # OUR OWN consumer group: every group gets every event (pub/sub fan-out).
+      # notification-service and the backend's own consumers are not affected by us at all.
+      group-id: assistant-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        spring.json.use.type.headers: false
+        spring.json.value.default.type: com.amigoscode.assistant.activity.CustomerEvent
+        spring.json.trusted.packages: com.amigoscode.assistant.activity
+
+assistant:
+  corpus:
+    # the tutorial chapters are the knowledge base (compose mounts ./tutorial read-only at /corpus)
+    path: ${ASSISTANT_CORPUS_PATH:../tutorial}
+    ingest-on-startup: ${ASSISTANT_INGEST_ON_STARTUP:true}
+  chunking:
+    # token counts are estimates (words x 4/3); see Chunker
+    target-tokens: 350
+    max-tokens: 500
+    overlap-tokens: 50
+  retrieval:
+    top-k: 5          # passages handed to Claude
+    candidates: 40    # how deep each ranked list (vector, keyword) goes before fusion
+    rrf-k: 60         # the "k" in 1 / (k + rank)
+    ef-search: 40     # HNSW search breadth (pgvector default 40); higher = better recall, slower
+  embedding:
+    # all-MiniLM-L6-v2 (ONNX, ~87 MB) + tokenizer are downloaded once and cached here
+    cache-dir: ${ASSISTANT_MODEL_CACHE:${user.home}/.cache/assistant-service/models}
+  llm:
+    # auto: Claude if credentials exist (ANTHROPIC_API_KEY, or an `ant auth login` profile), else retrieval-only
+    provider: ${ASSISTANT_LLM_PROVIDER:auto}
+    model: ${ASSISTANT_LLM_MODEL:claude-opus-5-5}
+    effort: ${ASSISTANT_LLM_EFFORT:medium}
+    max-tokens: 16000
+    stream-max-tokens: 64000
+  kafka:
+    topic: customer.events
+    partitions: 3
+
+app:
+  cors:
+    allowed-origins:
+      - http://localhost:3000
+      - http://localhost:5173
+      - http://localhost:4200
+
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+  mac-algorithm: ${JWT_MAC_ALGORITHM:HS256}
+  issuer: ${JWT_ISSUER:https://amigoscode.com}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  level:
+    ai.djl: WARN

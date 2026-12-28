@@ -1,29 +1,23 @@
-import { createStandaloneToast } from '@chakra-ui/toast'
+// Toast helpers used across the app (unchanged public API: successNotification / errorNotification).
+// Chakra v3: `status` -> `type`, `isClosable` -> `closable`.
+import { toaster } from '../components/ui/toaster.jsx'
 
-const { toast } = createStandaloneToast()
-
-const notification = (title, description, status) => {
-    toast({
+const notification = (title, description, type) => {
+    toaster.create({
         title,
         description,
-        status,
-        isClosable: true,
-        duration: 4000
+        type,
+        closable: true,
+        duration: 4000,
     })
 }
 
-export const successNotification = (title, description) => {
-    notification(
-        title,
-        description,
-        "success"
-    )
-}
+export const successNotification = (title, description) =>
+    notification(title, description, 'success')
 
-export const errorNotification = (title, description) => {
-    notification(
-        title,
-        description,
-        "error"
-    )
-}
+export const errorNotification = (title, description) =>
+    notification(title, description, 'error')
+
+/** Pull a human readable message out of an axios error (network errors have no response!). */
+export const errorMessage = (err) =>
+    err?.response?.data?.message ?? err?.message ?? 'Something went wrong'

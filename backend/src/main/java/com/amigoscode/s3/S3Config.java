@@ -9,17 +9,14 @@ import software.amazon.awssdk.services.s3.S3Client;
 @Configuration
 public class S3Config {
 
-    @Value("${aws.region}")
-    private String awsRegion;
-
-    @Value("${aws.s3.mock}")
-    private boolean mock;
-
+    // @Value on @Bean method parameters instead of fields: no field injection
     @Bean
-    public S3Client s3Client() {
+    public S3Client s3Client(@Value("${aws.region}") String awsRegion,
+                             @Value("${aws.s3.mock}") boolean mock) {
         if (mock) {
             return new FakeS3();
         }
+        // Builder pattern (AWS SDK v2)
         return S3Client.builder()
                 .region(Region.of(awsRegion))
                 .build();

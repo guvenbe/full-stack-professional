@@ -1,0 +1,53 @@
+[package]
+name = "event-analytics"
+description = "gRPC ingest (tonic) + sliding-window aggregates + HTTP/SSE stats API (axum)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+event-core = { workspace = true, features = ["server"] }
+events-proto = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tokio-stream = { workspace = true }
+futures = { workspace = true }
+async-stream = { workspace = true }
+tonic = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+hyperloglogplus = { workspace = true }
+metrics = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+insta = { workspace = true }
+tower = { workspace = true }
+reqwest = { workspace = true }
+uuid = { workspace = true }
+
+# The libtest harness doesn't understand criterion flags such as
+# --warm-up-time, so keep the lib out of `cargo bench`.
+[lib]
+bench = false
+
+[[bin]]
+name = "event-analytics"
+path = "src/main.rs"
+bench = false
+
+[[bench]]
+name = "window"
+harness = false
+
+[lints]
+workspace = true

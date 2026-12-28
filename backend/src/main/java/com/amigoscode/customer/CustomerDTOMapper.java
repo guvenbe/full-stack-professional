@@ -6,6 +6,8 @@ import org.springframework.stereotype.Service;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+// DTO + Mapper: the entity (with password hash, JPA annotations) never leaves the
+// service layer; controllers only see the CustomerDTO record.
 @Service
 public class CustomerDTOMapper implements Function<Customer, CustomerDTO> {
     @Override

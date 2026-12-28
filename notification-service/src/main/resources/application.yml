@@ -1,0 +1,105 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: notification-service
+  datasource:
+    url: jdbc:postgresql://localhost:5332/notification
+    username: amigoscode
+    password: password
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema
+  flyway:
+    enabled: true
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: notification-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer wraps the real deserializer: if JSON parsing fails it
+      # returns null + a header with the exception instead of throwing inside poll(),
+      # which would otherwise fail the same record forever (poison pill loop).
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        # The producer sends plain JSON without __TypeId__ headers -> tell the deserializer the target type
+        spring.json.use.type.headers: false
+        spring.json.value.default.type: com.amigoscode.notification.event.CustomerEvent
+        spring.json.trusted.packages: com.amigoscode.notification.event
+    listener:
+      # Micrometer observation per record: a CONSUMER span that CONTINUES the trace from the
+      # record's traceparent header (written by the backend's KafkaTemplate observation)
+      observation-enabled: true
+    producer:
+      # used by the dead letter publisher
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+
+app:
+  kafka:
+    topic:
+      customer-events: customer.events
+      partitions: 3
+    retry:
+      initial-interval: 1s
+      multiplier: 2.0
+      max-interval: 10s
+      max-retries: 3
+  cors:
+    allowed-origins:
+      - http://localhost:3000
+      - http://localhost:5173
+      - http://localhost:4200
+
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+  # the backend signs explicitly with Jwts.SIG.HS256 -> must match the token's "alg" header
+  mac-algorithm: ${JWT_MAC_ALGORITHM:HS256}
+  issuer: ${JWT_ISSUER:https://amigoscode.com}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  # ---- Observability (Chapter 16): same switches as the backend --------------------
+  # OTLP export is OFF unless OBSERVABILITY_ENABLED=true (tests never need a collector).
+  opentelemetry:
+    otlp:
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+    resource-attributes:
+      service.namespace: full-stack-professional
+      deployment.environment.name: ${DEPLOYMENT_ENVIRONMENT:local}
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  logging:
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  otlp:
+    metrics:
+      export:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+        url: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}/v1/metrics
+        step: 10s
+        base-time-unit: seconds
+  metrics:
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        notification.process: true   # our Observation -> p95/p99 processing time in PromQL
+  observations:
+    enable:
+      spring.security: false

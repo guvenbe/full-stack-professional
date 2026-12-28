@@ -1,0 +1,28 @@
+[package]
+name = "analytics-dashboard"
+description = "Live analytics dashboard: Dioxus 0.7 compiled to WebAssembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dioxus = { version = "0.7.10" }
+# Only the plain serde types (no tokio/tonic/jsonwebtoken): they compile to WASM.
+event-core = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+gloo-net = { version = "0.8.0", default-features = false, features = ["eventsource", "http", "json"] }
+gloo-timers = { version = "0.4.1", features = ["futures"] }
+
+[features]
+# `dx serve --platform web` enables the `web` feature (the Dioxus template
+# convention). Native `cargo test` builds without a renderer, so the pure
+# helper functions can be unit-tested on the host.
+default = []
+web = ["dioxus/web"]
+
+[lints]
+workspace = true

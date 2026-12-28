@@ -1,0 +1,1558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 5: The customer API · Full Stack Greenfield</title>
+<meta name="claude:search" content="Build the customer REST API from scratch: REST semantics (resources, verbs, safety, idempotency, status codes 400/404/409), the Customer domain, records for DTOs, a DTO mapper, the CustomerDao Strategy with an in-memory list implementation, business rules in CustomerService, a CRUD controller, a global exception handler and its catch-all trap, unit tests with Mockito (Mock, ArgumentCaptor, verify) and web slice tests with WebMvcTest, MockMvcTester and MockitoBean, plus ArchUnit layer rules.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 5</p>
+    <h1>The customer API: layers, rules and the tests that pin them down</h1>
+    <p class="lede">We turn the skeleton into a real REST API for customers: create, read, update, delete, with 404s and 409s that mean something. We build it test-first: every rule starts life as a failing Mockito unit test, every endpoint as a failing slice test, and the layers get an architecture test so they stay layers.</p>
+    <div class="meta"><span>~90 min</span><span>REST</span><span>records</span><span>Strategy pattern</span><span>TDD</span><span>Mockito</span><span>MockMvcTester</span><span>ArchUnit</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="An HTTP request flows into CustomerController, then CustomerService, then the CustomerDao interface, which has three interchangeable implementations: list today, JDBC and JPA in Chapter 6. Errors flow back as 404 and 409 through the exception handler.">
+      <defs>
+        <marker id="g05h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g05h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="16" y="20" width="150" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="96" width="150" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="172" width="150" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="16" y="252" width="150" height="46" rx="10" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="224" y="236" width="86" height="40" rx="8" fill="#ff7a1a" fill-opacity=".25" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="324" y="236" width="86" height="40" rx="8" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="424" y="236" width="86" height="40" rx="8" fill="rgb(255 255 255 / .35)" stroke-dasharray="5 4"/>
+        <rect x="300" y="60" width="200" height="90" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M91 66V92" marker-end="url(#g05h-a)"/>
+        <path d="M91 142V168" marker-end="url(#g05h-a)"/>
+        <path d="M91 218V248" marker-end="url(#g05h-a)"/>
+        <path d="M166 275H220" marker-end="url(#g05h-b)" stroke="#ff7a1a"/>
+        <path d="M166 119H296" marker-end="url(#g05h-b)" stroke="#ff7a1a" stroke-dasharray="4 3"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="91" y="47">HTTP request</text>
+        <text x="91" y="123">CustomerController</text>
+        <text x="91" y="199">CustomerService</text>
+        <text x="91" y="279">CustomerDao</text>
+        <text x="267" y="261">list</text>
+        <text x="367" y="261">jdbc (Ch 6)</text>
+        <text x="467" y="261">jpa (Ch 6)</text>
+        <text x="400" y="88">DefaultExceptionHandler</text>
+        <text x="400" y="110" font-size="11">404 not found</text>
+        <text x="400" y="126" font-size="11">409 email taken</text>
+        <text x="400" y="142" font-size="11">ApiError JSON</text>
+        <text x="230" y="110" font-size="11">exceptions</text>
+      </g>
+      <text x="367" y="222" fill="currentColor" font-family="Outfit,sans-serif" font-size="14" font-weight="600" text-anchor="middle">Strategy: pick one with @Qualifier</text>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="what-were-designing">What we're designing: a REST API with honest status codes</h2>
+<p>Last chapter we built a road. Now some traffic: customers. Before any code, let's be precise about what "REST API" means, because half the arguments I've seen in code review come from people meaning different things by it.</p>
+
+<h3>Resources, not actions</h3>
+<p>REST (from Roy Fielding's 2000 PhD dissertation) models an API as a set of <strong>resources</strong>, things with identity, each with a URL. Our resources:</p>
+<ul>
+  <li><code>/api/v1/customers</code>: the collection of customers.</li>
+  <li><code>/api/v1/customers/42</code>: one customer, the one with id 42.</li>
+</ul>
+<p>You don't put verbs in URLs (<code>/getCustomer?id=42</code>, <code>/deleteCustomer/42</code>). The verb is the HTTP method. The URL says <em>what</em>, the method says <em>what to do with it</em>. The <code>v1</code> is a version prefix: the day we need an incompatible change, <code>/api/v2</code> can live next to it while the frontends migrate.</p>
+
+<h3>Verbs and their promises</h3>
+<p>HTTP methods come with two promises that clients, proxies and retry logic rely on:</p>
+<ul>
+  <li><strong>Safe</strong>: the request doesn't change server state. You can call it as often as you like. Browsers prefetch safe requests; crawlers follow them.</li>
+  <li><strong>Idempotent</strong>: doing it twice leaves the server in the same state as doing it once. That's what makes a retry after a timeout safe: you don't know whether the first attempt arrived, and with an idempotent method it doesn't matter.</li>
+</ul>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Method</th><th>Safe</th><th>Idempotent</th><th>Our use</th></tr></thead>
+<tbody>
+<tr><td><code>GET</code></td><td>Yes</td><td>Yes</td><td>List customers, get one</td></tr>
+<tr><td><code>POST</code></td><td>No</td><td><strong>No</strong></td><td>Register a customer</td></tr>
+<tr><td><code>PUT</code></td><td>No</td><td>Yes</td><td>Update a customer</td></tr>
+<tr><td><code>DELETE</code></td><td>No</td><td>Yes</td><td>Delete a customer</td></tr>
+<tr><td><code>PATCH</code></td><td>No</td><td>Not guaranteed</td><td>Not used</td></tr>
+</tbody></table></div>
+<p>Two subtleties worth being precise about. First, idempotent is about <em>state</em>, not responses. Delete customer 1 twice: the first call returns 200, the second 404 (I'll show you real output later). The responses differ, but the state after both is "customer 1 doesn't exist", so <code>DELETE</code> is still idempotent. Second, <code>POST</code> isn't idempotent, which is exactly why a double-clicked "Sign up" button could create two accounts. Our protection is a business rule: an email can only be registered once. That rule is the heart of this chapter.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>"Idempotent" comes from Latin <em>idem</em> (same) and <em>potens</em> (power): an operation you can raise to any power and get the same result. The mathematician Benjamin Peirce coined it in 1870, more than a century before anyone retried an HTTP request.</p></div>
+
+<h3>Status codes are part of the contract</h3>
+<p>The first digit tells the client whose fault it is: <strong>2xx</strong> it worked, <strong>4xx</strong> you (the client) did something wrong and retrying the same request won't help, <strong>5xx</strong> we (the server) broke and a retry might work later. The ones we use:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Code</th><th>Meaning</th><th>When we send it</th></tr></thead>
+<tbody>
+<tr><td>200 OK</td><td>Success</td><td>Every successful call (see the note on 201 below)</td></tr>
+<tr><td>400 Bad Request</td><td>The request itself is wrong</td><td>An update that changes nothing (the contract says so; we'll find out whether the code agrees)</td></tr>
+<tr><td>404 Not Found</td><td>No such resource</td><td><code>GET/PUT/DELETE /customers/99</code> when 99 doesn't exist</td></tr>
+<tr><td>409 Conflict</td><td>Valid request, but it conflicts with the current state</td><td>Registering, or changing to, an email that's taken</td></tr>
+<tr><td>500</td><td>Server bug</td><td>Anything we didn't anticipate</td></tr>
+</tbody></table></div>
+<p>400 versus 409 trips people up. 400 means "this request could never succeed as written". 409 means "this request is fine, but the world isn't in a state where it can succeed right now". Registering <code>ada@amigoscode.com</code> is a perfectly good request; it conflicts with an existing customer. Delete that customer and the exact same request succeeds. That's a 409.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>HTTP 418 "I'm a teapot" comes from RFC 2324, the Hyper Text Coffee Pot Control Protocol, an April Fools' joke from 1998. It's not part of HTTP proper, but enough frameworks implement it that Spring's <code>HttpStatus</code> enum has <code>I_AM_A_TEAPOT</code>. Please don't use it for validation errors.</p></div>
+
+<h3>The contract we're implementing</h3>
+<p>This is Chapter 1's table, minus the parts that need security (Chapter 9) and images (Chapter 10):</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Endpoint</th><th>Body</th><th>Success</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/v1/customers</code></td><td></td><td>200, JSON array of customers</td><td></td></tr>
+<tr><td><code>GET /api/v1/customers/{customerId}</code></td><td></td><td>200, one customer</td><td>404</td></tr>
+<tr><td><code>POST /api/v1/customers</code></td><td><code>{name, email, password, age, gender}</code></td><td>200, empty body (Ch 9 adds a JWT header)</td><td>409 email taken</td></tr>
+<tr><td><code>PUT /api/v1/customers/{customerId}</code></td><td><code>{name, email, age}</code>, any may be null</td><td>200, empty body</td><td>400 no changes, 404, 409 email taken</td></tr>
+<tr><td><code>DELETE /api/v1/customers/{customerId}</code></td><td></td><td>200</td><td>404</td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note: 200 vs 201, and PUT vs PATCH</p><p>Two things a REST purist will point out, and they'd be right. A successful create should be <strong>201 Created</strong> with a <code>Location: /api/v1/customers/42</code> header. And our <code>PUT</code> treats <code>null</code> fields as "leave unchanged", which is really <code>PATCH</code> semantics (a true <code>PUT</code> replaces the whole resource). The repo keeps 200 and partial-<code>PUT</code> because both frontends were built against it, and changing a contract that three clients depend on is a coordinated migration, not a refactor. On a new API, I'd do it by the book. On an existing one, I'd document the wart in the contract, which Chapter 1 did.</p></div>
+
+<h3>The shape of the code: layers</h3>
+<p>We'll split the code into three layers, each with one job, and dependencies pointing one way:</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 300" role="img" aria-label="Three layers. The web layer, CustomerController, speaks HTTP and DTOs. The service layer, CustomerService, holds business rules and maps entities to DTOs. The persistence layer is the CustomerDao interface with list, JDBC and JPA implementations. On the right, the tests aimed at each layer: CustomerControllerTest slices the web layer with a mocked service, CustomerServiceTest unit-tests the service with a mocked DAO, and Chapter 6's DAO tests hit a real database.">
+  <defs>
+    <marker id="g05a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g05a-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box hl" x="40" y="30" width="300" height="60" rx="8"/>
+  <text class="ttl" x="190" y="55" text-anchor="middle">web: CustomerController</text>
+  <text class="sm" x="190" y="74" text-anchor="middle">HTTP, JSON, status codes · sees only DTOs</text>
+  <rect class="box hl" x="40" y="120" width="300" height="60" rx="8"/>
+  <text class="ttl" x="190" y="145" text-anchor="middle">service: CustomerService</text>
+  <text class="sm" x="190" y="164" text-anchor="middle">business rules · entity to DTO mapping</text>
+  <rect class="box hl" x="40" y="210" width="300" height="60" rx="8"/>
+  <text class="ttl" x="190" y="235" text-anchor="middle">persistence: CustomerDao</text>
+  <text class="sm" x="190" y="254" text-anchor="middle">list today · JDBC and JPA in Chapter 6</text>
+  <path class="ln" d="M190 90V116" marker-end="url(#g05a-a)"/>
+  <path class="ln" d="M190 180V206" marker-end="url(#g05a-a)"/>
+  <rect class="box sky" x="440" y="30" width="290" height="60" rx="8"/>
+  <text class="lbl" x="585" y="55" text-anchor="middle">CustomerControllerTest (slice)</text>
+  <text class="sm" x="585" y="74" text-anchor="middle">@WebMvcTest · service is a @MockitoBean</text>
+  <rect class="box sky" x="440" y="120" width="290" height="60" rx="8"/>
+  <text class="lbl" x="585" y="145" text-anchor="middle">CustomerServiceTest (unit)</text>
+  <text class="sm" x="585" y="164" text-anchor="middle">plain JUnit · DAO is a Mockito @Mock</text>
+  <rect class="box" x="440" y="210" width="290" height="60" rx="8"/>
+  <text class="lbl" x="585" y="235" text-anchor="middle">DAO tests (integration, Chapter 6)</text>
+  <text class="sm" x="585" y="254" text-anchor="middle">real Postgres in Testcontainers</text>
+  <path class="ln acc" d="M436 60H344" marker-end="url(#g05a-b)"/>
+  <path class="ln acc" d="M436 150H344" marker-end="url(#g05a-b)"/>
+  <path class="ln dash" d="M436 240H344" marker-end="url(#g05a-a)"/>
+  <text class="sm" x="390" y="52" text-anchor="middle">tests</text>
+</svg><figcaption>Dependencies point down: web uses service, service uses DAO, never the other way. Each layer has its own kind of test, aimed at it and faking what's below.</figcaption></figure>
+
+<p><strong>Options we considered</strong> (mini ADR): (a) controller talks straight to a Spring Data repository and returns entities, (b) Spring Data REST generates the endpoints for us, (c) three layers with DTOs. <strong>Decision: (c).</strong> It's more code, and it buys us three things we'll cash in later: the entity can carry a password hash and a version column (Chapters 9 and 11) without either ever reaching JSON; the business rules live in one class we can unit-test without HTTP or a database; and we can swap the persistence technology without touching the rules (we'll do it twice in Chapter 6).</p>
+
+<h2 id="the-plan">The plan</h2>
+<ul>
+  <li><code>Customer</code> and <code>Gender</code>: the domain.</li>
+  <li>Three records: <code>CustomerRegistrationRequest</code>, <code>CustomerUpdateRequest</code>, <code>CustomerDTO</code>, plus <code>CustomerDTOMapper</code>.</li>
+  <li><code>CustomerDao</code> (interface) and <code>CustomerListDataAccessService</code>, the first of three strategies.</li>
+  <li>Three exceptions and <code>ApiError</code>.</li>
+  <li><code>CustomerService</code> with the rules, built by <strong>TDD</strong>: <code>CustomerServiceTest</code> first, in three red/green/refactor cycles.</li>
+  <li><code>CustomerController</code> and <code>DefaultExceptionHandler</code>, driven from the outside in by <code>CustomerControllerTest</code>: two more cycles.</li>
+  <li><code>ArchitectureTest</code> so the layers can't quietly erode.</li>
+</ul>
+<p><strong>Done looks like:</strong> <code>mvn -B -ntp verify</code> runs 23 tests green, and a <code>curl</code> session against the running app shows 200, 404 and 409 where the contract says.</p>
+
+<h2 id="domain">Step 1: the Customer and its Gender</h2>
+<ol class="steps">
+<li><h4>Gender: an enum, final from day one</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Gender.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+public enum Gender {
+    MALE,
+    FEMALE
+}</code></pre></figure>
+<p>An enum, not a free-text string, so the compiler and Jackson reject anything else. Send <code>"gender":"ROBOT"</code> and deserialisation fails before our code runs. (Chapter 6 shows what happens when the <em>database</em> lets a <code>ROBOT</code> in. Spoiler: nothing good.)</p></li>
+<li><h4>Customer: a plain class, for now</h4>
+<p>The final <code>Customer</code> is a JPA entity, implements Spring Security's <code>UserDetails</code> and has an optimistic-locking version. None of those exist yet, so today it's a plain Java class with exactly the fields, constructors and accessors the final one also has:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (for now: JPA annotations in Ch 6, UserDetails in Ch 9, version in Ch 11; trimmed: getters/setters for name, email, age, gender follow the same pattern)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import java.util.Objects;
+
+public class Customer {
+
+    private Integer id;
+    private String name;
+    private String email;
+    private Integer age;
+    private Gender gender;
+    private String password;
+
+    public Customer() {
+    }
+
+    public Customer(Integer id,
+                    String name,
+                    String email,
+                    String password,
+                    Integer age,
+                    Gender gender) {
+        this.id = id;
+        this.name = name;
+        this.email = email;
+        this.password = password;
+        this.age = age;
+        this.gender = gender;
+    }
+
+    public Customer(String name,
+                    String email,
+                    String password,
+                    Integer age,
+                    Gender gender) {
+        this.name = name;
+        this.email = email;
+        this.password = password;
+        this.age = age;
+        this.gender = gender;
+    }
+
+    public Integer getId() {
+        return id;
+    }
+
+    public void setId(Integer id) {
+        this.id = id;
+    }
+
+    // getName/setName, getEmail/setEmail, getAge/setAge, getGender/setGender ...
+
+    public String getPassword() {
+        return password;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        Customer customer = (Customer) o;
+        return Objects.equals(id, customer.id) &amp;&amp; Objects.equals(name, customer.name) &amp;&amp; Objects.equals(email, customer.email) &amp;&amp; Objects.equals(age, customer.age) &amp;&amp; gender == customer.gender &amp;&amp; Objects.equals(password, customer.password);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(id, name, email, age, gender, password);
+    }
+
+    @Override
+    public String toString() {
+        return "Customer{" +
+                "id=" + id +
+                ", name='" + name + '\'' +
+                ", email='" + email + '\'' +
+                ", age=" + age +
+                ", gender=" + gender +
+                '}';
+    }
+}</code></pre></figure>
+<p>A few choices worth a sentence each:</p>
+<ul>
+  <li><strong>Why a class and not a record?</strong> Records are immutable. Our service updates a customer by setting fields on it, and in Chapter 6 JPA needs a no-arg constructor and mutable fields to hydrate entities. Records are perfect for data that crosses a boundary (next step), less so for an entity with a lifecycle.</li>
+  <li><strong>Two constructors.</strong> The one without <code>id</code> is for new customers (the store assigns the id); the one with <code>id</code> is for customers that already exist (tests, and the row mapper in Chapter 6).</li>
+  <li><strong><code>toString()</code> leaves the password out</strong> on purpose. Today it's plain text, from Chapter 9 a BCrypt hash, and neither belongs in a log file. I've seen password hashes end up in Splunk via an innocent <code>log.debug("saving {}", customer)</code>.</li>
+  <li><strong><code>Integer</code>, not <code>int</code>, for <code>id</code></strong>, so "no id yet" is <code>null</code> rather than a misleading 0.</li>
+</ul>
+</li>
+</ol>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>e</kbd>, put the cursor on <code>com/amigoscode</code> and press <kbd>a</kbd> to add <code>customer/Gender.java</code> (neo-tree creates the folder from the path)</li>
+  <li>In <code>Customer.java</code>, place the cursor on the class name and <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd>: jdtls offers "Generate Getters and Setters", "Generate hashCode() and equals()" and "Generate toString()"</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the document symbols, a quick way to jump between thirty accessors</li>
+</ul></div>
+
+<h2 id="records">Step 2: DTOs as records</h2>
+<p>A <strong>DTO</strong> (Data Transfer Object) is the shape of data at a boundary: what comes in over HTTP and what goes out. Records (final since Java 16) are made for this: one line declares the fields, and you get a constructor, accessors (<code>request.email()</code>, no <code>get</code>), <code>equals</code>, <code>hashCode</code> and <code>toString</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRegistrationRequest.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+public record CustomerRegistrationRequest(
+        String name,
+        String email,
+        String password,
+        Integer age,
+        Gender gender
+) {
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerUpdateRequest.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+public record CustomerUpdateRequest(
+        String name,
+        String email,
+        Integer age
+) {
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerDTO.java (for now: Ch 9 adds roles and username, Ch 10 adds profileImageId)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+public record CustomerDTO(
+        Integer id,
+        String name,
+        String email,
+        Gender gender,
+        Integer age
+) {
+
+}</code></pre></figure>
+<p>Notice what's <em>not</em> in the response DTO: the password. That's the main reason DTOs exist. If the controller returned <code>Customer</code> directly, Jackson would happily serialise every getter, including <code>getPassword()</code>. Separate request records also mean the update request can't carry a gender or password: the API simply has no way to express "change my gender via PUT", so we never have to write code that forbids it.</p>
+<div class="callout theory"><p class="t">Theory: how Jackson builds a record</p><p>For a class, Jackson calls the no-arg constructor and then setters. A record has neither; Jackson 3 (in Boot 4) calls the <em>canonical constructor</em> with the JSON fields matched to the record component names. Missing fields arrive as <code>null</code> (which is why the components are <code>Integer</code>, not <code>int</code>: a missing <code>age</code> in an update must mean "unchanged", not 0). Unknown fields are ignored by Boot's default Jackson configuration, so <code>{"name":"Ada","hobby":"maths"}</code> doesn't fail.</p></div>
+<div class="callout senior"><p class="t">Senior's note: record equality is a testing superpower</p><p>Because records implement <code>equals</code> by value, a test can say <code>verify(customerService).addCustomer(new CustomerRegistrationRequest("Jamila", ...))</code> and Mockito matches it field by field. You'll see exactly that in the slice test. With a class that doesn't override <code>equals</code>, that line would compare identities and always fail. Little language features like this decide whether tests are pleasant or painful to write.</p></div>
+
+<h2 id="mapper">Step 3: the DTO mapper</h2>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerDTOMapper.java (for now: Ch 9 maps roles and username, Ch 10 profileImageId)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.stereotype.Service;
+
+import java.util.function.Function;
+
+// DTO + Mapper: the entity (with its password) never leaves the service layer;
+// controllers only see the CustomerDTO record.
+@Service
+public class CustomerDTOMapper implements Function&lt;Customer, CustomerDTO&gt; {
+    @Override
+    public CustomerDTO apply(Customer customer) {
+        return new CustomerDTO(
+                customer.getId(),
+                customer.getName(),
+                customer.getEmail(),
+                customer.getGender(),
+                customer.getAge()
+        );
+    }
+}</code></pre></figure>
+<p>Implementing <code>Function&lt;Customer, CustomerDTO&gt;</code> is a small trick with a nice payoff: the mapper can be passed straight into a stream, <code>customers.stream().map(customerDTOMapper)</code>, with no lambda. It's a Spring bean so the service gets it injected, but it has no dependencies, so tests can just <code>new</code> it.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Libraries like MapStruct generate mappers from an interface at compile time. For five fields that's a sledgehammer; a hand-written mapper is easier to read and debug. I reach for MapStruct when there are dozens of DTOs or deep object graphs. Until then, write it by hand and let jdtls's completion (<kbd>Ctrl</kbd>+<kbd>Space</kbd> in insert mode) fill the getter names.</p></div>
+
+<h2 id="dao">Step 4: CustomerDao, a Strategy with three implementations</h2>
+<p>The service needs to load and store customers. It shouldn't care <em>how</em>. So we write down what it needs as an interface:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerDao.java (for now: Ch 9 adds selectUserByEmail, Ch 10 updateCustomerProfileImageId)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Strategy pattern: interchangeable implementations selected at injection
+ * time with {@code @Qualifier}. For now there is only "list".
+ */
+public interface CustomerDao {
+    List&lt;Customer&gt; selectAllCustomers();
+    Optional&lt;Customer&gt; selectCustomerById(Integer customerId);
+    Integer insertCustomer(Customer customer);
+    boolean existsCustomerWithEmail(String email);
+    boolean existsCustomerById(Integer customerId);
+    void deleteCustomerById(Integer customerId);
+    void updateCustomer(Customer update);
+}</code></pre></figure>
+<p><code>selectCustomerById</code> returns <code>Optional&lt;Customer&gt;</code>, not a nullable <code>Customer</code>: the signature itself says "might not be there", and the caller can't forget to handle it. <code>insertCustomer</code> returns the generated id. We don't need it yet, but Chapter 17 does (the <code>CUSTOMER_REGISTERED</code> event carries it), and it's free to return now.</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 250" role="img" aria-label="Strategy pattern. CustomerService depends on the CustomerDao interface only. Three implementations exist as beans named list, jdbc and jpa. A Qualifier annotation on the service constructor chooses one: list in Chapter 5, jdbc from Chapter 6 onwards.">
+  <defs>
+    <marker id="g05b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g05b-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="30" y="30" width="230" height="60" rx="8"/>
+  <text class="ttl" x="145" y="55" text-anchor="middle">CustomerService</text>
+  <text class="sm" x="145" y="74" text-anchor="middle">@Qualifier("list") CustomerDao</text>
+  <rect class="box sky" x="330" y="30" width="200" height="60" rx="8"/>
+  <text class="ttl" x="430" y="55" text-anchor="middle">«interface»</text>
+  <text class="lbl" x="430" y="74" text-anchor="middle">CustomerDao</text>
+  <path class="ln" d="M260 60H326" marker-end="url(#g05b-a)"/>
+  <text class="sm" x="293" y="52" text-anchor="middle">uses</text>
+  <rect class="box hl" x="200" y="160" width="160" height="60" rx="8"/>
+  <text class="lbl" x="280" y="184" text-anchor="middle">@Repository("list")</text>
+  <text class="sm" x="280" y="202" text-anchor="middle">in-memory ArrayList · Ch 5</text>
+  <rect class="box" x="380" y="160" width="160" height="60" rx="8"/>
+  <text class="lbl" x="460" y="184" text-anchor="middle">@Repository("jdbc")</text>
+  <text class="sm" x="460" y="202" text-anchor="middle">JdbcTemplate · Ch 6</text>
+  <rect class="box" x="560" y="160" width="160" height="60" rx="8"/>
+  <text class="lbl" x="640" y="184" text-anchor="middle">@Repository("jpa")</text>
+  <text class="sm" x="640" y="202" text-anchor="middle">Spring Data JPA · Ch 6</text>
+  <path class="ln acc" d="M280 156L410 94" marker-end="url(#g05b-b)"/>
+  <path class="ln" d="M460 156L440 94" marker-end="url(#g05b-a)"/>
+  <path class="ln" d="M640 156L470 94" marker-end="url(#g05b-a)"/>
+  <text class="sm" x="600" y="124" text-anchor="middle">implements</text>
+</svg><figcaption>One interface, three interchangeable implementations. The service names the one it wants; swapping is a one-word change.</figcaption></figure>
+
+<div class="callout theory"><p class="t">Pattern: Strategy</p><p>Strategy means "define a family of interchangeable algorithms behind one interface, and let the client pick one". Here the algorithms are storage technologies. The client (<code>CustomerService</code>) is written against <code>CustomerDao</code> and doesn't know whether customers live in an <code>ArrayList</code>, behind hand-written SQL, or behind Hibernate. In Spring, the "pick one" happens at injection time: each implementation is a bean with a name, and <code>@Qualifier("name")</code> chooses. Chapter 6 adds the other two and switches the service to <code>"jdbc"</code> by changing one word.</p></div>
+
+<p>The first strategy is the simplest storage there is: a list in memory. It's in the final repo, unchanged except for two methods that arrive with security and images.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerListDataAccessService.java (for now: Ch 9 and Ch 10 each add one method)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.stereotype.Repository;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+@Repository("list")
+public class CustomerListDataAccessService implements CustomerDao {
+
+    // db
+    private static final List&lt;Customer&gt; customers;
+
+    static {
+        customers = new ArrayList&lt;&gt;();
+
+        Customer alex = new Customer(
+                1,
+                "Alex",
+                "alex@gmail.com",
+                "password",
+                21,
+                Gender.MALE);
+        customers.add(alex);
+
+        Customer jamila = new Customer(
+                2,
+                "Jamila",
+                "jamila@gmail.com",
+                "password",
+                19,
+                Gender.MALE);
+        customers.add(jamila);
+    }
+
+    @Override
+    public List&lt;Customer&gt; selectAllCustomers() {
+        return customers;
+    }
+
+    @Override
+    public Optional&lt;Customer&gt; selectCustomerById(Integer id) {
+        return customers.stream()
+                .filter(c -&gt; c.getId().equals(id))
+                .findFirst();
+    }
+
+    @Override
+    public Integer insertCustomer(Customer customer) {
+        int id = customers.stream().mapToInt(Customer::getId).max().orElse(0) + 1;
+        customer.setId(id);
+        customers.add(customer);
+        return id;
+    }
+
+    @Override
+    public boolean existsCustomerWithEmail(String email) {
+        return customers.stream()
+                .anyMatch(c -&gt; c.getEmail().equals(email));
+    }
+
+    @Override
+    public boolean existsCustomerById(Integer id) {
+        return customers.stream()
+                .anyMatch(c -&gt; c.getId().equals(id));
+    }
+
+    @Override
+    public void deleteCustomerById(Integer customerId) {
+        customers.stream()
+                .filter(c -&gt; c.getId().equals(customerId))
+                .findFirst()
+                .ifPresent(customers::remove);
+    }
+
+    @Override
+    public void updateCustomer(Customer customer) {
+        customers.add(customer);
+    }
+}</code></pre></figure>
+<ul>
+  <li><code>@Repository("list")</code> makes it a bean named <code>list</code>. <code>@Repository</code> is a <code>@Component</code> with one extra: Spring translates persistence exceptions thrown from it into its <code>DataAccessException</code> hierarchy (irrelevant for a list, very relevant for JDBC).</li>
+  <li><code>.equals(id)</code>, never <code>==</code>, on <code>Integer</code>. <code>==</code> compares references, and Java caches <code>Integer</code> objects only between -128 and 127. So <code>==</code> "works" for customer 42 and silently fails for customer 1000. That's a bug that waits for production data.</li>
+  <li>The id is "max + 1": fine for a toy, a race condition under concurrency, which is one reason real databases have sequences (Chapter 6).</li>
+</ul>
+<div class="callout fact"><p class="t">Fun fact</p><p>Look at the seed data: Jamila is <code>Gender.MALE</code>. That typo has survived every refactor of this codebase since the original course, and it's in the final repo. I've left it alone, as a reminder that seed data is code too, and nobody reviews it.</p></div>
+
+<div class="exercise"><p class="t">Spot the bug in the list DAO</p><p>One of these methods is wrong, and you can see it from the outside. Read <code>updateCustomer</code>, then predict what <code>GET /api/v1/customers</code> returns after a successful <code>PUT /api/v1/customers/3</code>. (We'll run it for real at the end of the chapter.)</p>
+<details><summary>Hint</summary><p>What does <code>List.add</code> do to a list that already contains that customer?</p></details>
+<details><summary>Solution</summary><p><code>updateCustomer</code> <em>adds</em> the customer instead of replacing it. Because the service mutates the very object that's already in the list and then passes it back, the list ends up holding the same object twice, and every <code>GET</code> shows the customer twice. A correct version replaces by id:</p>
+<pre><code class="language-java">@Override
+public void updateCustomer(Customer customer) {
+    // replace the stored customer with the same id instead of adding a second copy
+    customers.replaceAll(c -&gt; c.getId().equals(customer.getId()) ? customer : c);
+}</code></pre><p>The repo keeps the buggy version: from Chapter 6 on, nothing uses the list strategy, so nobody noticed. That's worth sitting with: code that no test exercises can be wrong forever. This chapter's mission adds the test that would have caught it.</p></details></div>
+
+<h2 id="exceptions">Step 5: exceptions that mean something</h2>
+<p>Business rules fail in a few well-defined ways. Each gets its own exception type, so the web layer can map it to the right status code without parsing messages.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/ResourceNotFoundException.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode.exception;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.ResponseStatus;
+
+@ResponseStatus(code = HttpStatus.NOT_FOUND)
+public class ResourceNotFoundException extends RuntimeException {
+
+    public ResourceNotFoundException(String message) {
+        super(message);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DuplicateResourceException.java and RequestValidationException.java (final, same shape)</figcaption>
+<pre><code class="language-java">@ResponseStatus(code = HttpStatus.CONFLICT)
+public class DuplicateResourceException extends RuntimeException {
+    public DuplicateResourceException(String message) {
+        super(message);
+    }
+}
+
+@ResponseStatus(code = HttpStatus.BAD_REQUEST)
+public class RequestValidationException extends RuntimeException {
+    public RequestValidationException(String message) {
+        super(message);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/ApiError.java (final)</figcaption>
+<pre><code class="language-java">package com.amigoscode.exception;
+
+import java.time.LocalDateTime;
+
+public record ApiError(
+        String path,
+        String message,
+        int statusCode,
+        LocalDateTime localDateTime
+) {
+}</code></pre></figure>
+<p>They're <code>RuntimeException</code>s (unchecked) because no caller in between can do anything useful about them except let them travel up to the web layer. <code>@ResponseStatus</code> declares the intended HTTP status right on the type. Hold that thought: in Step 8 we'll find out that this annotation can be silently overruled. <code>ApiError</code> is the JSON body every error response will share, so clients parse one shape.</p>
+
+<h2 id="service">Step 6: the service by TDD (Red / Green / Refactor)</h2>
+<p>Everything interesting about customers lives in one class, <code>CustomerService</code>, and everything else is plumbing around it. Rules with clear inputs and outputs are also where test-driven development pays best, so we won't write this class and then test it. We'll write <code>CustomerServiceTest</code>, and let it pull the class into existence. (The why of TDD is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>; here we just do it.)</p>
+<p>The rules, in plain words:</p>
+<ol>
+  <li><strong>Unknown id → 404.</strong> Every method that takes an id loads the customer first and throws <code>ResourceNotFoundException</code> if it's not there. The message format, <code>customer with id [42] not found</code>, will be asserted by tests, so it's exact.</li>
+  <li><strong>Email must be unique → 409.</strong> On registration, and on update but only if the email actually changes. (Otherwise sending your own current email would conflict with yourself.)</li>
+  <li><strong>An update must change something → 400.</strong> Each field is applied only if it's non-null <em>and</em> different. If nothing changed, <code>RequestValidationException("no data changes found")</code>. Notice the check order: name and age first, then email (the expensive check that hits the DAO), then "anything changed?".</li>
+</ol>
+
+<h3>First, a test list</h3>
+<p>Before any code, turn the rules into behaviours, in the order we'll drive them. It's a to-do list on paper, not thirteen tests written up front:</p>
+<ol>
+  <li>Get a customer who doesn't exist: <code>ResourceNotFoundException</code> with the exact message.</li>
+  <li>Get one who does: the matching DTO.</li>
+  <li>Register with a taken email: <code>DuplicateResourceException</code>, and <em>nothing is inserted</em>.</li>
+  <li>Register with a free email: the DAO receives the request's data, with no id.</li>
+  <li>Update only the name: name changes, age and email don't.</li>
+  <li>Update that changes nothing: <code>RequestValidationException</code>, and nothing is saved.</li>
+  <li>The rest: update age, email, all three; email taken by someone else; delete, known and unknown; list all.</li>
+</ol>
+<p>The only collaborator that does I/O is the DAO, and a Mockito <strong>mock</strong> stands in for it: an object that implements <code>CustomerDao</code>, returns what we tell it to, and remembers how it was called. We'll dissect the Mockito syntax right after the cycles.</p>
+
+<h3 id="tdd-cycle-1">Cycle 1: who is customer 10?</h3>
+<p><strong>RED.</strong> The first item on the list, as a test. Neither <code>CustomerService</code> nor its constructor exists. We're designing both by writing down how we'd like to use them:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (first test)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.exception.ResourceNotFoundException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class CustomerServiceTest {
+
+    @Mock
+    private CustomerDao customerDao;
+
+    @Test
+    void willThrowWhenGetCustomerReturnEmptyOptional() {
+        // Given
+        CustomerService underTest = new CustomerService(customerDao, new CustomerDTOMapper());
+        int id = 10;
+
+        when(customerDao.selectCustomerById(id)).thenReturn(Optional.empty());
+
+        // When
+        // Then
+        assertThatThrownBy(() -&gt; underTest.getCustomer(id)).isInstanceOf(ResourceNotFoundException.class).hasMessage("customer with id [%s] not found".formatted(id));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest=CustomerServiceTest</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] COMPILATION ERROR :
+[ERROR] .../CustomerServiceTest.java:[23,9] cannot find symbol
+  symbol:   class CustomerService
+  location: class com.amigoscode.customer.CustomerServiceTest</code></pre></figure>
+<p>In Java, "doesn't compile" counts as red: the missing type is the first thing the test asks for. But it only proves a name is missing, not that the <em>assertion</em> can fail. So give the compiler the smallest thing it accepts, and run again:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (just enough to compile)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Service;
+
+@Service
+public class CustomerService {
+
+    private final CustomerDao customerDao;
+    private final CustomerDTOMapper customerDTOMapper;
+
+    public CustomerService(@Qualifier("list") CustomerDao customerDao,
+                           CustomerDTOMapper customerDTOMapper) {
+        this.customerDao = customerDao;
+        this.customerDTOMapper = customerDTOMapper;
+    }
+
+    public CustomerDTO getCustomer(Integer id) {
+        return null;
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenGetCustomerReturnEmptyOptional -- &lt;&lt;&lt; FAILURE!
+java.lang.AssertionError:
+
+Expecting code to raise a throwable.
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>That's the right red: the test ran, reached the assertion, and complained about the exact behaviour we haven't written.</p>
+<p><strong>GREEN.</strong> The least code that passes:</p>
+<figure class="code"><figcaption>CustomerService.getCustomer (green, but clearly unfinished)</figcaption>
+<pre><code class="language-java">public CustomerDTO getCustomer(Integer id) {
+    if (customerDao.selectCustomerById(id).isEmpty()) {
+        throw new ResourceNotFoundException("customer with id [%s] not found".formatted(id));
+    }
+    return null;
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Couldn't we cheat harder and always throw, without asking the DAO? I tried. Mockito's strict mode catches it: <code>willThrowWhenGetCustomerReturnEmptyOptional » UnnecessaryStubbing</code>. The test arranged an answer nobody asked for, so it fails. A nice extra pair of eyes.</p>
+<p>That <code>return null</code> is embarrassing on purpose. It's a hole, and the next item on the list is what forces us to fill it:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java (second test; add the assertThat import)</figcaption>
+<pre><code class="language-java">@Test
+void canGetCustomer() {
+    // Given
+    CustomerService underTest = new CustomerService(customerDao, new CustomerDTOMapper());
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerDTO expected = new CustomerDTOMapper().apply(customer);
+
+    // When
+    CustomerDTO actual = underTest.getCustomer(id);
+
+    // Then
+    assertThat(actual).isEqualTo(expected);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.canGetCustomer -- &lt;&lt;&lt; FAILURE!
+expected: CustomerDTO[id=10, name=Alex, email=alex@gmail.com, gender=MALE, age=19]
+ but was: null
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<figure class="code"><figcaption>CustomerService.getCustomer (green; this now matches the repo)</figcaption>
+<pre><code class="language-java">public CustomerDTO getCustomer(Integer id) {
+    return customerDao.selectCustomerById(id)
+            .map(customerDTOMapper)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(id)
+            ));
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> The production code is already tidy. The <em>test</em> isn't: both methods build the service by hand, and eleven more are coming. Tests are code, so they get refactored too. Move the construction into a field and a <code>@BeforeEach</code>, delete the two local variables, and run again, still 2 green:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java (after the refactor)</figcaption>
+<pre><code class="language-java">@Mock
+private CustomerDao customerDao;
+private CustomerService underTest;
+private final CustomerDTOMapper customerDTOMapper = new CustomerDTOMapper();
+
+@BeforeEach
+void setUp() {
+    underTest = new CustomerService(customerDao, customerDTOMapper);
+}</code></pre></figure>
+
+<h3 id="tdd-cycle-2">Cycle 2: an email can only be taken once</h3>
+<p><strong>RED.</strong> The rule at the heart of the chapter. Add an empty <code>public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {}</code> so it compiles, and write:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void willThrowWhenEmailExistsWhileAddingACustomer() {
+    // Given
+    String email = "alex@gmail.com";
+
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(true);
+
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+
+    // When
+    assertThatThrownBy(() -&gt; underTest.addCustomer(request)).isInstanceOf(DuplicateResourceException.class).hasMessage("email already taken");
+
+    // Then
+    verify(customerDao, never()).insertCustomer(any());
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal: one test only</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest='CustomerServiceTest#willThrowWhenEmailExistsWhileAddingACustomer'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenEmailExistsWhileAddingACustomer -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>GREEN.</strong> An <code>if</code> and a <code>throw</code>, three tests pass. But this service now registers nobody, and all its tests are green! That's the test list's job: item 4 is still open. Write it, and watch it fail:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void addCustomer() {
+    // Given
+    String email = "alex@gmail.com";
+
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(false);
+
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+
+    // When
+    underTest.addCustomer(request);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+
+    verify(customerDao).insertCustomer(customerArgumentCaptor.capture());
+
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+
+    assertThat(capturedCustomer.getId()).isNull();
+    assertThat(capturedCustomer.getName()).isEqualTo(request.name());
+    assertThat(capturedCustomer.getEmail()).isEqualTo(request.email());
+    assertThat(capturedCustomer.getAge()).isEqualTo(request.age());
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.addCustomer -- &lt;&lt;&lt; FAILURE!
+Wanted but not invoked:
+customerDao.insertCustomer(
+    &lt;Capturing argument: Customer&gt;
+);
+
+However, there was exactly 1 interaction with this mock:
+customerDao.existsCustomerWithEmail(
+    "alex@gmail.com"
+);
+[ERROR] Tests run: 4, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Read that message like a sentence: you checked the email, and then you didn't insert anybody. Exactly what's missing.</p>
+<figure class="code"><figcaption>CustomerService.addCustomer (green; for now: password hashing in Ch 9, audit in Ch 11, events in Ch 17)</figcaption>
+<pre><code class="language-java">public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
+    String email = customerRegistrationRequest.email();
+
+    // check if email exists
+    if (customerDao.existsCustomerWithEmail(email)) {
+        throw new DuplicateResourceException(
+                "email already taken"
+        );
+    }
+
+    // add
+    Customer customer = new Customer(
+            customerRegistrationRequest.name(),
+            customerRegistrationRequest.email(),
+            customerRegistrationRequest.password(), // plain text for now: Chapter 9 hashes it
+            customerRegistrationRequest.age(),
+            customerRegistrationRequest.gender());
+
+    customerDao.insertCustomer(customer);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Notice the first test of this cycle keeps working for us: if someone later moves the insert above the check, <code>never()</code> turns red.</p>
+<p><strong>REFACTOR.</strong> Nothing worth doing. Saying "nothing" out loud is a valid third step; skipping the question isn't.</p>
+
+<h3 id="tdd-cycle-3">Cycle 3: an update must change something</h3>
+<p><strong>RED.</strong> Item 5 first, the simplest update there is (with an empty <code>updateCustomer</code> so it compiles):</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void canUpdateOnlyCustomerName() {
+    // Given
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerUpdateRequest updateRequest = new CustomerUpdateRequest("Alexandro", null, null);
+
+    // When
+    underTest.updateCustomer(id, updateRequest);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+
+    verify(customerDao).updateCustomer(customerArgumentCaptor.capture());
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+
+    assertThat(capturedCustomer.getName()).isEqualTo(updateRequest.name());
+    assertThat(capturedCustomer.getAge()).isEqualTo(customer.getAge());
+    assertThat(capturedCustomer.getEmail()).isEqualTo(customer.getEmail());
+}</code></pre></figure>
+<p>It fails with <code>Wanted but not invoked: customerDao.updateCustomer(...)</code>. <strong>GREEN</strong>, the least code:</p>
+<figure class="code"><figcaption>CustomerService.updateCustomer (first green, deliberately naive)</figcaption>
+<pre><code class="language-java">Customer customer = customerDao.selectCustomerById(customerId).orElseThrow();
+customer.setName(updateRequest.name());
+customerDao.updateCustomer(customer);</code></pre></figure>
+<p>Five green. It also happily saves an update that changes nothing, so back to <strong>RED</strong> with item 6:</p>
+<figure class="code"><figcaption>CustomerServiceTest.java</figcaption>
+<pre><code class="language-java">@Test
+void willThrowWhenCustomerUpdateHasNoChanges() {
+    // Given
+    int id = 10;
+    Customer customer = new Customer(id, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer));
+
+    CustomerUpdateRequest updateRequest = new CustomerUpdateRequest(customer.getName(), customer.getEmail(), customer.getAge());
+
+    // When
+    assertThatThrownBy(() -&gt; underTest.updateCustomer(id, updateRequest)).isInstanceOf(RequestValidationException.class).hasMessage("no data changes found");
+
+    // Then
+    verify(customerDao, never()).updateCustomer(any());
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerServiceTest.willThrowWhenCustomerUpdateHasNoChanges -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 6, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>GREEN</strong> needs two ideas: apply a field only if it's present <em>and</em> different, and remember whether anything was applied. That's where the <code>changes</code> flag comes from. Nobody designed it up front; two tests that disagreed forced it. With the flag around the name, all six pass. Age and email repeat the pattern, one test each, and "email taken by someone else" adds the check inside the email branch. Here's where <code>updateCustomer</code> lands:</p>
+<figure class="code"><figcaption>CustomerService.updateCustomer (for now: transactions in Ch 11, outbox events in Ch 17)</figcaption>
+<pre><code class="language-java">public void updateCustomer(Integer customerId,
+                           CustomerUpdateRequest updateRequest) {
+    Customer customer = customerDao.selectCustomerById(customerId)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(customerId)
+            ));
+
+    boolean changes = false;
+
+    if (updateRequest.name() != null &amp;&amp; !updateRequest.name().equals(customer.getName())) {
+        customer.setName(updateRequest.name());
+        changes = true;
+    }
+
+    if (updateRequest.age() != null &amp;&amp; !updateRequest.age().equals(customer.getAge())) {
+        customer.setAge(updateRequest.age());
+        changes = true;
+    }
+
+    if (updateRequest.email() != null &amp;&amp; !updateRequest.email().equals(customer.getEmail())) {
+        if (customerDao.existsCustomerWithEmail(updateRequest.email())) {
+            throw new DuplicateResourceException(
+                    "email already taken"
+            );
+        }
+        customer.setEmail(updateRequest.email());
+        changes = true;
+    }
+
+    if (!changes) {
+       throw new RequestValidationException("no data changes found");
+    }
+
+    customerDao.updateCustomer(customer);
+}</code></pre></figure>
+<p>One honest gap: no test in our thirteen updates an <em>unknown</em> id, so nothing drove the <code>ResourceNotFoundException</code> here; I carried it over from the rule. Strict TDD would write that test first. It's the same five lines as cycle 1, and it belongs in your copy.</p>
+<p><strong>REFACTOR.</strong> Now there <em>is</em> something to see: the "find or throw a 404" block appears in <code>getCustomer</code>, here, and soon in delete. A private <code>findOrThrow(id)</code> helper would be a fair refactor, and with the tests green you could do it in a minute without fear. The repo keeps the repetition, so we will too.</p>
+
+<h3>Finish the list</h3>
+<p>Seven tests remain on item 7, each one short lap. When I ran all 13 against the cycle 3 code with only the name branch written, I got <code>Tests run: 13, Failures: 5, Errors: 2</code>: seven reds, one per behaviour still missing: <code>canUpdateOnlyCustomerAge</code>, <code>canUpdateOnlyCustomerEmail</code>, <code>canUpdateAllCustomersProperties</code>, <code>willThrowWhenTryingToUpdateCustomerEmailWhenAlreadyTaken</code>, <code>deleteCustomerById</code>, <code>willThrowDeleteCustomerByIdNotExists</code> and <code>getAllCustomers</code>. They follow the patterns you've just used. The two methods that turn the last of them green:</p>
+<figure class="code"><figcaption>CustomerService.java (the last two methods; imports: java.util.List and the three exceptions)</figcaption>
+<pre><code class="language-java">public List&lt;CustomerDTO&gt; getAllCustomers() {
+    return customerDao.selectAllCustomers()
+            .stream()
+            .map(customerDTOMapper)
+            .toList();
+}
+
+public void deleteCustomerById(Integer customerId) {
+    Customer customer = customerDao.selectCustomerById(customerId)
+            .orElseThrow(() -&gt; new ResourceNotFoundException(
+                    "customer with id [%s] not found".formatted(customerId)
+            ));
+    customerDao.deleteCustomerById(customerId);
+}</code></pre></figure>
+<p>Why does <code>deleteCustomerById</code> <em>load</em> the customer instead of calling <code>existsCustomerById</code>? Today it doesn't matter. In Chapter 17 the delete publishes a <code>CUSTOMER_DELETED</code> event that carries the customer's name and email, so it needs the full row. The final version looks exactly like this, with one more line. (The <code>customer</code> local is unused for now, and jdtls will politely tell you so.)</p>
+<p><code>@Qualifier("list")</code> on the constructor parameter picks the strategy. Constructor injection, no <code>@Autowired</code> needed: Spring calls the only constructor and fills the parameters. The fields are <code>final</code>, so the service is fully initialised the moment it exists and can't be half-wired.</p>
+
+<div class="callout warn"><p class="t">Gotcha: check-then-act is a race</p><p>"Check if the email exists, then insert" is two steps. Two sign-ups with the same email arriving at the same millisecond can both pass the check before either inserts. With the list DAO the window is tiny; with a database and network latency it's real. The only bulletproof guard is the database itself: a <code>UNIQUE</code> constraint that rejects the second insert. Chapter 6 looks at whether our schema has one (it's an interesting answer), and the SQL exercises there let you see both behaviours in <code>psql</code>.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: keep rules out of the controller</p><p>The most common way I've seen layered code rot: someone adds "just a quick check" in a controller because the request object is right there. Six months later the same rule exists in two controllers and a Kafka listener, slightly differently each time. Rules belong in the service, because the service is the one place every entry point (HTTP today, maybe a batch job or a message tomorrow) goes through. The controller's job is translation: HTTP in, method call, HTTP out.</p></div>
+
+<h2 id="service-tests">Unit tests with Mockito: what you just wrote</h2>
+<p>Those are <strong>unit tests</strong>: no Spring context, no HTTP, no database. The service is a plain object, and the DAO is replaced by a mock. Each test runs in milliseconds, which is why we can afford one per rule and per edge case, and why three cycles didn't feel slow. Now that you've used the tools, let's name them.</p>
+
+<h3>Dissecting the Mockito parts</h3>
+<ul>
+  <li><code>@ExtendWith(MockitoExtension.class)</code> plugs Mockito into JUnit's lifecycle: before each test it creates fresh mocks for every <code>@Mock</code> field, and after each test it checks for misuse. It also runs in <em>strict stubs</em> mode: if you stub something (<code>when(...)</code>) that the test never uses, it fails with <code>UnnecessaryStubbingException</code>. Annoying the first time, valuable forever: a stub nobody uses usually means the test isn't testing what you think.</li>
+  <li><code>@Mock private CustomerDao customerDao;</code> creates a <strong>mock</strong>: an object that implements <code>CustomerDao</code>, records every call made to it, and returns "empty" defaults (<code>null</code>, <code>false</code>, 0, empty collections, and for <code>Optional</code>, <code>Optional.empty()</code>) unless told otherwise.</li>
+  <li><code>when(customerDao.selectCustomerById(id)).thenReturn(Optional.of(customer))</code> is <strong>stubbing</strong>: "when this method is called with these arguments, return this". In Chapter 3's vocabulary, this use makes the mock a <em>stub</em> (it feeds the code under test).</li>
+  <li><code>verify(customerDao).insertCustomer(...)</code> is <strong>verification</strong>: assert that a call happened. This use makes it a <em>mock</em> in the strict sense (we check an interaction). <code>verify(customerDao, never()).insertCustomer(any())</code> asserts it <em>didn't</em> happen, which is the most important line in the duplicate-email test: throwing the exception is half the rule, not inserting is the other half.</li>
+  <li><code>ArgumentCaptor&lt;Customer&gt;</code> grabs the argument a mock was called with, so you can assert on it. <code>addCustomer</code> returns <code>void</code>; the only observable result is "what did it hand to the DAO?". The captor answers: a customer with no id, and the request's name, email and age.</li>
+  <li><code>any()</code> is an argument matcher: "any value, including null". Mixing matchers and plain values in one call is not allowed (Mockito will tell you, loudly).</li>
+  <li><code>assertThatThrownBy(() -&gt; ...)</code> is AssertJ's way to test exceptions: run the lambda, assert it threw, then chain <code>isInstanceOf</code> and <code>hasMessage</code>.</li>
+</ul>
+
+<div class="callout theory"><p class="t">Why not @InjectMocks?</p><p>Mockito can build the object under test for you: annotate a field <code>@InjectMocks private CustomerService underTest;</code> and it calls a constructor, passing in matching mocks. The repo deliberately doesn't. It writes <code>new CustomerService(customerDao, customerDTOMapper)</code> in <code>@BeforeEach</code>. Three reasons. One: when you add a constructor parameter (and this constructor grows to seven by Chapter 17), the explicit call stops compiling and tells you to update the test; <code>@InjectMocks</code> quietly passes <code>null</code> and you find out from a <code>NullPointerException</code>. Two: we want a <em>real</em> <code>CustomerDTOMapper</code>, not a mock, so the test also proves the mapping. Three: anyone reading the test sees exactly how the object is built. Explicit beats magic in tests.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: don't mock what you can just use</p><p>Notice that the mapper is real and the DAO is mocked. The rule I use: mock things that do I/O or are slow or non-deterministic (databases, HTTP, clocks, random), use real objects for pure logic. A test where every collaborator is a mock ends up verifying that your code calls methods in a certain order, which breaks on every refactor and proves nothing about behaviour. If a class is hard to test without mocking five things, that's the class telling you it does too much.</p></div>
+
+<h3 id="tdd-fit">Where TDD fits in a Spring app, and how to keep the loop fast</h3>
+<div class="callout senior"><p class="t">Senior's note: TDD where it pays</p><p>I reach for test-first when I can say the expected result before I know the code: service rules, mappers with logic, status codes, parsing, dates, money, and <em>every</em> bug fix (the red test is the bug report). I don't test-drive <code>application.yml</code>, a getter, or bean wiring; there the useful check is "does the context start", after the fact. And when I don't know what the library even does, I write a throwaway spike first, learn, delete it, and then start again with a test. Deleting it is the part people skip.</p><p>With mocks there's a trap too: TDD with five of them drives you towards code that calls five things in the right order. If the next test is painful to arrange, that's design feedback. Listen to it before you reach for a sixth <code>@Mock</code>.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: a fast red/green loop</p><p>TDD dies when the loop takes a minute. Run one test, not the build: <code>-Dtest='CustomerServiceTest#addCustomer'</code>, or several with <code>#addCustomer+canGetCustomer</code>. Add <code>-o</code> (offline) so Maven doesn't check for updates. Most of my laps above took 3 to 7 seconds, nearly all of it Maven; the tests themselves took about one. In nvim it's shorter still: <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> runs the test under the cursor, <kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> repeats it after every edit, and <kbd>Space</kbd><kbd>t</kbd><kbd>w</kbd> toggles neotest's watch mode. Maven has no watch mode of its own.</p></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: run the service tests</p><p>Thirteen tests, no Spring, well under a second.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp test -Dtest=CustomerServiceTest</code></pre></figure>
+<figure class="code"><figcaption>Expected (real run)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.218 s -- in com.amigoscode.customer.CustomerServiceTest</code></pre></figure>
+<p>The final repo's <code>CustomerServiceTest</code> has <strong>20</strong> tests (I ran it: <code>Tests run: 20, Failures: 0</code>). The 7 extra arrive later: <code>optimisticLockFailureFromDaoPropagatesAndNoEventIsWritten</code> (Ch 11), <code>canUploadProfileImage</code>, <code>cannotUploadProfileImageWhenCustomerDoesNotExists</code>, <code>cannotUploadProfileImageWhenExceptionIsThrown</code>, <code>canDownloadProfileImage</code>, <code>cannotDownloadWhenNoProfileImageId</code> and <code>cannotDownloadProfileImageWhenCustomerDoesNotExists</code> (Ch 10). The 13 you have also grow: <code>addCustomer</code> later asserts the password was hashed (Ch 9), that the attempt was audited (Ch 11) and that a <code>CUSTOMER_REGISTERED</code> event went to the outbox (Ch 17).</p></div>
+
+<div class="exercise"><p class="t">Upgrade a weak test</p><p>The repo's <code>getAllCustomers</code> test only does <code>verify(customerDao).selectAllCustomers()</code>. Break the service on purpose so it calls the DAO but then returns <code>List.of()</code>, and that test still passes. Write a stronger test that proves customers are actually mapped to DTOs and returned.</p>
+<details><summary>Hint</summary><p>Stub <code>selectAllCustomers()</code> to return one customer, then assert on the returned list with <code>containsExactly</code>. Records make the expected value a one-liner.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">@Test
+void getAllCustomersMapsEveryCustomerToADto() {
+    // Given
+    Customer alex = new Customer(1, "Alex", "alex@gmail.com", "password", 19, Gender.MALE);
+    when(customerDao.selectAllCustomers()).thenReturn(List.of(alex));
+
+    // When
+    List&lt;CustomerDTO&gt; actual = underTest.getAllCustomers();
+
+    // Then
+    assertThat(actual).containsExactly(
+            new CustomerDTO(1, "Alex", "alex@gmail.com", Gender.MALE, 19));
+}</code></pre><p>(Add <code>import java.util.List;</code>.) I ran it next to the other 13: 14 green. This is the difference between testing <em>interactions</em> ("did it call the DAO?") and testing <em>outcomes</em> ("did the caller get the right thing?"). Prefer outcomes; use <code>verify</code> when the interaction <em>is</em> the outcome, like "never insert a duplicate".</p></details></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>CustomerServiceTest</code>, then <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> to run the file; put the cursor in one test and <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> for just that one</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>l</kbd> re-runs the last test after each edit, which is the tightest feedback loop you'll get in Java</li>
+  <li>To see which tests use the DAO's <code>existsCustomerWithEmail</code>, put the cursor on it and press <kbd>g</kbd><kbd>r</kbd> (references)</li>
+  <li>Copy a whole test to adapt it: cursor inside the method, <kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> yanks the paragraph, <kbd>p</kbd> pastes, then <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> on the method name to rename</li>
+</ul></div>
+
+<h2 id="controller">Step 7: the controller, outside-in TDD</h2>
+<p>So far we worked <strong>inside-out</strong>: rules first, no thought of HTTP. For the web layer we turn around and start <strong>outside-in</strong>, from what a client sees. "When customer 99 doesn't exist, I get a 404 with our error JSON." The service behind it is a mock, told what to answer, so we could write this test even if <code>CustomerService</code> were an empty shell. The kind of test is a <strong>slice test</strong>: real Spring MVC, no server, no database. Details after the cycles.</p>
+<p>Test list: 404 with an <code>ApiError</code> body, 409 for a taken email, the list as JSON, the registration body reaching the service intact.</p>
+
+<h3 id="tdd-cycle-4">Cycle 4: a 404 for the wrong reason</h3>
+<p><strong>RED.</strong></p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (for now: Ch 9 imports the security config and adds token tests, Ch 11 adds the 409 for concurrent updates)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import com.amigoscode.exception.DuplicateResourceException;
+import com.amigoscode.exception.ResourceNotFoundException;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.assertj.MockMvcTester;
+import org.springframework.test.web.servlet.assertj.MvcTestResult;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * Web slice test: only the MVC layer is loaded (no database).
+ * The service is replaced with a Mockito mock.
+ * For now: no security. Chapter 9 imports the security config into this test.
+ */
+@WebMvcTest(CustomerController.class)
+class CustomerControllerTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @MockitoBean
+    private CustomerService customerService;
+
+    private static final CustomerDTO ALEX = new CustomerDTO(
+            1, "Alex", "alex@amigoscode.com", Gender.MALE, 21);
+
+    @Test
+    void unknownCustomerIs404WithApiErrorBody() {
+        when(customerService.getCustomer(99))
+                .thenThrow(new ResourceNotFoundException("customer with id [99] not found"));
+
+        assertThat(mvc.get().uri("/api/v1/customers/99"))
+                .hasStatus(404)
+                .bodyJson()
+                .extractingPath("$.message").isEqualTo("customer with id [99] not found");
+    }
+}</code></pre></figure>
+<p>Red one is the compiler again: <code>cannot find symbol … class CustomerController</code>. Give it an empty class with <code>@RestController</code>, <code>@RequestMapping("api/v1/customers")</code> and the constructor, and run:</p>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.unknownCustomerIs404WithApiErrorBody -- &lt;&lt;&lt; ERROR!
+java.lang.IllegalArgumentException: json can not be null or empty</code></pre></figure>
+<p>Stop and look at <em>which</em> line failed. Not <code>hasStatus(404)</code>. That passed! The controller has no endpoints at all, so Spring answered 404 because the <em>path</em> doesn't exist. Had our test asserted only the status, it would have been green against an empty class, and stayed green if someone deleted the endpoint. The body assertion is what makes this test honest. This is why we read the red instead of just waiting for a colour.</p>
+<p>Add the endpoint:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerController.java (first endpoint)</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("api/v1/customers")
+public class CustomerController {
+
+    private final CustomerService customerService;
+
+    public CustomerController(CustomerService customerService) {
+        this.customerService = customerService;
+    }
+
+    @GetMapping("{customerId}")
+    public CustomerDTO getCustomer(
+            @PathVariable("customerId") Integer customerId) {
+        return customerService.getCustomer(customerId);
+    }
+}</code></pre></figure>
+<p>Run it: the same message, <code>json can not be null or empty</code>, for a different reason. Now the 404 is ours (the exception's <code>@ResponseStatus</code> supplied it), but nobody writes a body. <strong>GREEN</strong> needs a class that turns the exception into an <code>ApiError</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (first handler)</figcaption>
+<pre><code class="language-java">package com.amigoscode.exception;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ControllerAdvice;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+
+import java.time.LocalDateTime;
+
+@ControllerAdvice
+public class DefaultExceptionHandler {
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity&lt;ApiError&gt; handleException(ResourceNotFoundException e,
+                                                    HttpServletRequest request) {
+        ApiError apiError = new ApiError(
+                request.getRequestURI(),
+                e.getMessage(),
+                HttpStatus.NOT_FOUND.value(),
+                LocalDateTime.now()
+        );
+
+        return new ResponseEntity&lt;&gt;(apiError, HttpStatus.NOT_FOUND);
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> Nothing yet. The other four endpoints have the same shape:</p>
+<figure class="code"><figcaption>CustomerController.java (the rest; for now: Ch 9 adds the JWT on registration, Ch 10 the two profile-image endpoints)</figcaption>
+<pre><code class="language-java">@GetMapping
+public List&lt;CustomerDTO&gt; getCustomers() {
+    return customerService.getAllCustomers();
+}
+
+@PostMapping
+public ResponseEntity&lt;?&gt; registerCustomer(
+        @RequestBody CustomerRegistrationRequest request) {
+    customerService.addCustomer(request);
+    // for now: an empty 200. Chapter 9 puts a JWT in the Authorization header.
+    return ResponseEntity.ok().build();
+}
+
+@DeleteMapping("{customerId}")
+public void deleteCustomer(
+        @PathVariable("customerId") Integer customerId) {
+    customerService.deleteCustomerById(customerId);
+}
+
+@PutMapping("{customerId}")
+public void updateCustomer(
+        @PathVariable("customerId") Integer customerId,
+        @RequestBody CustomerUpdateRequest updateRequest) {
+    customerService.updateCustomer(customerId, updateRequest);
+}</code></pre></figure>
+<p>Look how little it does. That's the goal.</p>
+<ul>
+  <li><code>@RequestMapping("api/v1/customers")</code> sets the base path for all methods. The missing leading slash is fine; Spring normalises it. (The repo is consistent about it, so I am too.)</li>
+  <li><code>@PathVariable("customerId")</code> names the path variable explicitly. Spring could infer it from the parameter name, because Boot's parent pom compiles with <code>-parameters</code>, but naming it means a parameter rename can't break the mapping.</li>
+  <li><code>@RequestBody</code> asks Jackson to deserialise the JSON body into the record.</li>
+  <li><code>void</code> methods return 200 with an empty body. <code>ResponseEntity&lt;?&gt;</code> on the POST is there because Chapter 9 will add a header to that response; <code>ResponseEntity</code> is how you control status, headers and body all at once.</li>
+  <li>No try/catch anywhere. When the service throws, the exception travels out of the controller and <code>DefaultExceptionHandler</code> catches it in one place.</li>
+</ul>
+
+<h2 id="exception-handler">Step 8: one place for errors, and the catch-all trap</h2>
+<p>A <code>@ControllerAdvice</code> class holds <code>@ExceptionHandler</code> methods that apply to every controller. Ours has one. We want <em>every</em> error to come back as an <code>ApiError</code>, including bugs nobody anticipated, so while the test is green, add a <strong>catch-all</strong>:</p>
+<figure class="code"><figcaption>DefaultExceptionHandler.java (add)</figcaption>
+<pre><code class="language-java">@ExceptionHandler(Exception.class)
+public ResponseEntity&lt;ApiError&gt; handleException(Exception e,
+                                                HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.INTERNAL_SERVER_ERROR.value(),
+            LocalDateTime.now()
+    );
+
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.INTERNAL_SERVER_ERROR);
+}</code></pre></figure>
+<p>Any exception nobody else handles becomes a 500 with our JSON shape instead of Boot's default. That sounds like pure good.</p>
+
+<h3 id="tdd-cycle-5">Cycle 5: the 409 that came back as 500</h3>
+<p><strong>RED.</strong> Next on the list, the taken email. <code>DuplicateResourceException</code> already carries <code>@ResponseStatus(CONFLICT)</code>, so you might expect this one to pass straight away:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java</figcaption>
+<pre><code class="language-java">@Test
+void duplicateEmailIs409() {
+    doThrow(new DuplicateResourceException("email already taken"))
+            .when(customerService).addCustomer(any());
+
+    assertThat(mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"Alex","email":"alex@amigoscode.com",
+                     "password":"password","age":21,"gender":"MALE"}
+                    """))
+            .hasStatus(409)
+            .bodyJson()
+            .extractingPath("$.statusCode").isEqualTo(409);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] CustomerControllerTest.duplicateEmailIs409 -- &lt;&lt;&lt; FAILURE!
+[HTTP status code]
+expected: 409
+ but was: 500
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>A wonderful red: it disagrees with what we believed. Our annotation was silently overruled. <strong>GREEN</strong> is an explicit handler:</p>
+<figure class="code"><figcaption>DefaultExceptionHandler.java (add; with this it's the whole class for now: Ch 9 adds the 401/403 handlers, Ch 11 adds OptimisticLockingFailureException to the 409 handler)</figcaption>
+<pre><code class="language-java">// for now only duplicates; Chapter 11 adds OptimisticLockingFailureException here
+@ExceptionHandler({DuplicateResourceException.class})
+public ResponseEntity&lt;ApiError&gt; handleConflict(RuntimeException e,
+                                               HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.CONFLICT.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.CONFLICT);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p><strong>REFACTOR.</strong> Three handlers build an <code>ApiError</code> the same way, and a small private method taking the status would remove the copies. The repo leaves them spelled out; so do we. Now let's understand <em>why</em> we saw that 500.</p>
+
+<figure class="diagram"><svg viewBox="0 0 760 260" role="img" aria-label="When a controller throws, Spring MVC asks three exception resolvers in order. First ExceptionHandlerExceptionResolver, which looks for a matching ExceptionHandler method in ControllerAdvice classes; with a catch-all for Exception, it always finds one. Second ResponseStatusExceptionResolver, which reads the ResponseStatus annotation. Third DefaultHandlerExceptionResolver, which maps Spring's own exceptions to 400, 404 and 405. With a catch-all present, the second and third are never reached.">
+  <defs>
+    <marker id="g05c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g05c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="100" width="130" height="50" rx="8"/>
+  <text class="lbl" x="85" y="122" text-anchor="middle">exception</text>
+  <text class="sm" x="85" y="139" text-anchor="middle">thrown in controller</text>
+  <rect class="box hl" x="200" y="20" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="44" text-anchor="middle">1. ExceptionHandlerExceptionResolver</text>
+  <text class="sm" x="325" y="63" text-anchor="middle">@ExceptionHandler in @ControllerAdvice</text>
+  <rect class="box" x="200" y="100" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="124" text-anchor="middle">2. ResponseStatusExceptionResolver</text>
+  <text class="sm" x="325" y="143" text-anchor="middle">reads @ResponseStatus on the type</text>
+  <rect class="box" x="200" y="180" width="250" height="60" rx="8"/>
+  <text class="lbl" x="325" y="204" text-anchor="middle">3. DefaultHandlerExceptionResolver</text>
+  <text class="sm" x="325" y="223" text-anchor="middle">Spring's own: 400, 404, 405, 415 ...</text>
+  <path class="ln" d="M150 115L196 55" marker-end="url(#g05c-a)"/>
+  <path class="ln dash" d="M325 80V96" marker-end="url(#g05c-a)"/>
+  <path class="ln dash" d="M325 160V176" marker-end="url(#g05c-a)"/>
+  <rect class="box sky" x="520" y="20" width="220" height="60" rx="8"/>
+  <text class="lbl" x="630" y="44" text-anchor="middle">specific handler matches</text>
+  <text class="sm" x="630" y="63" text-anchor="middle">404 / 409 as intended</text>
+  <rect class="box hl" x="520" y="100" width="220" height="60" rx="8"/>
+  <text class="lbl acc" x="630" y="124" text-anchor="middle">else catch-all (Exception)</text>
+  <text class="sm" x="630" y="143" text-anchor="middle">500, always</text>
+  <path class="ln" d="M450 45H516" marker-end="url(#g05c-a)"/>
+  <path class="ln acc" d="M450 65L516 120" marker-end="url(#g05c-b)"/>
+  <text class="sm" x="600" y="200" text-anchor="middle">with a catch-all, steps 2 and 3</text>
+  <text class="sm" x="600" y="216" text-anchor="middle">are never reached</text>
+</svg><figcaption>Spring MVC asks its exception resolvers in order. A catch-all <code>@ExceptionHandler(Exception.class)</code> wins in step 1, so <code>@ResponseStatus</code> and Spring's built-in 4xx mappings never get a say.</figcaption></figure>
+
+<p>Spring MVC resolves exceptions in a fixed order. Step 1 looks for an <code>@ExceptionHandler</code> that matches the exception type, most specific first. Our catch-all matches <em>everything</em>, so step 1 always succeeds, and the <code>@ResponseStatus</code> annotation on our exception classes (step 2) and Spring's own mapping of framework exceptions to 4xx codes (step 3) are never consulted.</p>
+<p>This bit the repo once already: <code>DuplicateResourceException</code> has <code>@ResponseStatus(CONFLICT)</code>, but registrations with a taken email really did come back as 500 until someone added the explicit 409 handler, plus an integration test for it. The test you just wrote would have caught it on day one. That fixed 409. While writing this chapter I checked what else the catch-all swallows, with a few probe requests in a slice test. Real results, with the handler exactly as above (and as in the final repo):</p>
+<figure class="code"><figcaption>Output (probe requests against the slice; status and message from each ApiError body)</figcaption>
+<pre><code class="language-bash">PUT  /api/v1/customers/1   (service throws "no data changes found")  -&gt; 500
+POST /api/v1/customers     body "{not json"                           -&gt; 500  "JSON parse error: Unexpected character ('n' ..."
+GET  /api/v1/customers/abc                                            -&gt; 500  "Method parameter 'customerId': Failed to convert value ..."
+PATCH /api/v1/customers/1                                             -&gt; 500  "Request method 'PATCH' is not supported"</code></pre></figure>
+<p>All four are client errors: 400, 400, 400 and 405. All four come back as 500. The first one is the intended 400 from our contract (Chapter 1's table lists it as a known gap that returns 500). And remember the exercise from Chapter 4, <code>unknownPathIs404</code>? With this handler in place it turns red: <code>expected: 404 but was: 500</code>. Since Spring Framework 6.1, an unknown path raises a <code>NoResourceFoundException</code>, and our catch-all grabs that too.</p>
+
+<div class="callout warn"><p class="t">Gotcha: a catch-all handler turns 4xx into 5xx</p><p>A 500 tells clients "retry later, it's us". A 400 tells them "fix your request". Getting it backwards means retry loops on requests that can never succeed, and your error-rate dashboards (Chapter 21) blaming the server for typos in client JSON. If you write a catch-all, also write handlers for the 4xx exceptions you know about, and test them. The repo, as it stands, has this gap. The remaining chapters keep the handler as the repo has it so the code matches, but the fix below is strictly an improvement, and nothing later depends on those 500s.</p></div>
+
+<div class="exercise"><p class="t">Do it test-first: give client errors their 4xx back</p><p>Start with a failing slice test for "an update that changes nothing is a 400", then extend <code>DefaultExceptionHandler</code> to make it pass. Repeat for malformed JSON and a non-numeric id (400), then a wrong method (405) and an unknown path (404). Keep the catch-all for genuine bugs.</p>
+<details><summary>Hint</summary><p><code>updateCustomer</code> is <code>void</code>, so stub with <code>doThrow(...)</code>, like cycle 5. The exception types are <code>RequestValidationException</code>, <code>HttpMessageNotReadableException</code>, <code>MethodArgumentTypeMismatchException</code>, <code>NoResourceFoundException</code> and <code>HttpRequestMethodNotSupportedException</code>. The last two implement Spring's <code>ErrorResponse</code> interface, which already knows its status code.</p></details>
+<details><summary>Solution</summary><p>Red first:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java (import RequestValidationException)</figcaption>
+<pre><code class="language-java">@Test
+void updateThatChangesNothingIs400() {
+    doThrow(new RequestValidationException("no data changes found"))
+            .when(customerService).updateCustomer(any(), any());
+
+    assertThat(mvc.put().uri("/api/v1/customers/1")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{}"))
+            .hasStatus(400)
+            .bodyJson()
+            .extractingPath("$.message").isEqualTo("no data changes found");
+}
+
+@Test
+void malformedJsonIs400() {
+    assertThat(mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("{not json"))
+            .hasStatus(400);
+}
+
+@Test
+void nonNumericIdIs400() {
+    assertThat(mvc.get().uri("/api/v1/customers/abc")).hasStatus(400);
+}
+
+@Test
+void unsupportedMethodIs405() {
+    assertThat(mvc.patch().uri("/api/v1/customers/1")).hasStatus(405);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, condensed to one line per failure)</figcaption>
+<pre><code class="language-bash">[ERROR] updateThatChangesNothingIs400   expected: 400  but was: 500
+[ERROR] malformedJsonIs400              expected: 400  but was: 500
+[ERROR] nonNumericIdIs400               expected: 400  but was: 500
+[ERROR] unsupportedMethodIs405          expected: 405  but was: 500
+[ERROR] Tests run: 8, Failures: 4, Errors: 0, Skipped: 0</code></pre></figure>
+<p>Then green:</p>
+<pre><code class="language-java">// add to DefaultExceptionHandler (imports: org.springframework.http.converter.HttpMessageNotReadableException,
+// org.springframework.web.ErrorResponse, org.springframework.web.HttpRequestMethodNotSupportedException,
+// org.springframework.web.method.annotation.MethodArgumentTypeMismatchException,
+// org.springframework.web.servlet.resource.NoResourceFoundException)
+
+// 400: the client sent something we can't accept
+@ExceptionHandler({RequestValidationException.class,
+        HttpMessageNotReadableException.class,
+        MethodArgumentTypeMismatchException.class})
+public ResponseEntity&lt;ApiError&gt; handleBadRequest(Exception e,
+                                                 HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.BAD_REQUEST.value(),
+            LocalDateTime.now()
+    );
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.BAD_REQUEST);
+}
+
+// Spring MVC's own exceptions already know their status (404, 405, ...)
+@ExceptionHandler({NoResourceFoundException.class,
+        HttpRequestMethodNotSupportedException.class})
+public ResponseEntity&lt;ApiError&gt; handleFrameworkError(Exception e,
+                                                     HttpServletRequest request) {
+    int status = ((ErrorResponse) e).getStatusCode().value();
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            status,
+            LocalDateTime.now()
+    );
+    return ResponseEntity.status(status).body(apiError);
+}</code></pre><p>With this added: <code>Tests run: 8, Failures: 0</code>, and Chapter 4's <code>unknownPathIs404</code> is green again. Specific handlers beat the catch-all because Spring picks the closest match in the exception's type hierarchy. Keep the tests with it, so the contract's 400 stays pinned. (Spring also ships <code>ResponseEntityExceptionHandler</code>, a base class that maps all its framework exceptions for you, using the RFC 9457 problem-details format. That's the route I'd take on a new API; here it would change the error JSON shape the frontends parse.)</p></details></div>
+
+<h2 id="validation">Validation: what we check, and where</h2>
+<p>"Validation" means different things at different layers, and a good system checks at more than one:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>What it catches</th><th>In this repo</th></tr></thead>
+<tbody>
+<tr><td>Deserialisation (Jackson)</td><td>Malformed JSON, wrong types, unknown enum values (<code>"gender":"ROBOT"</code>)</td><td>Yes, automatically</td></tr>
+<tr><td>Bean Validation (<code>@Valid</code>, <code>@NotBlank</code>, <code>@Email</code>)</td><td>Missing or malformed fields, before your code runs</td><td><strong>No</strong>: <code>spring-boot-starter-validation</code> isn't in the pom</td></tr>
+<tr><td>Service rules</td><td>Rules that need state: duplicate email, "no changes"</td><td>Yes, <code>CustomerService</code></td></tr>
+<tr><td>Database constraints</td><td><code>NOT NULL</code>, <code>UNIQUE</code>, <code>CHECK</code>: the last line of defence</td><td>Chapter 6</td></tr>
+</tbody></table></div>
+<p>So, honestly: nothing in the final repo stops a registration with an empty name or <code>"email":"not-an-email"</code> from reaching the service. With the list DAO it gets stored; from Chapter 6 a <code>null</code> name hits a <code>NOT NULL</code> column and comes back as a 500 (via the catch-all, again). If I were adding it, it would look like this. It's not in the repo, so treat it as a sketch for your own projects:</p>
+<figure class="code"><figcaption>Sketch, not in the repo: Bean Validation on the request record</figcaption>
+<pre><code class="language-java">// pom: org.springframework.boot:spring-boot-starter-validation
+public record CustomerRegistrationRequest(
+        @NotBlank String name,
+        @NotBlank @Email String email,
+        @NotBlank @Size(min = 8) String password,
+        @NotNull @Min(16) Integer age,
+        @NotNull Gender gender
+) {
+}
+
+// controller: @Valid triggers validation; a failure throws
+// MethodArgumentNotValidException, which you'd map to 400 in the handler
+public ResponseEntity&lt;?&gt; registerCustomer(@Valid @RequestBody CustomerRegistrationRequest request)</code></pre></figure>
+<div class="callout senior"><p class="t">Senior's note: defence in depth</p><p>Bean Validation gives fast, friendly 400s for shape errors. Service rules handle what needs state. Database constraints catch everything the first two missed, including bugs in your own code and that one script someone runs against production. I want all three, and I never trust the frontend's validation as one of them: anyone can send JSON with <code>curl</code>.</p></div>
+
+<h2 id="controller-tests">Slice tests: CustomerControllerTest, completed</h2>
+<p>The service tests proved the rules. They can't prove that <code>GET /api/v1/customers/99</code> becomes a 404 with an <code>ApiError</code> body, because that involves URL mapping, JSON and the exception handler, which only exist inside Spring MVC. Cycles 4 and 5 pinned the two error paths. Two happy paths complete the list. If you're working strictly test-first, write each one <em>before</em> its endpoint:</p>
+<figure class="code"><figcaption>CustomerControllerTest.java (the remaining two of four tests)</figcaption>
+<pre><code class="language-java">@Test
+void getCustomersReturnsJsonList() {
+    when(customerService.getAllCustomers()).thenReturn(List.of(ALEX));
+
+    MvcTestResult result = mvc.get().uri("/api/v1/customers").exchange();
+
+    assertThat(result)
+            .hasStatusOk()
+            .hasContentType(MediaType.APPLICATION_JSON)
+            .bodyJson()
+            .extractingPath("$[0].email").isEqualTo("alex@amigoscode.com");
+}
+
+@Test
+void registrationPassesTheRequestToTheService() {
+    MvcTestResult result = mvc.post().uri("/api/v1/customers")
+            .contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                    {"name":"Jamila","email":"jamila@amigoscode.com",
+                     "password":"password","age":19,"gender":"FEMALE"}
+                    """)
+            .exchange();
+
+    assertThat(result).hasStatusOk();
+    verify(customerService).addCustomer(new CustomerRegistrationRequest(
+            "Jamila", "jamila@amigoscode.com", "password", 19, Gender.FEMALE));
+}</code></pre></figure>
+
+<h3>Dissecting the slice</h3>
+<ul>
+  <li><code>@WebMvcTest(CustomerController.class)</code> loads the MVC infrastructure, this controller, and every <code>@ControllerAdvice</code> (so <code>DefaultExceptionHandler</code> is in, which is why the 404 and 409 tests work). It does <em>not</em> load <code>@Service</code> or <code>@Repository</code> beans. So <code>CustomerService</code> doesn't exist in this context, and the controller can't be created without one.</li>
+  <li><code>@MockitoBean private CustomerService customerService;</code> fixes that: it puts a Mockito mock <em>into the Spring context</em> as the <code>CustomerService</code> bean, and injects the same mock into the test field so you can stub and verify it. Compare with <code>@Mock</code> in the service test: <code>@Mock</code> creates a mock in plain Java; <code>@MockitoBean</code> creates one and registers it with Spring. Rule of thumb: no Spring context, <code>@Mock</code>; Spring context, <code>@MockitoBean</code>.</li>
+  <li><code>@MockitoBean</code> lives in Spring Framework itself (<code>org.springframework.test.context.bean.override.mockito</code>). Boot's old <code>@MockBean</code> was deprecated in Boot 3.4 and is gone in Boot 4. Every Boot 3 tutorial you find uses <code>@MockBean</code>; translate as you read.</li>
+  <li><code>mvc.post().uri(...).contentType(...).content("""...""")</code>: the request is built fluently; the JSON body is a text block (Java 15+), which saves you from escaping every quote. <code>.exchange()</code> performs it and returns an <code>MvcTestResult</code> you can assert on more than once.</li>
+  <li><code>verify(customerService).addCustomer(new CustomerRegistrationRequest(...))</code>: this single line proves that Jackson mapped every JSON field to the right record component (and that <code>"FEMALE"</code> became <code>Gender.FEMALE</code>). Record equality, as promised.</li>
+  <li><code>doThrow(...).when(customerService).addCustomer(any())</code> is the stubbing form for <code>void</code> methods: you can't write <code>when(voidMethod())</code> because there's no return value to wrap.</li>
+</ul>
+<p>What does this cost? A Spring context (a couple of seconds, once per test class; Spring caches it). What does it prove that nothing cheaper can? The HTTP contract: paths, methods, JSON in and out, status codes, the error body. What does it <em>not</em> prove? That the service and DAO behave (mocked away) or that a real HTTP server would behave the same (no Tomcat). Those are the unit tests' and Chapter 9's integration tests' jobs.</p>
+
+<div class="checkpoint"><p class="t">Checkpoint: run the slice</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest=CustomerControllerTest</code></pre></figure>
+<figure class="code"><figcaption>Expected (real run)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.681 s -- in com.amigoscode.customer.CustomerControllerTest</code></pre></figure>
+<p>The final repo's class has <strong>6</strong> tests (I ran it: <code>Tests run: 6, Failures: 0</code>). <code>getCustomersReturnsJsonList</code> and <code>unknownCustomerIs404WithApiErrorBody</code> exist from today and gain <code>@WithMockUser</code> in Chapter 9. <code>getCustomersWithoutAuthenticationIsForbidden</code>, <code>getCustomerWithRealJwtIsAuthenticatedByOurFilter</code> and <code>registrationIsPublicAndReturnsJwtInAuthorizationHeader</code> arrive with security in Chapter 9 (the last one replaces today's <code>registrationPassesTheRequestToTheService</code>). <code>concurrentModificationIsMappedTo409</code> arrives in Chapter 11. Today's <code>duplicateEmailIs409</code> isn't in the final class: in the repo, the duplicate-email 409 is proven end to end by <code>CustomerIT.registeringTheSameEmailTwiceIsAConflict</code> (Chapter 9). I'd keep both; the slice fails in a second, the IT in thirty.</p></div>
+
+<div class="exercise"><p class="t">Slice-test the 404 on delete</p><p>Write a slice test proving <code>DELETE /api/v1/customers/99</code> returns 404, and that the <code>ApiError</code> body's <code>path</code> is the request path.</p>
+<details><summary>Hint</summary><p><code>deleteCustomerById</code> is <code>void</code>, so stub with <code>doThrow(...).when(customerService).deleteCustomerById(99)</code>. <code>mvc.delete()</code> exists just like <code>mvc.get()</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">@Test
+void deletingAnUnknownCustomerIs404() {
+    doThrow(new ResourceNotFoundException("customer with id [99] not found"))
+            .when(customerService).deleteCustomerById(99);
+
+    assertThat(mvc.delete().uri("/api/v1/customers/99"))
+            .hasStatus(404)
+            .bodyJson()
+            .extractingPath("$.path").isEqualTo("/api/v1/customers/99");
+}</code></pre><p>I ran it: green. Notice you didn't need to know <em>how</em> the service decides a customer is missing; that's the service test's business. The slice only cares that "service says not found" becomes "HTTP says 404, with this body".</p></details></div>
+
+<div class="quiz" data-answer="b"><p class="q">In <code>CustomerControllerTest</code>, what would happen if you replaced <code>@MockitoBean</code> with Mockito's plain <code>@Mock</code> on the <code>customerService</code> field?</p><div class="opts"><button data-k="a" type="button">Nothing; both create a Mockito mock</button><button data-k="b" type="button">The context fails to start: the slice has no <code>CustomerService</code> bean to give the controller</button><button data-k="c" type="button">Tests pass, but <code>verify</code> stops working</button><button data-k="d" type="button">Spring uses the real <code>CustomerService</code> instead</button></div><p class="explain"><code>@Mock</code> creates a mock that Spring knows nothing about. <code>@WebMvcTest</code> doesn't scan <code>@Service</code> classes, so there's no <code>CustomerService</code> bean, and Spring can't construct <code>CustomerController</code>. <code>@MockitoBean</code> registers the mock as a bean. (And there's no Mockito extension on this class, so the <code>@Mock</code> field would stay <code>null</code> anyway.)</p></div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Jump between a controller and its test with <kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> (recent files), or <kbd>Space</kbd><kbd>,</kbd> to pick from open buffers; <kbd>Shift</kbd>+<kbd>h</kbd>/<kbd>Shift</kbd>+<kbd>l</kbd> cycle buffers</li>
+  <li>Inside a JSON text block, <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> changes the value between quotes, perfect for turning <code>"Jamila"</code> into another name</li>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>CustomerDao</code> lists its implementations (just one today, three after Chapter 6)</li>
+</ul></div>
+
+<h2 id="architecture-test">Guard rails: an architecture test</h2>
+<p>We drew three layers with arrows pointing down. Nothing stops someone injecting a <code>CustomerDao</code> into the controller next month "just for this one endpoint". Code review might catch it. A test definitely will. <strong>ArchUnit</strong> reads your compiled classes and checks rules about dependencies. Add it to the pom:</p>
+<figure class="code"><figcaption>backend/pom.xml (additions: a property and a test dependency)</figcaption>
+<pre><code class="language-xml">&lt;!-- in &lt;properties&gt; --&gt;
+&lt;archunit.version&gt;1.5.1&lt;/archunit.version&gt;
+
+&lt;!-- in &lt;dependencies&gt;, test section --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;com.tngtech.archunit&lt;/groupId&gt;
+    &lt;artifactId&gt;archunit-junit5&lt;/artifactId&gt;
+    &lt;version&gt;${archunit.version}&lt;/version&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;</code></pre></figure>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/architecture/ArchitectureTest.java (for now: three of the final five rules; Ch 17 adds the two Kafka/outbox rules)</figcaption>
+<pre><code class="language-java">package com.amigoscode.architecture;
+
+import com.tngtech.archunit.core.importer.ImportOption;
+import com.tngtech.archunit.junit.AnalyzeClasses;
+import com.tngtech.archunit.junit.ArchTest;
+import com.tngtech.archunit.lang.ArchRule;
+import org.springframework.stereotype.Service;
+import org.springframework.web.bind.annotation.RestController;
+
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static com.tngtech.archunit.library.GeneralCodingRules.NO_CLASSES_SHOULD_USE_FIELD_INJECTION;
+
+/**
+ * Architecture rules as executable tests (ArchUnit). They read the compiled
+ * classes, so a violating import fails the build.
+ */
+@AnalyzeClasses(packages = "com.amigoscode", importOptions = ImportOption.DoNotIncludeTests.class)
+class ArchitectureTest {
+
+    @ArchTest
+    static final ArchRule controllersDoNotTalkToPersistenceDirectly =
+            noClasses().that().areAnnotatedWith(RestController.class)
+                    .should().dependOnClassesThat().haveSimpleNameEndingWith("Dao")
+                    .orShould().dependOnClassesThat().haveSimpleNameEndingWith("Repository")
+                    .orShould().dependOnClassesThat().resideInAPackage("org.springframework.jdbc..")
+                    .because("controllers go through services; persistence is a service concern");
+
+    @ArchTest
+    static final ArchRule servicesDoNotDependOnTheWebLayer =
+            noClasses().that().areAnnotatedWith(Service.class)
+                    .should().dependOnClassesThat().areAnnotatedWith(RestController.class)
+                    .because("dependencies point inwards: web → service, never service → web");
+
+    @ArchTest
+    static final ArchRule noFieldInjection = NO_CLASSES_SHOULD_USE_FIELD_INJECTION;
+}</code></pre></figure>
+<p>Kind: a <strong>static/structural test</strong>. It never runs your code; it analyses bytecode. It's in the "static" layer at the bottom of Chapter 3's trophy. Each <code>@ArchTest</code> field is one test. <code>ImportOption.DoNotIncludeTests</code> excludes test classes, which is why our tests may use <code>@Autowired</code> fields while production code may not. The <code>because(...)</code> text appears in the failure message, so the person who breaks the rule learns <em>why</em> it exists, not just that it does.</p>
+<div class="callout warn"><p class="t">Gotcha: <code>@Value</code> on a field is field injection too</p><p>When this repo added the no-field-injection rule, it flagged two config classes that used <code>@Value("${...}")</code> on fields. ArchUnit is right: that's field injection. The fix was moving <code>@Value</code> to <code>@Bean</code> method parameters. You'll see that pattern in Chapters 9 and 10.</p></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>AssertJ, the assertion library in every test here, started life as a fork of FEST-Assert, when FEST's development slowed down. The fork became so popular that it's now what Spring Boot's test starter ships by default.</p></div>
+
+<h2 id="try-it">Try it with curl</h2>
+<p>Start the app (<code>mvn spring-boot:run</code>) and walk through the contract. I ran this session on port 18081; here's exactly what came back:</p>
+<figure class="code"><figcaption>Terminal (real session; B=localhost:18081/api/v1/customers)</figcaption>
+<pre><code class="language-bash">$ curl -s $B
+[{"id":1,"name":"Alex","email":"alex@gmail.com","gender":"MALE","age":21},{"id":2,"name":"Jamila","email":"jamila@gmail.com","gender":"MALE","age":19}]
+
+$ curl -s -i -X POST $B -H 'Content-Type: application/json' \
+    -d '{"name":"Ada","email":"ada@amigoscode.com","password":"password","age":36,"gender":"FEMALE"}'
+HTTP/1.1 200
+Content-Length: 0
+
+$ curl -s -X POST $B -H 'Content-Type: application/json' \
+    -d '{"name":"Ada","email":"ada@amigoscode.com","password":"password","age":36,"gender":"FEMALE"}'
+{"path":"/api/v1/customers","message":"email already taken","statusCode":409,"localDateTime":"2026-12-14T21:39:09.143964"}
+
+$ curl -s $B/3
+{"id":3,"name":"Ada","email":"ada@amigoscode.com","gender":"FEMALE","age":36}
+
+$ curl -s $B/99
+{"path":"/api/v1/customers/99","message":"customer with id [99] not found","statusCode":404,"localDateTime":"2026-12-14T21:39:09.201947"}
+
+$ curl -s -i -X PUT $B/3 -H 'Content-Type: application/json' -d '{"age":37}' | head -1
+HTTP/1.1 200
+
+$ curl -s $B          # (trimmed: Alex and Jamila shortened)
+[{"id":1,"name":"Alex",...},{"id":2,"name":"Jamila",...},{"id":3,"name":"Ada","email":"ada@amigoscode.com","gender":"FEMALE","age":37},{"id":3,"name":"Ada","email":"ada@amigoscode.com","gender":"FEMALE","age":37}]
+
+$ curl -s -X PUT $B/3 -H 'Content-Type: application/json' -d '{"age":37}'
+{"path":"/api/v1/customers/3","message":"no data changes found","statusCode":500,"localDateTime":"2026-12-14T21:39:09.330443"}
+
+$ curl -s -i -X DELETE $B/1 | head -1
+HTTP/1.1 200
+$ curl -s -i -X DELETE $B/1 | head -1
+HTTP/1.1 404</code></pre></figure>
+<p>Everything this chapter talked about is in that transcript: the 409 with our <code>ApiError</code> body; the 404; the list DAO's update bug (Ada appears twice after the <code>PUT</code>); the no-changes update coming back as 500 instead of the intended 400; and <code>DELETE</code> being idempotent in state while returning 200 then 404. Notice also the response JSON has no password. The DTO is doing its job.</p>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Put the base URL in a shell variable (<code>B=localhost:8080/api/v1/customers</code>) and use <code>-o /dev/null -w '%{http_code}\n'</code> when you only care about the status code. If you prefer staying in the editor, LazyVim's <code>util.rest</code> extra adds kulala.nvim: write requests in a <code>customers.http</code> file and send the one under the cursor with <kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd>.</p></div>
+
+<div class="quiz" data-answer="c"><p class="q">A client sends <code>PUT /api/v1/customers/7</code> with <code>{"email":"bob@amigoscode.com"}</code>, and that email belongs to customer 12. Which status should the contract return, and why?</p><div class="opts"><button data-k="a" type="button">400, because the request is invalid</button><button data-k="b" type="button">404, because customer 12 isn't the one being updated</button><button data-k="c" type="button">409, because the request is well-formed but conflicts with the current state</button><button data-k="d" type="button">200, and the API silently ignores the email</button></div><p class="explain">The request is fine; it would succeed if customer 12 didn't hold that email. That's the definition of a conflict with current state: 409. The service throws <code>DuplicateResourceException</code>, and our explicit conflict handler maps it, so this one really does return 409, unlike the "no changes" case.</p></div>
+
+<h2 id="checkpoint">Checkpoint: the whole build</h2>
+<div class="checkpoint"><p class="t">Checkpoint: 23 green tests</p><p>Ping unit + slice (2), the context test (1), controller slice (4), service unit tests (13), architecture rules (3).</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend &amp;&amp; mvn -B -ntp verify</code></pre></figure>
+<figure class="code"><figcaption>Expected (real run)</figcaption>
+<pre><code class="language-bash">[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.PingPongControllerTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.PingPongControllerWebTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.MainTest
+[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerControllerTest
+[INFO] Tests run: 13, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerServiceTest
+[INFO] Tests run: 3, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.architecture.ArchitectureTest
+[INFO] Tests run: 23, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS</code></pre></figure>
+<p>If you kept Chapter 4's <code>unknownPathIs404</code> exercise and didn't do this chapter's handler exercise, you'll see 24 tests and one failure (<code>expected: 404 but was: 500</code>). That's not you doing something wrong; that's the test catching the catch-all.</p>
+<p>For reference, the final versions of the three classes this chapter introduced, run in the finished repo: <code>CustomerServiceTest</code> 20, <code>CustomerControllerTest</code> 6, <code>ArchitectureTest</code> 5, all green.</p></div>
+
+<div class="callout senior"><p class="t">Senior's note: what we tested, and what we didn't</p><p>We have 13 fast tests on the rules and 4 on the HTTP contract, and zero tests that run them <em>together</em> against real storage. That's deliberate for now: there's no real storage yet. From Chapter 6, the DAO gets integration tests against Postgres, and from Chapter 9 a handful of full-application tests prove the layers fit. Lots of cheap tests at the bottom, a few expensive ones on top, each answering a question the others can't. If that sounds like the testing pyramid from Chapter 3, that's because it is.</p></div>
+
+<h2 id="mission">Mission: make the list DAO deserve its place</h2>
+<div class="mission"><p class="t">Test-drive the fix for the list DAO's update bug</p><p>Write a unit test for <code>CustomerListDataAccessService</code> that fails with the current <code>updateCustomer</code> (red), then fix the method (green). Then think about one more question: the list is a static <code>ArrayList</code> shared by every request thread. What could go wrong under load, and what would you change?</p>
+<details><summary>Hint 1</summary><p>No mocks needed: the DAO has no collaborators. Insert a customer, update it, then assert that exactly one customer with that id is in <code>selectAllCustomers()</code>. AssertJ has <code>filteredOn(...)</code> and <code>singleElement()</code>.</p></details>
+<details><summary>Hint 2</summary><p>The list is <code>static</code>, so it survives between tests in the same JVM. Use a unique email per test run so tests don't interfere.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class CustomerListDataAccessServiceTest {
+
+    private final CustomerListDataAccessService underTest = new CustomerListDataAccessService();
+
+    @Test
+    void updateReplacesTheCustomerInsteadOfAddingACopy() {
+        // Given
+        Integer id = underTest.insertCustomer(
+                new Customer("Ada", "ada-" + System.nanoTime() + "@amigoscode.com", "password", 36, Gender.FEMALE));
+        Customer update = new Customer(id, "Ada L.", "ada@amigoscode.com", "password", 37, Gender.FEMALE);
+
+        // When
+        underTest.updateCustomer(update);
+
+        // Then
+        assertThat(underTest.selectAllCustomers())
+                .filteredOn(c -&gt; c.getId().equals(id))
+                .singleElement()
+                .satisfies(c -&gt; {
+                    assertThat(c.getName()).isEqualTo("Ada L.");
+                    assertThat(c.getAge()).isEqualTo(37);
+                });
+    }
+}</code></pre>
+<p>Against the repo's <code>updateCustomer</code> this fails, and I watched it fail: <code>Expected size: 1 but was: 2</code>. With the <code>replaceAll</code> fix from the earlier exercise it passes. Red first matters: a test you've never seen fail might not be able to fail.</p>
+<p>On concurrency: <code>ArrayList</code> isn't thread-safe. A <code>GET</code> streaming over the list while a <code>POST</code> adds to it can throw <code>ConcurrentModificationException</code>, and two simultaneous inserts can compute the same "max + 1" id. Options: <code>CopyOnWriteArrayList</code> (reads never block, writes copy the array: fine for a small, read-mostly list) plus <code>synchronized</code> around id generation, or an <code>AtomicInteger</code> id counter. The honest answer for this repo is "don't bother": the list strategy is retired in Chapter 6, and a real database solves both problems with transactions and sequences. Knowing <em>when</em> not to fix something is part of the job too. This mission is practice; the repo keeps the original class, so revert if you want to match it.</p></details></div>
+
+<h2 id="file-states">Where every file stands</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>File (under <code>backend/src/</code>)</th><th>State after this chapter</th></tr></thead>
+<tbody>
+<tr><td><code>main/.../customer/Gender.java</code></td><td>Final</td></tr>
+<tr><td><code>main/.../customer/CustomerRegistrationRequest.java</code>, <code>CustomerUpdateRequest.java</code></td><td>Final</td></tr>
+<tr><td><code>main/.../customer/Customer.java</code></td><td>Interim: JPA annotations and <code>profileImageId</code> in Ch 6, <code>UserDetails</code> in Ch 9, <code>@Version</code> in Ch 11 (final)</td></tr>
+<tr><td><code>main/.../customer/CustomerDTO.java</code>, <code>CustomerDTOMapper.java</code></td><td>Interim: roles and username in Ch 9, profileImageId in Ch 10 (final)</td></tr>
+<tr><td><code>main/.../customer/CustomerDao.java</code></td><td>Interim: <code>selectUserByEmail</code> in Ch 9, <code>updateCustomerProfileImageId</code> in Ch 10 (final)</td></tr>
+<tr><td><code>main/.../customer/CustomerListDataAccessService.java</code></td><td>Interim: one method each in Ch 9 and Ch 10 (final)</td></tr>
+<tr><td><code>main/.../customer/CustomerService.java</code></td><td>Interim: jdbc qualifier in Ch 6, password hashing in Ch 9, images in Ch 10, transactions and audit in Ch 11, outbox events in Ch 17 (final)</td></tr>
+<tr><td><code>main/.../customer/CustomerController.java</code></td><td>Interim: JWT on registration in Ch 9, image endpoints in Ch 10 (final)</td></tr>
+<tr><td><code>main/.../exception/ResourceNotFoundException.java</code>, <code>DuplicateResourceException.java</code>, <code>RequestValidationException.java</code>, <code>ApiError.java</code></td><td>Final</td></tr>
+<tr><td><code>main/.../exception/DefaultExceptionHandler.java</code></td><td>Interim: 401/403 handlers in Ch 9, optimistic-lock 409 in Ch 11 (final)</td></tr>
+<tr><td><code>test/.../customer/CustomerServiceTest.java</code></td><td>Interim: grows in Ch 9, 10, 11 and 17 to 20 tests (final in Ch 17)</td></tr>
+<tr><td><code>test/.../customer/CustomerControllerTest.java</code></td><td>Interim: security in Ch 9, concurrency 409 in Ch 11 (final)</td></tr>
+<tr><td><code>test/.../architecture/ArchitectureTest.java</code></td><td>Interim: two outbox rules in Ch 17 (final)</td></tr>
+<tr><td><code>pom.xml</code></td><td>Interim (ArchUnit added; see Chapter 4's table)</td></tr>
+</tbody></table></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>REST in plain words: resources and verbs, safe and idempotent, and why 409 is not 400.</li>
+  <li>A <code>Customer</code> class, three records at the boundary, and a mapper that keeps the password out of JSON.</li>
+  <li>The Strategy pattern as <code>CustomerDao</code>, with an in-memory first implementation (and a bug you can now explain).</li>
+  <li>Business rules in one service: 404 for unknown ids, 409 for taken emails, "no changes" rejected.</li>
+  <li><strong>TDD</strong>, five red/green/refactor cycles: a test list, the smallest green, and reading the red. One red was a 404 for the wrong reason, another a 409 that came back as 500.</li>
+  <li>Mockito unit tests: <code>@Mock</code>, stubbing, <code>verify</code>, <code>never()</code>, <code>ArgumentCaptor</code>, and why the repo builds the service by hand instead of <code>@InjectMocks</code>.</li>
+  <li>Slice tests with <code>@WebMvcTest</code>, <code>MockMvcTester</code> and <code>@MockitoBean</code>, and what they prove that unit tests can't.</li>
+  <li>The catch-all exception handler trap, with real evidence and a fix.</li>
+  <li>ArchUnit rules that keep the layers honest.</li>
+</ul>
+<p>Our customers live in an <code>ArrayList</code> and vanish when the app restarts. Next, a real database: data modelling, Postgres 19 in docker compose, Flyway migrations, two more DAO strategies (JDBC and JPA), and tests against a real Postgres in Testcontainers. On to <a href="06-postgres-flyway.html">Chapter 6: Postgres 19, Flyway and Testcontainers</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

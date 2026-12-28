@@ -24,6 +24,7 @@ class CustomerRowMapperTest {
         when(resultSet.getString("gender")).thenReturn("FEMALE");
         when(resultSet.getString("password")).thenReturn("password");
         when(resultSet.getString("profile_image_id")).thenReturn("22222");
+        when(resultSet.getInt("version")).thenReturn(3);
 
 
         // When
@@ -40,5 +41,6 @@ class CustomerRowMapperTest {
                 "22222"
         );
         assertThat(actual).isEqualTo(expected);
+        assertThat(actual.getVersion()).isEqualTo(3);
     }
 }

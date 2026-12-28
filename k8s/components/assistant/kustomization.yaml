@@ -1,0 +1,13 @@
+# Opt-in component: the AI assistant (assistant-service, Chapter 22).
+#   components:
+#     - ../../components/assistant
+# Runs retrieval-only (no Claude) unless you create the Secret "assistant-anthropic"
+# with key ANTHROPIC_API_KEY yourself:  kubectl -n amigoscode create secret generic \
+#   assistant-anthropic --from-literal=ANTHROPIC_API_KEY=...   (never commit it)
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - deployment.yaml
+  - service.yaml
+  - httproute.yaml

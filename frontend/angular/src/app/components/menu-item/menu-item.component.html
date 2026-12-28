@@ -1,4 +1,8 @@
-<div>
-  <i [class]="menuItem.icon"></i>
-  {{ menuItem.label }}
-</div>
+@if (menuItem().routerLink) {
+  <a class="menu-link" [routerLink]="menuItem().routerLink" routerLinkActive="active"
+     [routerLinkActiveOptions]="{ exact: true }">
+    <i [class]="menuItem().icon"></i>{{ menuItem().label }}
+  </a>
+} @else {
+  <span class="menu-link"><i [class]="menuItem().icon"></i>{{ menuItem().label }}</span>
+}

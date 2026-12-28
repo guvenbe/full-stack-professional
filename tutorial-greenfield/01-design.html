@@ -1,0 +1,859 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 1: Design before code · Full Stack Greenfield</title>
+<meta name="claude:search" content="Design the whole customer platform before writing code: user stories, a domain model with bounded contexts (customer, notification, assistant, real-time), C4 context and container diagrams of the final system, the event flow through the transactional outbox and Kafka, ten architecture decision records, the customer REST contract with real paths and status codes, and non-functional requirements with numbers we measure later.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part A · Design and foundations</p>
+    <p class="kicker">Chapter 1</p>
+    <h1>Design before code: draw the whole system on one page</h1>
+    <p class="lede">Before we create a single file, we'll decide what we're building and why it's shaped the way it is. By the end you'll have user stories, a domain model, two C4 diagrams, ten decision records and an API contract, and you'll be able to explain every box in the final system to an interviewer.</p>
+    <div class="meta"><span>~60 min</span><span>C4 model</span><span>ADRs</span><span>API-first</span><span>NFRs</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Five design artefacts, user stories, domain model, C4 diagrams, decision records and the API contract, all flow into the code we start writing in Chapter 4.">
+      <defs>
+        <marker id="g01h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g01h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="18" width="190" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="78" width="190" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="138" width="190" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="198" width="190" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="14" y="258" width="190" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="330" y="98" width="176" height="126" rx="14" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <path d="M204 41C270 41 270 130 326 140" marker-end="url(#g01h-a)"/>
+        <path d="M204 101C260 101 280 140 326 150" marker-end="url(#g01h-a)"/>
+        <path d="M204 161H326" marker-end="url(#g01h-a)"/>
+        <path d="M204 221C260 221 280 180 326 172" marker-end="url(#g01h-a)"/>
+        <path d="M204 281C270 281 270 192 326 182" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g01h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="13" text-anchor="middle">
+        <text x="109" y="46">User stories</text>
+        <text x="109" y="106">Domain model</text>
+        <text x="109" y="166">C4 diagrams</text>
+        <text x="109" y="226">Decision records</text>
+        <text x="109" y="286">API contract</text>
+        <text x="418" y="190" font-size="12">we start in Chapter 4</text>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="18" font-weight="600" text-anchor="middle">
+        <text x="418" y="150">Code</text>
+        <text x="418" y="172" font-size="14">(the boring part)</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing, and why we draw it first</h2>
+<p>Here's the situation. A small company (we'll call it Amigoscode, because that's whose name is on the original course) wants a customer platform. People sign up, log in, see the other customers, edit their profile, upload a photo, and close their account. Every time one of those things happens, other parts of the business want to know: someone should get a welcome message, an assistant should be able to answer "who left recently?", and a live dashboard should show events as they stream in.</p>
+<p>You could open an editor right now and start typing <code>@RestController</code>. I've done that. Everyone has. It works for about two weeks, and then somebody asks "so when a customer is deleted, how does the notification service find out?" and the answer is a shrug and a database trigger nobody remembers writing.</p>
+<p>So in this chapter we write no code. We do the thinking that the code will later make permanent: who uses the system, what the nouns are, which pieces exist and how they talk, which big decisions we're making and what they cost us, and what the API looks like from the outside. That last one matters most, because two frontends, an end-to-end test suite and three other services will depend on it.</p>
+
+<div class="callout human">
+  <p class="t">Why I make juniors do this chapter properly</p>
+  <p>The most expensive bugs I've seen weren't typos. They were design mistakes that got baked into a schema or an API that ten other things depended on. You can refactor a method in five minutes. Changing what <code>POST /api/v1/customers</code> returns, once a React app, an Angular app and a Playwright suite rely on it, is a week of coordinated pull requests. An hour of drawing saves that week.</p>
+</div>
+
+<p>One more thing before we start. This course has a destination: the finished repository on the <code>upgrade/spring-boot-4-kafka</code> branch. Everything in this chapter describes that <em>final</em> system, so the diagrams already contain pieces we won't build until Chapter 23. That's the point of a design: it's the map, and every later chapter says "you are here".</p>
+
+<div class="callout tip">
+  <p class="t">Keep the finished repo next to you</p>
+  <p>If you have access to the finished repository, clone it into a separate folder (say <code>~/reference/full-stack-professional</code>) and build yours in <code>~/code/full-stack-professional</code>. When you're stuck, peek. Copying from a reference is how most of us learned; just type it rather than paste it, so your fingers learn too.</p>
+</div>
+
+<h2 id="plan">The plan for this chapter</h2>
+<p>By the end of this chapter you'll have, on paper (or in a markdown file, your choice):</p>
+<ul>
+  <li>a handful of user stories with acceptance criteria;</li>
+  <li>a C4 context diagram (the system and its users) and a container diagram (every deployable box and how they talk);</li>
+  <li>a domain model split into bounded contexts, with the one event that crosses between them;</li>
+  <li>the event flow, step by step, including what happens when things fail;</li>
+  <li>ten architecture decision records (ADRs), each with context, decision and consequences;</li>
+  <li>the customer REST contract: paths, methods, auth, status codes;</li>
+  <li>non-functional requirements with numbers, and the chapter where we measure each one.</li>
+</ul>
+<p>"Done" means you could hand these pages to another developer and they could build the system without asking you what a box means. We'll check that with the exercises and the mission at the end.</p>
+
+<h2 id="requirements">Requirements as user stories</h2>
+<p>Let's start with people, not technology. A user story is a sentence in the shape <em>"As a &lt;who&gt;, I want &lt;what&gt;, so that &lt;why&gt;"</em>, plus acceptance criteria that tell you when it's done. The "so that" part is the one people skip, and it's the one that matters: it tells you what you're allowed to trade away.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>#</th><th>Story</th><th>Acceptance criteria (abridged)</th><th>Built in</th></tr></thead>
+<tbody>
+<tr><td>S1</td><td>As a visitor, I want to sign up with name, email, password, age and gender, so that I can use the platform.</td><td>Registering returns a token so I'm logged in straight away. Registering an email that's taken is refused with a clear message.</td><td>Ch 5, 9</td></tr>
+<tr><td>S2</td><td>As a customer, I want to log in with email and password, so that I can come back later.</td><td>Wrong password is refused with 401. A successful login returns a token and my profile.</td><td>Ch 9</td></tr>
+<tr><td>S3</td><td>As a customer, I want to see all customers and open one, so that I can find people.</td><td>Only logged-in users see the list. Unknown id gives 404.</td><td>Ch 5, 13, 15</td></tr>
+<tr><td>S4</td><td>As a customer, I want to change name, email or age, so that my details stay right.</td><td>Sending no actual change is rejected (intended 400; the final code returns 500, a known gap fixed in Chapter 5's exercise). Changing to a taken email is refused (409). Two people editing at once can't silently overwrite each other (409).</td><td>Ch 5, 11</td></tr>
+<tr><td>S5</td><td>As a customer, I want to upload a profile picture, so that people recognise me.</td><td>Image stored outside the database. Anyone can view it by customer id.</td><td>Ch 10</td></tr>
+<tr><td>S6</td><td>As a customer, I want to close my account.</td><td>After deletion, fetching it gives 404.</td><td>Ch 5</td></tr>
+<tr><td>S7</td><td>As a customer, I want a welcome, a "profile updated" and a goodbye message, so that I know what happened to my account.</td><td>Exactly one message per event, even if the event is delivered twice.</td><td>Ch 17, 18</td></tr>
+<tr><td>S8</td><td>As a customer, I want an Activity page showing those messages.</td><td>Newest first, in both frontends.</td><td>Ch 19</td></tr>
+<tr><td>S9</td><td>As a learner, I want to ask questions about the course and get answers with links to the right section.</td><td>Works without an AI key (retrieval only); with a key, Claude writes the answer and cites sources.</td><td>Ch 22</td></tr>
+<tr><td>S10</td><td>As an operator, I want a live view of customer events and their rate.</td><td>Handles bursts of tens of thousands of events per second without losing any.</td><td>Ch 23</td></tr>
+<tr><td>S11</td><td>As an operator, I want dashboards and alerts, so that I hear about problems before customers do.</td><td>Alerts for error rate, outbox backlog, dead letters, service down.</td><td>Ch 21</td></tr>
+</tbody>
+</table></div>
+
+<p>Notice what's <em>not</em> there. No roles beyond "logged in", no payments, no multi-tenancy, no real email delivery (the notification service logs its messages through a <code>LoggingNotificationSender</code>; plugging in a real mail provider is a one-class change later). Writing down non-goals is half the value of a requirements list. It's what stops scope creep in week three.</p>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Acceptance criteria are tests in disguise. "Registering an email that's taken is refused" becomes a unit test in <code>CustomerServiceTest</code>, a slice test that checks the 409, and an integration test against real Postgres. When you write a criterion you can't imagine a test for ("the system is user-friendly"), rewrite it until you can.</p>
+</div>
+
+<h2 id="context">C4 level 1: the system in its world</h2>
+<p>We'll draw the architecture with the <strong>C4 model</strong>. It's a set of four zoom levels, like Google Maps for software: <em>Context</em> (the system as one box, with its users and neighbours), <em>Containers</em> (each separately running thing: an app, a database, a broker), <em>Components</em> (the big building blocks inside one container) and <em>Code</em> (classes). Most teams only ever draw the first two, and so will we. Components are what the package structure shows, and code is what the IDE shows.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: why zoom levels beat one giant diagram</p>
+  <p>The classic architecture diagram tries to show everything at once and ends up as a plate of spaghetti nobody updates. C4's trick is that each level answers one question for one audience. Context answers "what is this and who uses it?" for a product manager. Containers answer "what do I deploy and how do the pieces talk?" for a developer or an operator. If you need a third question answered, you draw a third diagram rather than cram it into one.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 360" role="img" aria-label="C4 context diagram. Customers use the customer platform through a browser. Operators watch dashboards. The platform uses AWS services (emulated by LocalStack in this course) and, optionally, the Claude API.">
+  <defs>
+    <marker id="g01c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="30" width="190" height="80" rx="12"/>
+  <text class="ttl" x="115" y="62" text-anchor="middle">Customer</text>
+  <text class="sm" x="115" y="84" text-anchor="middle">person, in a browser</text>
+  <rect class="box sky" x="20" y="240" width="190" height="80" rx="12"/>
+  <text class="ttl" x="115" y="272" text-anchor="middle">Operator / learner</text>
+  <text class="sm" x="115" y="294" text-anchor="middle">watches dashboards, asks the assistant</text>
+  <rect class="box hl" x="290" y="110" width="220" height="140" rx="14"/>
+  <text class="ttl" x="400" y="158" text-anchor="middle">Customer platform</text>
+  <text class="lbl" x="400" y="184" text-anchor="middle">sign-up, profiles, events,</text>
+  <text class="lbl" x="400" y="202" text-anchor="middle">notifications, assistant,</text>
+  <text class="lbl" x="400" y="220" text-anchor="middle">live analytics</text>
+  <rect class="box" x="580" y="40" width="180" height="80" rx="12" stroke-dasharray="6 4"/>
+  <text class="ttl" x="670" y="72" text-anchor="middle">AWS</text>
+  <text class="sm" x="670" y="94" text-anchor="middle">RDS, S3, ECS... (LocalStack here)</text>
+  <rect class="box" x="580" y="240" width="180" height="80" rx="12" stroke-dasharray="6 4"/>
+  <text class="ttl" x="670" y="272" text-anchor="middle">Claude API</text>
+  <text class="sm" x="670" y="294" text-anchor="middle">optional, for answers</text>
+  <path class="ln" d="M210 80C250 80 260 130 288 140" marker-end="url(#g01c-a)"/>
+  <text class="sm" x="232" y="124">HTTPS, JWT</text>
+  <path class="ln" d="M210 280C250 280 260 230 288 220" marker-end="url(#g01c-a)"/>
+  <text class="sm" x="226" y="246">dashboards, questions</text>
+  <path class="ln" d="M510 150C540 150 550 90 578 82" marker-end="url(#g01c-a)"/>
+  <text class="sm" x="520" y="114">stores data, images</text>
+  <path class="ln dash" d="M510 215C540 215 550 270 578 278" marker-end="url(#g01c-a)"/>
+  <text class="sm" x="512" y="258">RAG prompts</text>
+</svg>
+<figcaption>Level 1, context. One box for our whole system, the people who use it, and the outside systems it depends on. Dashed borders mean "not ours".</figcaption>
+</figure>
+
+<p>That's deliberately boring. It fits on a slide, and a non-engineer can read it. Two things worth noticing: AWS appears as an external dependency even though, in this course, it's LocalStack running on your laptop (Chapter 8), and Claude is <em>optional</em>. The assistant must work without it. That single word, "optional", will shape the design of the assistant service fourteen chapters from now.</p>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>The C4 model was created by Simon Brown, who got tired of seeing teams draw boxes and lines that meant something different on every whiteboard. The four Cs are Context, Containers, Components and Code. "Container" predates Docker's popularity and just means "a separately runnable or deployable thing", which happens to line up nicely with Docker containers in our system.</p>
+</div>
+
+<h2 id="containers">C4 level 2: every box we'll deploy</h2>
+<p>Now zoom in. This is the diagram you'll come back to most often, so take a minute with it. Every box is something that runs on its own: a process, a database, a broker. The ports are the real ones from the final <code>docker-compose.yml</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 840 500" role="img" aria-label="C4 container diagram of the final system. React, Angular and a Dioxus dashboard at the top. amigoscode-api, notification-service and assistant-service in the middle, the assistant optionally calls the Claude API. Postgres, S3 and Kafka below. The API writes events through the outbox to Kafka; notification-service, assistant-service and the Rust event-gateway consume them. The gateway pushes over gRPC to event-analytics, which the dashboard reads via SSE. Grafana collects telemetry from everything.">
+  <defs>
+    <marker id="g01k-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g01k-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- row 1: frontends -->
+  <rect class="box sky" x="20" y="20" width="170" height="54" rx="10"/>
+  <text class="lbl" x="105" y="43" text-anchor="middle">React SPA</text>
+  <text class="sm" x="105" y="62" text-anchor="middle">:3000 (dev :5173)</text>
+  <rect class="box sky" x="230" y="20" width="170" height="54" rx="10"/>
+  <text class="lbl" x="315" y="43" text-anchor="middle">Angular SPA</text>
+  <text class="sm" x="315" y="62" text-anchor="middle">:4200</text>
+  <rect class="box sky" x="640" y="20" width="180" height="54" rx="10"/>
+  <text class="lbl" x="730" y="43" text-anchor="middle">Dioxus dashboard</text>
+  <text class="sm" x="730" y="62" text-anchor="middle">WASM, :8085</text>
+  <!-- row 2: java services -->
+  <rect class="box hl" x="20" y="150" width="170" height="58" rx="10"/>
+  <text class="lbl" x="105" y="174" text-anchor="middle">amigoscode-api</text>
+  <text class="sm" x="105" y="193" text-anchor="middle">:8080 (host 8088)</text>
+  <rect class="box" x="230" y="150" width="170" height="58" rx="10"/>
+  <text class="lbl" x="315" y="174" text-anchor="middle">notification-service</text>
+  <text class="sm" x="315" y="193" text-anchor="middle">:8081</text>
+  <rect class="box" x="440" y="150" width="170" height="58" rx="10"/>
+  <text class="lbl" x="525" y="174" text-anchor="middle">assistant-service</text>
+  <text class="sm" x="525" y="193" text-anchor="middle">:8082</text>
+  <rect class="box" x="650" y="150" width="170" height="58" rx="10" stroke-dasharray="6 4"/>
+  <text class="lbl" x="735" y="174" text-anchor="middle">Claude API</text>
+  <text class="sm" x="735" y="193" text-anchor="middle">external, optional</text>
+  <!-- row 3: data -->
+  <rect class="box" x="20" y="290" width="300" height="58" rx="10"/>
+  <text class="lbl" x="170" y="313" text-anchor="middle">Postgres 19 + pgvector  :5332</text>
+  <text class="sm" x="170" y="332" text-anchor="middle">databases: customer · notification · assistant</text>
+  <rect class="box" x="340" y="290" width="110" height="58" rx="10"/>
+  <text class="lbl" x="395" y="313" text-anchor="middle">S3</text>
+  <text class="sm" x="395" y="332" text-anchor="middle">profile images</text>
+  <rect class="box hl" x="470" y="290" width="290" height="58" rx="10"/>
+  <text class="lbl" x="615" y="313" text-anchor="middle">Kafka 4.4 (KRaft)  :9092</text>
+  <text class="sm" x="615" y="332" text-anchor="middle">topic customer.events, key = customerId</text>
+  <!-- row 4 -->
+  <rect class="box" x="20" y="420" width="230" height="58" rx="10" stroke-dasharray="6 4"/>
+  <text class="lbl" x="135" y="443" text-anchor="middle">Grafana LGTM  :3001</text>
+  <text class="sm" x="135" y="462" text-anchor="middle">OTLP traces, metrics, logs</text>
+  <rect class="box" x="470" y="420" width="150" height="58" rx="10"/>
+  <text class="lbl" x="545" y="443" text-anchor="middle">event-gateway</text>
+  <text class="sm" x="545" y="462" text-anchor="middle">Rust :8083 WS/SSE</text>
+  <rect class="box" x="650" y="420" width="170" height="58" rx="10"/>
+  <text class="lbl" x="735" y="443" text-anchor="middle">event-analytics</text>
+  <text class="sm" x="735" y="462" text-anchor="middle">Rust :8084, gRPC 50051</text>
+  <!-- arrows -->
+  <path class="ln" d="M90 74V148" marker-end="url(#g01k-a)"/>
+  <text class="sm" x="28" y="118">REST + JWT</text>
+  <path class="ln" d="M150 74L270 148" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M260 74L160 148" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M340 74V148" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M190 66L470 148" marker-end="url(#g01k-a)"/>
+  <text class="sm" x="380" y="112">ask (SSE)</text>
+  <path class="ln" d="M610 179H648" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M80 208V288" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M290 208V288" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M470 208L300 288" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M170 208L370 288" marker-end="url(#g01k-a)"/>
+  <path class="ln acc" d="M190 204L520 288" marker-end="url(#g01k-b)"/>
+  <text class="sm" x="196" y="246">outbox relay</text>
+  <path class="ln dash" d="M520 290L385 210" marker-end="url(#g01k-a)"/>
+  <path class="ln dash" d="M620 290L570 210" marker-end="url(#g01k-a)"/>
+  <text class="sm" x="600" y="262">consume</text>
+  <path class="ln dash" d="M545 348V418" marker-end="url(#g01k-a)"/>
+  <path class="ln" d="M620 449H648" marker-end="url(#g01k-a)"/>
+  <text class="sm" x="612" y="440">gRPC</text>
+  <path class="ln" d="M800 74V418" marker-end="url(#g01k-a)"/>
+  <text class="sm" x="772" y="400">SSE</text>
+</svg>
+<figcaption>Level 2, containers. Solid arrows are synchronous calls, dashed arrows are Kafka consumption, the orange arrow is the outbox relay, the only way anything reaches Kafka. Grafana receives telemetry from every service (arrows omitted to keep it readable).</figcaption>
+</figure>
+
+<p>Let's walk it top to bottom, the way a request travels.</p>
+<ul>
+  <li><strong>Two single-page apps</strong> (React and Angular) do the same job with different frameworks. They talk REST to the API and send a JWT on every call. Why two? See ADR-07 below. Short version: it's a course, and comparing them side by side is the lesson.</li>
+  <li><strong>amigoscode-api</strong> is the heart: customers, login, profile images, and the <em>outbox relay</em>, a background job inside the same process that ships events to Kafka. Listens on 8080; on this machine compose maps it to host port 8088 because 8080 was already taken.</li>
+  <li><strong>notification-service</strong> consumes customer events and turns them into WELCOME, PROFILE_UPDATED and GOODBYE notifications, with its own database. It doesn't issue tokens; it only verifies the API's tokens with the same HMAC secret.</li>
+  <li><strong>assistant-service</strong> answers questions about this course using embeddings stored in Postgres with pgvector, and also consumes customer events so you can ask "who signed up today?". It calls Claude only if an API key is present.</li>
+  <li><strong>event-gateway and event-analytics</strong> are Rust. The gateway is a third Kafka consumer that fans events out to browsers over WebSocket and Server-Sent Events, and pushes them over a gRPC stream to analytics, which keeps sliding-window counts that a Dioxus dashboard displays.</li>
+  <li><strong>One Postgres server, one database per service</strong>: <code>customer</code>, <code>notification</code>, <code>assistant</code>. The image is <code>pgvector/pgvector:1.0.0-pg19</code>, which is the official Postgres 19 image plus the vector extension.</li>
+</ul>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Container</th><th>Tech</th><th>Port (host)</th><th>Owns data</th><th>Born in</th></tr></thead>
+<tbody>
+<tr><td>amigoscode-api</td><td>Spring Boot 4.2, Java 25</td><td>8080 (8088)</td><td>customer DB: customer, outbox_event, audit_log</td><td>Ch 4</td></tr>
+<tr><td>Postgres</td><td>Postgres 19 + pgvector 1.0.0</td><td>5432 (5332)</td><td>all three databases</td><td>Ch 6</td></tr>
+<tr><td>S3</td><td>AWS S3 (LocalStack)</td><td>4566</td><td>profile images</td><td>Ch 10</td></tr>
+<tr><td>React SPA</td><td>React 19.3, Vite 8.4, Chakra UI 3</td><td>5173 dev (3000)</td><td>none (token in localStorage)</td><td>Ch 13</td></tr>
+<tr><td>Angular SPA</td><td>Angular 22.3, PrimeNG 22</td><td>4200</td><td>none</td><td>Ch 15</td></tr>
+<tr><td>Kafka (+ Kafka UI)</td><td>apache/kafka 4.4.0, KRaft</td><td>9092 (UI 8090)</td><td>topic customer.events</td><td>Ch 17</td></tr>
+<tr><td>notification-service</td><td>Spring Boot 4.2</td><td>8081</td><td>notification DB: processed_event, notification</td><td>Ch 18</td></tr>
+<tr><td>Grafana LGTM</td><td>grafana/otel-lgtm 0.43.0</td><td>3001</td><td>telemetry</td><td>Ch 21</td></tr>
+<tr><td>assistant-service</td><td>Spring Boot 4.2, Spring AI 2.1, anthropic-java</td><td>8082</td><td>assistant DB: course_chunk, activity_event</td><td>Ch 22</td></tr>
+<tr><td>event-gateway / event-analytics</td><td>Rust 1.100, actix-web, tonic</td><td>8083 / 8084</td><td>in memory only</td><td>Ch 23</td></tr>
+</tbody>
+</table></div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Look at which arrows <em>don't</em> exist. No service calls another service's REST API to do its job. notification-service never asks the API "what's this customer's email?"; the event already carries it. That's what keeps the system working when one piece is down: if notification-service crashes for an hour, sign-ups keep working, and the backlog drains when it comes back. Every synchronous arrow between services is a way for one outage to become two.</p>
+</div>
+
+<div class="callout vim">
+  <p class="t">In nvim (in your reference checkout)</p>
+  <ul>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>docker-compose</code> to open the final compose file and compare it with the table</li>
+    <li><kbd>Space</kbd><kbd>/</kbd> then type <code>customer.events</code> to see every place the topic name appears, across Java, Rust and YAML</li>
+    <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in <code>docker-compose.yml</code> lists the services as symbols; type <code>gateway</code> to jump</li>
+  </ul>
+</div>
+
+<h2 id="domain">The domain model and its bounded contexts</h2>
+<p>Containers tell you what runs. The domain model tells you what the system <em>knows</em>. Here we borrow two ideas from Domain-Driven Design, and only two, because DDD has a habit of eating whole projects.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: bounded contexts and aggregates, in plain words</p>
+  <p>A <strong>bounded context</strong> is a boundary inside which a word has one meaning and one owner. "Customer" in the customer context is a full record with a password hash and a version number. In the notification context, a customer is just an id, an email and a name, copied from an event. Neither side reaches into the other's tables. An <strong>aggregate</strong> is a cluster of data you change together, as a unit, inside one transaction. Our <code>Customer</code> is an aggregate: you load it, change it, save it, and the <code>version</code> column guards against two people doing that at once.</p>
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 840 450" role="img" aria-label="Domain model. The customer context holds Customer, OutboxEvent and AuditLog. A CustomerEvent, the published language, crosses to the notification context (ProcessedEvent, Notification), the assistant context (ActivityEvent, CourseChunk) and the real-time context, which keeps statistics in memory.">
+  <defs>
+    <marker id="g01d-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g01d-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- customer context -->
+  <rect class="box sky" x="10" y="10" width="320" height="430" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="24" y="34">Customer context (customer DB)</text>
+  <rect class="box hl" x="25" y="48" width="290" height="128" rx="8"/>
+  <text class="lbl" x="37" y="68" font-weight="600">Customer  (aggregate)</text>
+  <text class="sm" x="37" y="88">id BIGSERIAL · name · email</text>
+  <text class="sm" x="37" y="106">password (BCrypt hash) · age · gender</text>
+  <text class="sm" x="37" y="124">profile_image_id (S3 key part, unique)</text>
+  <text class="sm" x="37" y="142">version (optimistic lock)</text>
+  <text class="sm" x="37" y="162">rules: email not taken; no-op update rejected</text>
+  <rect class="box" x="25" y="194" width="290" height="140" rx="8"/>
+  <text class="lbl" x="37" y="214" font-weight="600">OutboxEvent  (outbox_event)</text>
+  <text class="sm" x="37" y="234">id = eventId · aggregate_type · aggregate_id</text>
+  <text class="sm" x="37" y="252">event_type · payload JSONB</text>
+  <text class="sm" x="37" y="270">created_at · published_at (NULL = pending)</text>
+  <text class="sm" x="37" y="288">attempts · next_attempt_at · trace_parent</text>
+  <text class="sm" x="37" y="310">written in the SAME transaction as</text>
+  <text class="sm" x="37" y="326">the customer change</text>
+  <rect class="box" x="25" y="350" width="290" height="76" rx="8"/>
+  <text class="lbl" x="37" y="370" font-weight="600">AuditLog  (audit_log)</text>
+  <text class="sm" x="37" y="390">id · action · details · created_at</text>
+  <text class="sm" x="37" y="410">own transaction: survives a rollback</text>
+  <path class="ln dash" d="M170 176V192" marker-end="url(#g01d-a)"/>
+  <!-- published language -->
+  <rect class="box hl" x="350" y="160" width="150" height="150" rx="10"/>
+  <text class="lbl" x="425" y="182" text-anchor="middle" font-weight="600">CustomerEvent</text>
+  <text class="sm" x="425" y="200" text-anchor="middle">on Kafka, plain JSON</text>
+  <text class="sm" x="362" y="224">eventId (UUID)</text>
+  <text class="sm" x="362" y="242">type</text>
+  <text class="sm" x="362" y="260">customerId</text>
+  <text class="sm" x="362" y="278">name · email</text>
+  <text class="sm" x="362" y="296">occurredAt (ISO-8601)</text>
+  <path class="ln acc" d="M315 264H348" marker-end="url(#g01d-b)"/>
+  <!-- notification context -->
+  <rect class="box sky" x="520" y="10" width="310" height="196" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="534" y="34">Notification context</text>
+  <rect class="box" x="535" y="46" width="280" height="44" rx="8"/>
+  <text class="lbl" x="547" y="64" font-weight="600">ProcessedEvent</text>
+  <text class="sm" x="547" y="82">event_id PK · event_type · processed_at</text>
+  <rect class="box" x="535" y="100" width="280" height="96" rx="8"/>
+  <text class="lbl" x="547" y="118" font-weight="600">Notification</text>
+  <text class="sm" x="547" y="136">event_id (unique) · customer_id</text>
+  <text class="sm" x="547" y="154">recipient_email · recipient_name</text>
+  <text class="sm" x="547" y="172">type WELCOME | PROFILE_UPDATED | GOODBYE</text>
+  <text class="sm" x="547" y="188">subject · message · sent_at</text>
+  <!-- assistant context -->
+  <rect class="box sky" x="520" y="218" width="310" height="150" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="534" y="242">Assistant context</text>
+  <rect class="box" x="535" y="254" width="135" height="104" rx="8"/>
+  <text class="lbl" x="545" y="272" font-weight="600">ActivityEvent</text>
+  <text class="sm" x="545" y="290">event_id PK</text>
+  <text class="sm" x="545" y="306">customer_id · type</text>
+  <text class="sm" x="545" y="322">text (a sentence)</text>
+  <text class="sm" x="545" y="338">embedding VECTOR(384)</text>
+  <rect class="box" x="680" y="254" width="135" height="104" rx="8"/>
+  <text class="lbl" x="690" y="272" font-weight="600">CourseChunk</text>
+  <text class="sm" x="690" y="290">chapter_file</text>
+  <text class="sm" x="690" y="306">section_id · content</text>
+  <text class="sm" x="690" y="322">content_tsv (keywords)</text>
+  <text class="sm" x="690" y="338">embedding VECTOR(384)</text>
+  <!-- realtime -->
+  <rect class="box sky" x="520" y="380" width="310" height="60" rx="14" stroke-dasharray="6 4"/>
+  <text class="ttl" x="534" y="404">Real-time context (Rust)</text>
+  <text class="sm" x="534" y="426">sliding windows, HyperLogLog, no database</text>
+  <!-- arrows from event -->
+  <path class="ln dash" d="M500 190L533 120" marker-end="url(#g01d-a)"/>
+  <path class="ln dash" d="M500 260L533 296" marker-end="url(#g01d-a)"/>
+  <path class="ln dash" d="M480 310L540 380" marker-end="url(#g01d-a)"/>
+</svg>
+<figcaption>Four bounded contexts. The orange arrow is the only thing that crosses a boundary: the outbox row's payload becomes a <code>CustomerEvent</code> on Kafka, and each consumer keeps its own copy of what it needs.</figcaption>
+</figure>
+
+<p>A few design choices hidden in that picture, which you'll see again in code:</p>
+<ul>
+  <li><strong>The event is a public contract.</strong> In the final code it's a Java record with a comment that says so in capitals. The notification service, the assistant and the Rust gateway all parse this exact JSON. Renaming a field is a breaking change for three teams.</li>
+  <li><strong>Every consumer stores the event id.</strong> notification-service has <code>processed_event</code> with <code>event_id</code> as primary key, and the assistant's <code>activity_event</code> uses the event id as its primary key too. That's how "exactly one welcome message, even if the event arrives twice" (story S7) becomes a database constraint rather than a hope.</li>
+  <li><strong>The outbox row has no foreign key to the customer.</strong> When a customer is deleted, the CUSTOMER_DELETED event must still go out. A foreign key would either block the delete or cascade the event away.</li>
+  <li><strong>The audit log commits on its own.</strong> If a registration fails halfway, we still want a record that someone tried. Chapter 11 builds this with <code>Propagation.REQUIRES_NEW</code>.</li>
+</ul>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/event/CustomerEvent.java (final form, Chapter 17)</figcaption>
+<pre><code class="language-java">/**
+ * Integration event published to the {@code customer.events} Kafka topic.
+ * &lt;p&gt;
+ * THIS IS A PUBLIC CONTRACT (the notification-service consumes it): record key =
+ * customerId as String, value = this record as plain JSON, occurredAt as an
+ * ISO-8601 string. Do not rename or remove fields.
+ */
+public record CustomerEvent(
+        UUID eventId,
+        CustomerEventType type,
+        Integer customerId,
+        String name,
+        String email,
+        Instant occurredAt
+) {
+    /** Static factory: fills in a fresh eventId and the current instant. */
+    public static CustomerEvent of(CustomerEventType type, Integer customerId, String name, String email) {
+        return new CustomerEvent(UUID.randomUUID(), type, customerId, name, email, Instant.now());
+    }
+}</code></pre></figure>
+
+<p>Three event types exist: <code>CUSTOMER_REGISTERED</code>, <code>CUSTOMER_UPDATED</code> and <code>CUSTOMER_DELETED</code>. The notification service maps them to its own vocabulary: WELCOME, PROFILE_UPDATED and GOODBYE. That mapping is itself a little bounded-context lesson. Chapter 19 tells the story of what happened when one frontend expected the event names and the other expected the notification names.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: integration events carry state on purpose</p>
+  <p>There are two schools of event design. A <em>thin</em> event says "customer 42 changed" and makes consumers call back for details. A <em>fat</em> (state-carrying) event includes what consumers need: name, email. We chose fat events. The cost is a bigger payload and a little personal data on the topic. The win is that consumers never call the API, so they keep working when it's down, and they see the data <em>as it was</em> when the event happened. For a GOODBYE message that matters: after deletion, there's nothing left to call back for.</p>
+</div>
+
+<div class="quiz" data-answer="b">
+  <p class="q">The notification service needs the customer's email to send a GOODBYE message after the account is deleted. Where does it get it?</p>
+  <div class="opts">
+    <button data-k="a" type="button">It calls <code>GET /api/v1/customers/{id}</code> on the API.</button>
+    <button data-k="b" type="button">From the <code>CUSTOMER_DELETED</code> event itself, which carries name and email.</button>
+    <button data-k="c" type="button">It reads the API's <code>customer</code> table directly.</button>
+  </div>
+  <p class="explain">The event is state-carrying. Calling the API would fail (the customer is gone, so it's a 404) and reading another service's table breaks the bounded context. That's why <code>deleteCustomerById</code> in the final code loads the customer <em>before</em> deleting: the comment says "load (not just exists-check) so the event can carry name/email".</p>
+</div>
+
+<h2 id="event-flow">The event flow, step by step</h2>
+<p>Here's the most important sequence in the whole system: what happens when someone signs up. Read it slowly. We'll spend Chapter 17 building it and Chapter 20 proving it end to end.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 840 450" role="img" aria-label="Sequence diagram of a sign-up. The browser posts to the API. In one transaction the API inserts the customer and an outbox row, then commits and returns 200 with a JWT. Separately, the outbox relay polls every 500 ms, claims due rows with SKIP LOCKED, sends them to Kafka keyed by customer id, and marks them published after the broker acknowledges. The notification service polls Kafka, inserts processed_event and notification in one transaction, and skips duplicates.">
+  <defs>
+    <marker id="g01s-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g01s-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="10" width="100" height="34" rx="8"/><text class="lbl" x="70" y="32" text-anchor="middle">Browser</text>
+  <rect class="box hl" x="150" y="10" width="120" height="34" rx="8"/><text class="lbl" x="210" y="32" text-anchor="middle">amigoscode-api</text>
+  <rect class="box" x="300" y="10" width="120" height="34" rx="8"/><text class="lbl" x="360" y="32" text-anchor="middle">customer DB</text>
+  <rect class="box" x="440" y="10" width="120" height="34" rx="8"/><text class="lbl" x="500" y="32" text-anchor="middle">OutboxRelay</text>
+  <rect class="box" x="580" y="10" width="120" height="34" rx="8"/><text class="lbl" x="640" y="32" text-anchor="middle">Kafka</text>
+  <rect class="box" x="715" y="10" width="115" height="34" rx="8"/><text class="lbl" x="772" y="32" text-anchor="middle">notification</text>
+  <path class="ln dash" d="M70 44V440"/><path class="ln dash" d="M210 44V440"/><path class="ln dash" d="M360 44V440"/>
+  <path class="ln dash" d="M500 44V440"/><path class="ln dash" d="M640 44V440"/><path class="ln dash" d="M772 44V440"/>
+  <path class="ln" d="M70 70H208" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="76" y="64">1 POST /api/v1/customers</text>
+  <rect class="box hl" x="214" y="80" width="150" height="88" rx="6" fill="none"/>
+  <text class="sm" x="220" y="96">one transaction</text>
+  <path class="ln" d="M210 110H358" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="222" y="106">2 INSERT customer</text>
+  <path class="ln acc" d="M210 136H358" marker-end="url(#g01s-b)"/>
+  <text class="sm" x="222" y="132">3 INSERT outbox_event</text>
+  <path class="ln" d="M210 160H358" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="222" y="156">4 COMMIT</text>
+  <path class="ln" d="M208 190H72" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="76" y="184">5 200 + Authorization: JWT</text>
+  <text class="sm" x="380" y="222">every 500 ms, on its own thread</text>
+  <path class="ln" d="M500 240H362" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="372" y="236">6 claim due rows, SKIP LOCKED</text>
+  <path class="ln acc" d="M500 280H638" marker-end="url(#g01s-b)"/>
+  <text class="sm" x="508" y="274">7 send, key=customerId</text>
+  <path class="ln" d="M638 304H502" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="560" y="318">8 ack</text>
+  <path class="ln" d="M500 334H362" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="372" y="330">9 SET published_at</text>
+  <path class="ln" d="M770 370H642" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="652" y="364">10 poll</text>
+  <path class="ln" d="M642 392H770" marker-end="url(#g01s-a)"/>
+  <text class="sm" x="652" y="408">11 record(s)</text>
+  <text class="sm" x="560" y="432">12 INSERT processed_event + notification (one tx, dupes skipped)</text>
+</svg>
+<figcaption>The transactional outbox. The browser gets its answer at step 5; everything after that is asynchronous. If Kafka is down at step 7, the row just waits and is retried with backoff.</figcaption>
+</figure>
+
+<p>Walk through the failure cases, because that's where designs earn their keep:</p>
+<ul>
+  <li><strong>The database is down at step 2.</strong> The request fails, nothing was written, no event exists. Consistent.</li>
+  <li><strong>Kafka is down at step 7.</strong> The customer is already saved and the browser already has its token. The outbox row stays pending, and the relay retries with capped exponential backoff (0.5 s, 1 s, 2 s... up to 60 s) and no maximum number of attempts. When Kafka returns, the backlog drains. Chapter 21 runs exactly this chaos experiment with a script.</li>
+  <li><strong>The relay crashes between step 8 and step 9.</strong> Kafka has the event, but the row still says "pending". After restart, the relay sends it <em>again</em>. This is <strong>at-least-once delivery</strong>, and it's why every consumer must be idempotent.</li>
+  <li><strong>Two API instances run the relay.</strong> <code>FOR UPDATE SKIP LOCKED</code> in step 6 means each instance claims different rows, so they don't trip over each other.</li>
+  <li><strong>Register, update, delete happen quickly for one customer.</strong> All three events use the customer id as Kafka key, so they land on the same partition and are consumed in order. The relay also only claims the oldest pending row per customer, so a retry can't let a later event overtake an earlier one.</li>
+</ul>
+
+<div class="callout theory">
+  <p class="t">Theory: at-most-once, at-least-once, exactly-once</p>
+  <p>A message system can promise one of three things. <em>At most once</em>: send and forget; if it's lost, it's lost. <em>At least once</em>: retry until acknowledged; you may get duplicates. <em>Exactly once</em>: every message has its effect once. True exactly-once across a database and a broker would need a distributed transaction, which is slow and fragile. The industry's practical answer, and ours, is <strong>at-least-once delivery plus idempotent consumers</strong>, which gives you exactly-once <em>effects</em>. The relay guarantees at-least-once; the <code>processed_event</code> primary key turns duplicates into no-ops.</p>
+</div>
+
+<div class="quiz" data-answer="c">
+  <p class="q">The relay sends an event, Kafka acknowledges it, and then the JVM is killed before <code>published_at</code> is set. What happens next?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The event is lost; the outbox row is deleted on restart.</button>
+    <button data-k="b" type="button">Kafka detects the duplicate and drops it, so consumers see it once.</button>
+    <button data-k="c" type="button">The row is still pending, so it's sent again; consumers see it twice and must ignore the second copy.</button>
+  </div>
+  <p class="explain">That's at-least-once delivery. The relay uses a plain producer (not Kafka transactions), so Kafka has no way to know the second send is a repeat. The consumers' idempotency (the <code>event_id</code> primary key in <code>processed_event</code> and <code>activity_event</code>) makes the duplicate harmless.</p>
+</div>
+
+<h2 id="dual-write">The bug the outbox exists to prevent</h2>
+<p>Why all this machinery? Why not just save the customer and then call <code>kafkaTemplate.send(...)</code> in the same method? Because that's a <strong>dual write</strong>: two systems updated one after the other with no transaction spanning both. There are only two orders you can do it in, and both are broken.</p>
+
+<div class="exercise">
+  <p class="t">Spot the dual-write bug</p>
+  <p>Here's a tempting first version of registration. It's not in the repo (for good reason). Find the failure that leaves the system inconsistent, then say what happens if you swap the two lines.</p>
+<pre><code class="language-java">@Transactional
+public void addCustomer(CustomerRegistrationRequest request) {
+    Integer id = customerDao.insertCustomer(toCustomer(request));    // 1. write to Postgres
+    kafkaTemplate.send("customer.events", String.valueOf(id),        // 2. write to Kafka
+            CustomerEvent.of(CUSTOMER_REGISTERED, id, request.name(), request.email()));
+}   // 3. the transaction commits here, when the method returns</code></pre>
+  <details><summary>Hint</summary><p>When does the database transaction actually commit, relative to line 2? What if the commit fails? And if you move the Kafka send after the commit instead, what if the process dies in between?</p></details>
+  <details><summary>Solution</summary>
+  <p><strong>As written:</strong> the Kafka send happens <em>before</em> the commit. If the commit then fails (a constraint, a lost connection, a timeout), the customer doesn't exist but the event is already out. The notification service sends a welcome message to a customer who was never created. A "ghost event".</p>
+  <p><strong>Swapped (commit first, then send, e.g. in an after-commit hook):</strong> the customer is saved, then the process crashes, or Kafka is down, before the send. Now the customer exists but nobody ever hears about it. A "lost event". No welcome message, no activity entry, and nothing will ever retry it.</p>
+  <p><strong>The fix:</strong> don't write to two systems. Write the event as a row in the <em>same</em> database, in the <em>same</em> transaction (the outbox), and let a separate relay copy rows to Kafka with retries. One write is atomic; the copy is at-least-once. That's ADR-05 below.</p>
+  </details>
+</div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: "but I'll just use a Kafka transaction"</p>
+  <p>Kafka transactions make several Kafka writes atomic with each other. They don't include your Postgres transaction. You'd still have two commits, one per system, and a crash between them. People reach for them to fix the dual write and discover they've moved the gap, not closed it.</p>
+</div>
+
+<h2 id="adrs">Ten decisions, written down</h2>
+<p>An <strong>Architecture Decision Record</strong> is a short note that captures one significant decision: the situation that forced it, what we decided, and what it costs. Not a design document, not a wiki page, just a page. The format goes back to a 2011 blog post by Michael Nygard, and the reason it stuck is that it answers the question every new team member asks six months later: "why on earth did they do it <em>this</em> way?"</p>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>The "consequences" section is where ADRs earn their keep, and it's the one people write least honestly. Every decision has a downside. If your consequences list only has upsides, you haven't finished thinking. I also like a line called "what would make us revisit this", because decisions expire.</p>
+</div>
+
+<p>Here are the ten decisions this system rests on. Each fits in a minute of reading. The table is the index; the sections below are the records themselves.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>ADR</th><th>Decision</th><th>Main cost</th><th>Chapter</th></tr></thead>
+<tbody>
+<tr><td>01</td><td>One monorepo for every app and the infrastructure</td><td>CI must filter by path</td><td>2</td></tr>
+<tr><td>02</td><td>Spring Boot 4 on Java 25 for the Java services</td><td>Bleeding-edge major versions</td><td>4</td></tr>
+<tr><td>03</td><td>Postgres, one database per service, Flyway migrations</td><td>No cross-service joins</td><td>6, 18</td></tr>
+<tr><td>04</td><td>Stateless JWT (HS256) instead of server sessions</td><td>Can't revoke a token early</td><td>9</td></tr>
+<tr><td>05</td><td>Transactional outbox instead of dual writes</td><td>Extra table, a relay, eventual consistency</td><td>17</td></tr>
+<tr><td>06</td><td>Kafka as the event backbone</td><td>An extra moving part to run</td><td>17</td></tr>
+<tr><td>07</td><td>Two frontends (React and Angular) on one API</td><td>Two codebases to maintain</td><td>13, 15</td></tr>
+<tr><td>08</td><td>Terraform, tested against LocalStack</td><td>Emulator gaps (no MSK here, RDS lags)</td><td>8</td></tr>
+<tr><td>09</td><td>Rust for the real-time gateway and analytics</td><td>A second language and toolchain</td><td>23</td></tr>
+<tr><td>10</td><td>pgvector in the existing Postgres instead of a vector database</td><td>Scale ceiling on huge corpora</td><td>22</td></tr>
+</tbody>
+</table></div>
+
+<h3 id="adr-01">ADR-01: one monorepo</h3>
+<p><strong>Context.</strong> We have three Spring services, two SPAs, a Rust workspace, an end-to-end test project, Terraform and observability config. They share a contract (the event JSON, the JWT secret, the REST paths) and change together often: a new field touches the API, both frontends and the e2e tests.</p>
+<p><strong>Decision.</strong> One git repository with a top-level folder per deployable (<code>backend/</code>, <code>notification-service/</code>, <code>frontend/react/</code>, <code>rust/</code>, <code>infra/</code>...). No root build file: each folder builds with its own native tool (Maven, npm, cargo, terraform).</p>
+<p><strong>Consequences.</strong> A cross-cutting change is one pull request, reviewed and tested together. Shared fixtures (<code>contracts/notification-response.example.json</code>) can be read by both frontends. The cost: CI must run only the workflows whose paths changed, or every commit rebuilds the world; every workflow in <code>.github/workflows/</code> filters on <code>paths</code>. Ownership is by folder rather than by repo. <em>Revisit if</em> separate teams with separate release cycles appear.</p>
+
+<h3 id="adr-02">ADR-02: Spring Boot 4.2 on Java 25</h3>
+<p><strong>Context.</strong> The Java services need HTTP, security, JDBC/JPA, Kafka and observability, and the team knows Spring. Java 25 is the current LTS; Spring Boot 4.2 (Spring Framework 7.1) is the current line.</p>
+<p><strong>Decision.</strong> All three Java services use Spring Boot 4.2.0 on Java 25, built with Maven, packaged into images with Jib.</p>
+<p><strong>Consequences.</strong> Records, pattern matching and virtual threads are available. Boot 4 changed a lot (Jackson 3 under <code>tools.jackson</code>, test annotations moved to new modules, <code>@MockBean</code> replaced by <code>@MockitoBean</code>), so older tutorials and Stack Overflow answers are often wrong for us. We'll point out each trap as we hit it. <em>Revisit</em> never for the services themselves; do revisit the patch versions monthly.</p>
+
+<h3 id="adr-03">ADR-03: Postgres, a database per service, Flyway</h3>
+<p><strong>Context.</strong> Customer data is relational with constraints; the assistant needs vector search; each service must be deployable and migratable on its own.</p>
+<p><strong>Decision.</strong> One Postgres 19 server locally (RDS on AWS) with one database per service: <code>customer</code>, <code>notification</code>, <code>assistant</code>. Each service owns its schema through Flyway migrations in its own <code>src/main/resources/db/migration</code>. No service reads another's tables. Tests run against real Postgres via Testcontainers, never H2.</p>
+<p><strong>Consequences.</strong> Schema changes are versioned and reviewed like code. Services can't do cross-database joins, so data they need from others arrives through events. One server is cheaper than three, at the cost of a shared blast radius (if the server goes down, every service does). On AWS, Chapter 18 gives each service its own login role and secret, so a leaked notification password can't read customer data.</p>
+
+<h3 id="adr-04">ADR-04: stateless JWT authentication</h3>
+<p><strong>Context.</strong> Two SPAs on different origins, three services that need to know who is calling, and we want to scale the API horizontally without sticky sessions.</p>
+<p><strong>Decision.</strong> The API issues a JWT on registration and login, signed with HMAC-SHA256 using a shared secret. Clients send it as <code>Authorization: Bearer ...</code>. The API validates it with its own filter; notification-service and assistant-service validate it as OAuth2 resource servers with the same secret. The algorithm is pinned to HS256 explicitly.</p>
+<p><strong>Consequences.</strong> No session store, any instance can serve any request, and other services verify tokens without calling the API. The costs: a token can't be revoked before it expires (the final code sets 15 days, which is long; a real product would use short access tokens plus refresh tokens), and every service holding the secret could also <em>mint</em> tokens. An asymmetric algorithm (RS256 with a public key for verifiers) fixes the latter. The pinning matters: with jjwt, leaving the algorithm unspecified lets it pick one from the key length, and our 67-byte dev secret would select HS512, which the other services would then reject. Chapter 9 shows the bug.</p>
+
+<h3 id="adr-05">ADR-05: transactional outbox instead of dual writes</h3>
+<p><strong>Context.</strong> Every customer change must produce an event, reliably, and the database and Kafka can't share a transaction (see the exercise above).</p>
+<p><strong>Decision.</strong> Mutating service methods insert an <code>outbox_event</code> row in the same transaction as the customer change. The outbox append requires an existing transaction (<code>Propagation.MANDATORY</code>), so forgetting <code>@Transactional</code> fails loudly. A scheduled relay in the API claims due rows with <code>FOR UPDATE SKIP LOCKED</code>, sends them keyed by customer id, and marks them published. Failures back off exponentially (0.5 s to 60 s, with jitter) and are retried forever. Published rows are purged after 7 days.</p>
+<p><strong>Consequences.</strong> No lost events and no ghost events. Delivery is at-least-once, so consumers must be idempotent. Events arrive a little later than the HTTP response (the relay polls every 500 ms), so the system is eventually consistent; a UI that registers and immediately shows the Activity page might see it empty for a moment. An architecture test enforces that only the <code>outbox</code> package may touch Kafka classes.</p>
+
+<h3 id="adr-06">ADR-06: Kafka as the event backbone</h3>
+<p><strong>Context.</strong> Three different consumers (notifications, assistant, real-time gateway) want the same stream of customer events, at their own pace, and the gateway must handle bursts of tens of thousands per second.</p>
+<p><strong>Decision.</strong> Apache Kafka 4.4 in KRaft mode (no ZooKeeper). One topic, <code>customer.events</code>, 3 partitions locally, key = customer id, value = plain JSON. Each consumer is its own consumer group. Poison messages go to a dead-letter topic (<code>customer.events.DLT</code> for notifications, <code>customer.events.gateway.DLT</code> for the gateway).</p>
+<p><strong>Consequences.</strong> Consumers are decoupled from the producer and from each other; adding a consumer needs no change to the API (that's exactly how the assistant and the Rust gateway were added later). Ordering is guaranteed per key, not globally. Kafka is another thing to run, monitor and secure. A simpler queue (Postgres <code>LISTEN/NOTIFY</code>, RabbitMQ) would do for one consumer; for several independent consumers that can replay history, a log is the right shape. On AWS this would be MSK; the LocalStack licence used here doesn't include it, so a plain Kafka container stands in (Chapter 17).</p>
+
+<h3 id="adr-07">ADR-07: two frontends on one API</h3>
+<p><strong>Context.</strong> This is a teaching system, and the two dominant SPA frameworks make very different trade-offs.</p>
+<p><strong>Decision.</strong> Build the same UI twice: React 19 with Vite and Chakra UI, and Angular 22 with standalone components, signals and PrimeNG. Both use the same REST API and the same JWT.</p>
+<p><strong>Consequences.</strong> You learn both, and the API is forced to be genuinely client-agnostic. Shared expectations live in a shared fixture (<code>contracts/</code>). On a real team, two frontends doing the same job would be waste; you'd pick one. That's the honest consequence, and it's fine to say so in an ADR.</p>
+
+<h3 id="adr-08">ADR-08: Terraform, tested on LocalStack</h3>
+<p><strong>Context.</strong> We want real infrastructure as code (VPC, RDS, S3, Secrets Manager, ECS, ALB) without paying for AWS while learning, and we want to test it.</p>
+<p><strong>Decision.</strong> Terraform 1.15 with small modules under <code>infra/terraform/modules</code>, wired together in <code>stack/</code>, with thin roots per environment (<code>envs/localstack</code> applied, <code>envs/aws</code> validated only). Unit tests use <code>terraform test</code> with mocked providers; an integration test applies against LocalStack Pro.</p>
+<p><strong>Consequences.</strong> The same modules target LocalStack and AWS. Tests run offline in seconds. Emulators lag reality: LocalStack's RDS offers Postgres up to 18.7 while we run 19 locally, MSK isn't in this licence, and a second <code>plan</code> shows a few emulator-only diffs. The Pro features need an auth token, which lives in an environment variable and is never committed (Chapter 2).</p>
+
+<h3 id="adr-09">ADR-09: Rust for the real-time gateway</h3>
+<p><strong>Context.</strong> Story S10 needs fan-out of every event to many browser connections and a streaming aggregate, with predictable latency under bursts. That's a long-running, I/O-heavy, memory-sensitive process.</p>
+<p><strong>Decision.</strong> A Rust workspace (edition 2024, toolchain pinned to 1.100.1): an actix-web gateway consuming Kafka with rdkafka, broadcasting over WebSocket and SSE, pushing batches over a tonic gRPC stream to an analytics service, plus a Dioxus WASM dashboard and a load generator.</p>
+<p><strong>Consequences.</strong> No garbage-collector pauses, small memory footprint, and the measured numbers are strong (50,000 events/s through Kafka with zero loss, see the NFRs). The cost is real: a second language, slower compile times, a harder hiring pool, and <code>librdkafka</code> needs <code>cmake</code> and a C compiler to build. A Java consumer on virtual threads would handle our actual traffic fine. We chose Rust partly <em>because</em> it's a course. Say that out loud in the ADR; don't pretend it was forced.</p>
+
+<h3 id="adr-10">ADR-10: pgvector instead of a vector database</h3>
+<p><strong>Context.</strong> The assistant needs similarity search over a few thousand text chunks (this course) and customer activity sentences, combined with keyword search.</p>
+<p><strong>Decision.</strong> Store 384-dimensional embeddings in Postgres with the pgvector extension, indexed with HNSW, next to a generated <code>tsvector</code> column for keyword search, and fuse both rankings in SQL (reciprocal rank fusion). Embeddings are computed locally with an ONNX model through Spring AI.</p>
+<p><strong>Consequences.</strong> One less system to run, back up and secure; vectors live in the same transaction as the rows they describe; hybrid search is one SQL query. A dedicated vector database would scale further for hundreds of millions of vectors; we have a few thousand. <em>Revisit if</em> the corpus grows by several orders of magnitude.</p>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: an ADR template and a tool</p>
+  <p>Keep a template file and copy it: title, status (proposed / accepted / superseded by ADR-NN), context, decision, consequences. If you like tooling, <code>adr-tools</code> (Nat Pryce's small shell scripts) gives you <code>adr new "Use Kafka"</code>, which numbers and creates the file for you. On a real team I keep ADRs in <code>docs/adr/</code> in the repo so they're reviewed in pull requests. The finished repo for this course doesn't have that folder; the ADRs live in this chapter instead.</p>
+</div>
+
+<div class="exercise">
+  <p class="t">Write ADR-11 yourself</p>
+  <p>The final <code>CustomerService</code> is wired to a DAO with <code>@Qualifier("jdbc")</code>, even though a JPA implementation exists too (they're both implementations of a <code>CustomerDao</code> interface; you'll build both in Chapter 6). Write an ADR for "JDBC as the default data access, JPA kept as an alternative". Keep it under 200 words, and make the consequences honest.</p>
+  <details><summary>Hint</summary><p>Think about what JDBC gives you that JPA hides (exact SQL, the optimistic-lock <code>WHERE version = ?</code> you can see), what it costs (row mappers, more code), and why keeping two implementations behind one interface is useful in a course but questionable in production.</p></details>
+  <details><summary>Solution</summary>
+<pre><code class="language-markdown"># ADR-11: JDBC as the default customer data access
+
+Status: accepted
+
+## Context
+Customer persistence needs exact control over SQL: optimistic locking
+(UPDATE ... WHERE id = ? AND version = ?), the outbox claim query with
+SKIP LOCKED, and constraints we want to see in code reviews. We also want
+to teach both JDBC and JPA.
+
+## Decision
+CustomerDao has three implementations (list, JDBC, JPA): a Strategy.
+CustomerService injects @Qualifier("jdbc"). JPA stays as an alternative
+and is covered by its own tests.
+
+## Consequences
++ Every query is visible SQL; no lazy-loading or flush surprises.
++ Swapping the strategy is a one-word change, proven by tests.
+- More code: a RowMapper, hand-written INSERT/UPDATE.
+- Two real implementations must be kept in sync; in production we
+  would delete one.
+Revisit if: the model grows many relations, where JPA mappings pay off.</code></pre>
+  <p>The key points: a clear context that explains the force (control over SQL), a decision a newcomer can find in code (the qualifier), and at least two honest minuses.</p>
+  </details>
+</div>
+
+<div class="callout vim">
+  <p class="t">In nvim: writing ADRs and notes</p>
+  <ul>
+    <li>Enable <code>lang.markdown</code> in <code>:LazyExtras</code> (Chapter 2 does the full setup); headings and lists render nicely in the buffer</li>
+    <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in a long ADR file lists its headings, so you can jump between records</li>
+    <li><kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> on the template paragraph, then <kbd>G</kbd><kbd>p</kbd> to paste a fresh copy at the end</li>
+    <li><kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> toggles a comment on the current line if you leave yourself <code>&lt;!-- TODO --&gt;</code> notes</li>
+  </ul>
+</div>
+
+<h2 id="contract">API first: the customer REST contract</h2>
+<p>"API-first" means we agree on the interface before we write the implementation, so the frontends, the tests and the backend can work in parallel against the same promise. On a big team you'd write this as an OpenAPI file. We'll keep it as a table, which is what most people actually read anyway.</p>
+
+<div class="callout theory">
+  <p class="t">Theory: resources, verbs and status codes</p>
+  <p>REST models the API as <em>resources</em> (nouns: <code>/customers</code>, <code>/customers/42</code>) acted on by a small set of HTTP methods. <code>GET</code> reads and is safe (no side effects). <code>PUT</code> and <code>DELETE</code> are idempotent: doing them twice leaves the same state as doing them once. <code>POST</code> is neither, which is why a retried sign-up can create a duplicate unless the server checks. Status codes are part of the contract: 2xx success, 4xx "you, the client, got something wrong" (400 bad input, 401 who are you?, 403 you can't do that, 404 no such thing, 409 conflicts with current state), 5xx "we broke".</p>
+</div>
+
+<p>Here's the contract as the final code implements it. All paths are under <code>/api/v1</code>; the <code>v1</code> is there so a future <code>v2</code> can live alongside it without breaking existing clients.</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Method and path</th><th>Auth</th><th>Request</th><th>Success</th><th>Errors</th></tr></thead>
+<tbody>
+<tr><td><code>POST /api/v1/customers</code></td><td>public</td><td>JSON <code>{name, email, password, age, gender}</code></td><td><b>200</b>, empty body, <code>Authorization</code> header carries the new JWT</td><td>409 email taken</td></tr>
+<tr><td><code>POST /api/v1/auth/login</code></td><td>public</td><td>JSON <code>{username, password}</code> (username = email)</td><td><b>200</b>, body <code>{token, customerDTO}</code>, token also in <code>Authorization</code></td><td>401 bad credentials</td></tr>
+<tr><td><code>GET /api/v1/customers</code></td><td>JWT</td><td>none</td><td><b>200</b>, array of <code>CustomerDTO</code></td><td>403 without a valid token</td></tr>
+<tr><td><code>GET /api/v1/customers/{customerId}</code></td><td>JWT</td><td>none</td><td><b>200</b>, one <code>CustomerDTO</code></td><td>404 unknown id, 403</td></tr>
+<tr><td><code>PUT /api/v1/customers/{customerId}</code></td><td>JWT</td><td>JSON <code>{name, email, age}</code>, any may be null</td><td><b>200</b>, empty body</td><td>404, 409 email taken or concurrent update, 403; no changes: <b>500</b> (intended 400, see the notes below)</td></tr>
+<tr><td><code>DELETE /api/v1/customers/{customerId}</code></td><td>JWT</td><td>none</td><td><b>200</b>, empty body</td><td>404, 403</td></tr>
+<tr><td><code>POST /api/v1/customers/{customerId}/profile-image</code></td><td>JWT</td><td>multipart, field <code>file</code></td><td><b>200</b></td><td>404, 403</td></tr>
+<tr><td><code>GET /api/v1/customers/{customerId}/profile-image</code></td><td>public</td><td>none</td><td><b>200</b>, <code>image/jpeg</code> bytes</td><td>404 unknown customer or no image</td></tr>
+<tr><td><code>GET /ping</code>, <code>GET /actuator/**</code></td><td>public</td><td>none</td><td><b>200</b></td><td></td></tr>
+</tbody>
+</table></div>
+
+<p>A <code>CustomerDTO</code> looks like this. Note what's missing: the password hash and the version never leave the server.</p>
+<figure class="code"><figcaption>Example CustomerDTO (fields of the final record, in order)</figcaption>
+<pre><code class="language-json">{
+  "id": 1,
+  "name": "Jamila",
+  "email": "jamila@amigoscode.com",
+  "gender": "FEMALE",
+  "age": 22,
+  "roles": ["ROLE_USER"],
+  "username": "jamila@amigoscode.com",
+  "profileImageId": null
+}</code></pre></figure>
+
+<p>And every error, whatever the status, has one shape, produced by a single <code>@ControllerAdvice</code> (<code>DefaultExceptionHandler</code>):</p>
+<figure class="code"><figcaption>Error body (the ApiError record: path, message, statusCode, localDateTime)</figcaption>
+<pre><code class="language-json">{
+  "path": "/api/v1/customers/999",
+  "message": "customer with id [999] not found",
+  "statusCode": 404,
+  "localDateTime": "2026-12-14T10:15:30.123"
+}</code></pre></figure>
+
+<p>The other services have small contracts of their own, all JWT-protected with the API's tokens:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Service</th><th>Endpoint</th><th>What it returns</th></tr></thead>
+<tbody>
+<tr><td>notification-service :8081</td><td><code>GET /api/v1/notifications?page=0&amp;size=20</code></td><td>newest first, size capped at 100</td></tr>
+<tr><td>notification-service :8081</td><td><code>GET /api/v1/notifications/customers/{customerId}</code></td><td>one customer's notifications</td></tr>
+<tr><td>assistant-service :8082</td><td><code>POST /api/v1/assistant/ask</code>, <code>GET /api/v1/assistant/ask/stream?q=</code></td><td>answer with cited sections (JSON, or SSE stream)</td></tr>
+<tr><td>assistant-service :8082</td><td><code>GET /api/v1/assistant/activity/search?q=</code>, <code>POST /api/v1/assistant/reindex</code></td><td>semantic search over events; rebuild the index</td></tr>
+<tr><td>event-gateway :8083</td><td><code>GET /ws/events</code>, <code>GET /sse/events</code></td><td>live event stream (WebSocket / SSE)</td></tr>
+<tr><td>event-analytics :8084</td><td><code>GET /api/stats</code>, <code>GET /api/stats/stream</code></td><td>rolling statistics</td></tr>
+</tbody>
+</table></div>
+
+<div class="callout warn">
+  <p class="t">Honest contract notes (the final code, warts included)</p>
+  <ul>
+    <li><strong>Sign-up returns 200, not 201.</strong> Strict REST would say 201 Created with a <code>Location</code> header. The original course chose 200 plus the token in the <code>Authorization</code> header, and both frontends depend on it, so it stays. (Chapter 3 shows a test fake that returns 201 and gets away with it; that's a contract drift worth noticing.)</li>
+    <li><strong>A missing or bad token gives 403, not 401.</strong> The security entry point hands the exception to the global handler, which maps <code>InsufficientAuthenticationException</code> to 403. Only a wrong password at login gives 401. Chapter 9 explains the difference and the trade-off.</li>
+    <li><strong>Client errors that come back as 500.</strong> <code>DefaultExceptionHandler</code> ends with a catch-all <code>@ExceptionHandler(Exception.class)</code>, and it beats the <code>@ResponseStatus(BAD_REQUEST)</code> on <code>RequestValidationException</code> and Spring's own 4xx mappings. So in the final code an update with no changes, malformed JSON, a non-numeric id (<code>/customers/abc</code>), a wrong method (<code>PATCH</code>) and an unknown path all return <b>500</b> with the <code>ApiError</code> body, where 400/400/400/405/404 were intended. Only 404 (missing customer), 401, 403 and 409 have explicit handlers. Chapter 5 shows the probes and has a tested fix as an exercise; the table above shows what the code really returns.</li>
+    <li><strong>No Bean Validation.</strong> Input rules live in the service (email not taken, update must change something) and in database constraints. A request with a missing field fails at the database's <code>NOT NULL</code> and comes back as a 500. That's a known gap, and you'll get the chance to fix it as an exercise later.</li>
+    <li><strong>Any logged-in user can update or delete any customer.</strong> There's no ownership check. The integration tests even rely on it (customer 2 deletes customer 1). The mission at the end of this chapter designs the fix.</li>
+    <li><strong>Email uniqueness is check-then-insert.</strong> Flyway's <code>V1</code> creates no <code>UNIQUE</code> constraint on <code>email</code>; the <code>@UniqueConstraint</code> on the JPA entity is documentation only, because Hibernate runs with <code>ddl-auto: validate</code>. Two simultaneous sign-ups with the same email could both pass the check. Chapter 7 has an exercise on exactly this.</li>
+  </ul>
+</div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>I could have hidden those warts and written you a perfect textbook contract. I didn't, because real systems look like this. The skill isn't building something flawless; it's knowing where the flaws are, writing them down, and deciding consciously which ones to fix and when. A list of known gaps in a design document is a sign of a team that's paying attention.</p>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">A logged-in customer sends <code>PUT /api/v1/customers/7</code> with exactly the same name, email and age that customer 7 already has. What comes back?</p>
+  <div class="opts">
+    <button data-k="a" type="button">500, with the message "no data changes found".</button>
+    <button data-k="b" type="button">200, because PUT is idempotent.</button>
+    <button data-k="c" type="button">409, because the email is already taken.</button>
+  </div>
+  <p class="explain">The service compares each field and throws <code>RequestValidationException("no data changes found")</code>. That class is annotated <code>@ResponseStatus(BAD_REQUEST)</code>, so 400 was the intent, but the catch-all handler wins and the client sees 500 (Chapter 5's exercise gives it its 400 back). The email isn't "taken" because the service only checks uniqueness when the email actually changes. Rejecting a no-op PUT at all is a debatable choice (many APIs would return 200), and debatable choices, like known gaps, are exactly what a contract table should make visible.</p>
+</div>
+
+<div class="callout shortcut">
+  <p class="t">Shortcut: turn the contract into a request file</p>
+  <p>With the <code>util.rest</code> extra (kulala.nvim), you can write the contract as a <code>.http</code> file: one block per row of the table, <code>###</code> between them. In Chapter 5 you'll run each request with <kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd> from inside Neovim. It's a contract you can execute, and it's far nicer than scrolling through shell history for that one <code>curl</code>.</p>
+</div>
+
+<h2 id="sync-async">Sync or async? Choosing the arrow</h2>
+<p>Every arrow in the container diagram is either a synchronous call (the caller waits for an answer) or an asynchronous message (the sender moves on). This is the decision you'll make most often as a backend developer, so let's make the rule explicit.</p>
+<ul>
+  <li><strong>Synchronous</strong> when the caller <em>needs the answer to continue</em>, and a failure should be visible right now. "Is this password right?" can't be eventually consistent.</li>
+  <li><strong>Asynchronous</strong> when the caller only needs to know the request was <em>recorded</em>, the work can happen later, several parties are interested, or the receiver might be slow or down. "Send a welcome message" is the textbook case.</li>
+</ul>
+<p>The cost of async is that you can no longer tell the user "done" with certainty, and you have to design for duplicates and reordering. The cost of sync is coupling: the caller's availability becomes the product of every callee's availability. Three services at 99.9% each, chained synchronously, give you about 99.7%.</p>
+
+<div class="exercise">
+  <p class="t">Sync vs async, three scenarios</p>
+  <p>For each feature, choose synchronous REST or an asynchronous event, and give one sentence of reasoning.</p>
+  <ol>
+    <li>When a customer uploads a profile image, store it and show it immediately.</li>
+    <li>When a customer is deleted, remove their activity entries from the assistant's search index.</li>
+    <li>Before registering, check that the email isn't already taken.</li>
+  </ol>
+  <details><summary>Hint</summary><p>Ask for each one: does the user need the result before the screen can move on? Who else cares? What should happen if the other side is down for ten minutes?</p></details>
+  <details><summary>Solution</summary>
+  <ol>
+    <li><strong>Synchronous.</strong> The user is waiting to see their picture; if the upload to S3 fails, they need to know now. That's what the final code does: the upload endpoint writes to S3 and updates the row inside the request.</li>
+    <li><strong>Asynchronous.</strong> The assistant already consumes <code>customer.events</code>; a <code>CUSTOMER_DELETED</code> event is the trigger. If the assistant is down, the deletion still succeeds and the cleanup happens when it catches up. (The final assistant stores events rather than deleting on <code>CUSTOMER_DELETED</code>; it records "X left". Whether to forget or remember is a product and privacy decision, which is a good conversation to have.)</li>
+    <li><strong>Synchronous, inside the same service.</strong> It's not even a network call: it's a query in the same transaction as the insert. Making it asynchronous would mean accepting the registration and rejecting it later, which is a terrible user experience. (And as noted above, the bulletproof version is a database <code>UNIQUE</code> constraint.)</li>
+  </ol>
+  </details>
+</div>
+
+<h2 id="nfrs">Non-functional requirements, with numbers</h2>
+<p>Functional requirements say <em>what</em> the system does. Non-functional requirements (NFRs) say <em>how well</em>: how fast, how reliable, how secure, how observable. The rule I hold juniors to: an NFR without a number isn't a requirement, it's a wish. "Fast" means nothing. "95% of requests under 500 ms during the load test" is something you can fail.</p>
+<p>Each of these is checked by something real later in the course, and the last column says where.</p>
+
+<div class="tiles">
+  <div class="tile"><b>p95 &lt; 500 ms</b><span>API latency under load (k6 threshold)</span></div>
+  <div class="tile"><b>0 lost</b><span>events, at-least-once via the outbox</span></div>
+  <div class="tile"><b>50k ev/s</b><span>through Kafka to the Rust gateway, zero loss</span></div>
+  <div class="tile"><b>&lt; 1%</b><span>failed requests in the load test</span></div>
+</div>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Quality</th><th>Requirement</th><th>How we check it</th><th>Measured in</th></tr></thead>
+<tbody>
+<tr><td>Latency</td><td>p95 of HTTP requests under 500 ms during the journey load test</td><td>k6 threshold <code>http_req_duration: ['p(95)&lt;500']</code>; the verified run measured p95 234.75 ms</td><td>Ch 21</td></tr>
+<tr><td>Errors</td><td>Less than 1% failed requests under load; alert if more than 5% of responses are 5xx for 2 minutes</td><td>k6 <code>http_req_failed: ['rate&lt;0.01']</code>; Grafana alert <code>HighErrorRate</code></td><td>Ch 21</td></tr>
+<tr><td>Reliability</td><td>No customer change without its event, and no event without its change</td><td>Transaction tests (rollback takes both rows), outbox-to-Kafka integration test</td><td>Ch 11, 17</td></tr>
+<tr><td>Delivery</td><td>At-least-once; retried with backoff 0.5 s to 60 s, never given up</td><td>Unit tests for the backoff, a Kafka outage chaos script</td><td>Ch 17, 21</td></tr>
+<tr><td>Freshness</td><td>Alert if more than 50 events are pending or the oldest is older than 60 s</td><td>Grafana alert <code>OutboxBacklog</code> on the outbox gauges</td><td>Ch 21</td></tr>
+<tr><td>Idempotency</td><td>A duplicated event creates exactly one notification</td><td>Consumer integration tests that send the same event twice</td><td>Ch 18</td></tr>
+<tr><td>Ordering</td><td>Events for one customer are consumed in the order they happened</td><td>Integration test asserts register, update, delete arrive in order on one partition</td><td>Ch 17</td></tr>
+<tr><td>Throughput</td><td>Gateway sustains 50,000 events/s from Kafka with zero loss; analytics ingests 200,000 events/s over gRPC</td><td>The Rust load generator, 20-second runs</td><td>Ch 23</td></tr>
+<tr><td>Poison messages</td><td>A malformed event never blocks the stream; it lands in a DLT and fires an alert</td><td>Poison-pill integration test and chaos script; alert <code>DeadLetterMessages</code></td><td>Ch 18, 21</td></tr>
+<tr><td>Security</td><td>Passwords stored only as BCrypt hashes; tokens HS256 with a pinned algorithm; secrets never in git</td><td>Unit tests, cross-service JWT compatibility tests, Secrets Manager in Terraform</td><td>Ch 9, 18</td></tr>
+<tr><td>Answer quality</td><td>The assistant's hybrid search finds the right section in its top 5 for at least 75% of the evaluation questions</td><td>Retrieval eval test asserts recall@5 ≥ 0.75 (measured 1.00 on 12 questions)</td><td>Ch 22</td></tr>
+<tr><td>Testability</td><td>Every deployable has its own CI workflow that runs its tests on every change</td><td>GitHub Actions, path-filtered</td><td>Ch 4, 24</td></tr>
+</tbody>
+</table></div>
+
+<div class="callout senior">
+  <p class="t">Senior's note</p>
+  <p>Notice the 50,000 events/s number. Our actual traffic is a handful of sign-ups. So why measure it? Because NFRs are about <em>headroom</em> and about knowing where the system breaks. When someone asks "can we run a marketing campaign that triples sign-ups?" you want to answer with a number, not a feeling. Also, measuring found something useful: at high rates the latency tail came from the Kafka producer's batching, not from the Rust gateway. You only learn that by measuring.</p>
+</div>
+
+<div class="callout fact">
+  <p class="t">Fun fact</p>
+  <p>Kafka is named after the writer Franz Kafka. Jay Kreps, one of its creators at LinkedIn, has said he picked the name because Kafka is "a system optimized for writing", and he liked Kafka's work. And Postgres? It's short for "Post-Ingres": it began at Berkeley in the 1980s as the successor to the Ingres database.</p>
+</div>
+
+<h2 id="order">Why we build it in this order</h2>
+<p>A design is also a plan. The chapter order of this course is not alphabetical; it follows one rule: <strong>always have something that runs and is tested, then add one risk at a time.</strong></p>
+<ol>
+  <li><strong>Foundations</strong> (Ch 1–3): design, tools, test strategy. No production code, but every later chapter leans on them.</li>
+  <li><strong>The customer API</strong> (Ch 4–12): one service, end to end, including its database, its infrastructure in Terraform, security, files and containers. The riskiest decisions (schema, auth, transactions) get made while the system is small enough to change.</li>
+  <li><strong>Frontends</strong> (Ch 13–16): once the contract is real, the UIs have something honest to talk to.</li>
+  <li><strong>Events</strong> (Ch 17–20): the outbox, a second service, and the end-to-end tests that prove the chain.</li>
+  <li><strong>Operate and extend</strong> (Ch 21–25): observability, then the assistant and the Rust pipeline (which are just more consumers of an event stream that already works), CI/CD, and linking it all together.</li>
+</ol>
+<p>Terraform grows service by service alongside the code: network and RDS when the database appears (Ch 8), secrets with security (Ch 9), S3 with images (Ch 10), ECS with containers (Ch 12), the frontend bucket with React (Ch 14), Kafka wiring with events (Ch 17), per-service database roles with the second service (Ch 18). By Chapter 25 one <code>apply</code> builds it all.</p>
+
+<div class="callout vim">
+  <p class="t">In nvim: keep the design open while you build</p>
+  <ul>
+    <li><kbd>Space</kbd><kbd>|</kbd> splits vertically: design notes on the left, code on the right</li>
+    <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> moves between the two windows</li>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>r</kbd> reopens a recent file, like your ADR notes, without searching</li>
+  </ul>
+</div>
+
+<h2 id="mission">Mission: design "customers can only change themselves"</h2>
+<div class="mission">
+  <p class="t">Close the ownership gap, on paper</p>
+  <p>Right now any logged-in customer can update or delete any other customer. Design the fix before anyone writes code. Produce: (1) a user story with acceptance criteria, (2) the rows of the contract table that change, (3) a short ADR, including at least two consequences, (4) a list of which existing tests would break and what new tests you'd add, by type. Don't worry yet about how tests are written; Chapter 3 covers that. Just name the kind of test.</p>
+  <details><summary>Hint</summary><p>The JWT's subject is the customer's email. Compare it with the target customer's email. Then think about who else relies on today's behaviour: the integration tests use one customer's token to delete another. And what about admin users, which don't exist yet?</p></details>
+  <details><summary>Solution</summary>
+  <p><strong>Story.</strong> As a customer, I want only myself to be able to change or delete my account, so that other users can't tamper with it. <em>Criteria:</em> updating or deleting another customer returns 403 with the usual error body; updating or deleting myself still works; reading other customers still works (the list is a feature).</p>
+  <p><strong>Contract changes.</strong> <code>PUT /api/v1/customers/{customerId}</code> and <code>DELETE /api/v1/customers/{customerId}</code> gain "403 if {customerId} isn't the caller". The profile-image upload should get the same rule.</p>
+<pre><code class="language-markdown"># ADR-12: customers may only modify their own account
+
+Status: proposed
+
+## Context
+Any authenticated user can PUT/DELETE any customer (no ownership check).
+The JWT subject is the customer's email.
+
+## Decision
+The service compares the authenticated principal with the target
+customer and throws an access-denied exception (mapped to 403) if
+they differ. Reads stay open to any authenticated user.
+
+## Consequences
++ Closes an obvious hole; the rule lives in one place (the service).
+- The integration test where customer 2 deletes customer 1 must change.
+- Support staff can no longer fix accounts; we'll need an admin role
+  (ROLE_ADMIN) and a second rule. Out of scope for now.
+- The service now depends on the security context (or the controller
+  must pass the principal in), which slightly couples layers.</code></pre>
+  <p><strong>Tests.</strong> A unit test in the service for "different customer is refused" and "same customer is allowed"; a web slice test that checks the 403 mapping; update the integration test that deletes another customer so it expects 403, and add one that deletes yourself; one end-to-end check is unnecessary, since the lower layers cover it. That last call, choosing <em>not</em> to add an expensive test, is a skill Chapter 3 is all about.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<p>We haven't written a line of code, and yet a lot is now decided:</p>
+<ul>
+  <li>Eleven user stories and, just as important, a list of non-goals.</li>
+  <li>A C4 context diagram for the outside world and a container diagram with every deployable, port and arrow of the final system.</li>
+  <li>Four bounded contexts that share exactly one thing, the <code>CustomerEvent</code>, delivered at least once and consumed idempotently.</li>
+  <li>The dual-write bug, and the transactional outbox that avoids it.</li>
+  <li>Ten ADRs with honest consequences, and a template for more.</li>
+  <li>A customer REST contract with real paths and status codes, warts listed.</li>
+  <li>NFRs with numbers, each tied to the chapter that measures it.</li>
+</ul>
+<p>Next, we get your machine ready: Java 25, Node 24, Rust, Docker, Terraform, LocalStack and Neovim, each pinned so that "works on my machine" means "works on yours". Then we run <code>git init</code> and lay out the monorepo these diagrams describe. On to <a href="02-workstation-repo.html">Chapter 2: Workstation and an empty repo</a>.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

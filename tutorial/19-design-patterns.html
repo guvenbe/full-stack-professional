@@ -1,0 +1,1193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 19: Design patterns field guide · Full Stack Professional 2026</title>
+<meta name="claude:search" content="A field guide to every design pattern actually used in this codebase: GoF patterns such as Strategy, Template Method, Chain of Responsibility, Proxy, Adapter, Facade, Builder and Factory; enterprise patterns such as Repository, DTO, Unit of Work and Optimistic Offline Lock; messaging patterns such as Transactional Outbox, Idempotent Consumer, Dead Letter Channel and Retry; testing and frontend patterns. Each comes with the problem it solves, real code, a diagram for the big ones, and when not to use it.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 19</p>
+    <h1>Design patterns field guide: name what you already built</h1>
+    <p class="lede">You've written two dozen patterns in this course without stopping to collect them. Let's walk the codebase like a birdwatcher, point at each one, say what problem it solves, and, just as important, when you should leave it in the box.</p>
+    <div class="meta"><span>~70 min</span><span>GoF</span><span>PoEAA</span><span>EIP</span><span>React</span><span>Angular</span><span>29 patterns</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The codebase sits in the middle. Around it are seven pattern families: creational, structural, behavioral, enterprise and data, messaging, testing, and frontend. Each has an arrow pointing to a real example.">
+      <defs>
+        <marker id="p18h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="p18h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="185" y="125" width="150" height="80" rx="14" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="10" y="20" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="190" y="12" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="370" y="20" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="10" y="138" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="370" y="138" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="60" y="258" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="320" y="258" width="140" height="54" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M200 125L130 78" marker-end="url(#p18h1)"/>
+        <path d="M260 125V70" marker-end="url(#p18h1)"/>
+        <path d="M320 125L390 78" marker-end="url(#p18h1)"/>
+        <path d="M185 165H154" marker-end="url(#p18h1)"/>
+        <path d="M335 165H366" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#p18h2)"/>
+        <path d="M215 205L160 254" marker-end="url(#p18h1)"/>
+        <path d="M305 205L360 254" marker-end="url(#p18h1)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="260" y="160">our codebase</text>
+        <text x="80" y="44">Creational</text>
+        <text x="260" y="36">Structural</text>
+        <text x="440" y="44">Behavioral</text>
+        <text x="80" y="162">Enterprise</text>
+        <text x="440" y="162">Messaging</text>
+        <text x="130" y="282">Testing</text>
+        <text x="390" y="282">Frontend</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="11.5" text-anchor="middle">
+        <text x="260" y="182">api · notification</text>
+        <text x="260" y="196">React · Angular · e2e</text>
+        <text x="80" y="62">Builder, Factory</text>
+        <text x="260" y="54">Adapter, Proxy</text>
+        <text x="440" y="62">Strategy, Chain</text>
+        <text x="80" y="180">Repository, UoW</text>
+        <text x="440" y="180">Outbox, Inbox, DLT</text>
+        <text x="130" y="300">Page Object</text>
+        <text x="390" y="300">Hooks, signals</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">A pattern is a name, not a part number</h2>
+<p>Here's a confession that'll make this chapter easier: nobody sits down and thinks "today I shall apply the Chain of Responsibility pattern". You sit down with a problem ("every request needs its token checked, but some endpoints are public, and I don't want that logic in forty controllers"), you solve it, and then somebody says "oh, that's a filter chain". The name came after the solution.</p>
+<p>That's what a design pattern is: <strong>a named, reusable shape of solution to a problem that keeps coming back</strong>, together with the forces that make it a good idea and the costs it brings. The name is the valuable part. When you write "the relay is a Transactional Outbox" in a pull request, three paragraphs of explanation collapse into four words, and a reviewer who knows the pattern immediately asks the right question ("so consumers must be idempotent, right?").</p>
+<p>What a pattern is <em>not</em>:</p>
+<ul>
+  <li><strong>Not a library.</strong> You can't <code>npm install strategy</code>. A pattern is a shape; the code is always yours.</li>
+  <li><strong>Not a goal.</strong> "This module needs more patterns" is never a sensible sentence. Patterns are tools for problems you actually have.</li>
+  <li><strong>Not one exact class diagram.</strong> Our Strategy is an interface with three Spring beans. In React, a Strategy is often just a function in an object. Same idea, different clothes.</li>
+  <li><strong>Not always a class at all.</strong> Half the patterns in this guide live in a database table, a Kafka topic or a Spring annotation.</li>
+</ul>
+
+<div class="callout human">
+  <p class="t">How I think about it</p>
+  <p>Patterns are vocabulary, like chess openings. A beginner who memorises openings without understanding them loses to someone who just plays sensible moves. But a good player who <em>also</em> knows the names can talk about the game, read other people's games quickly, and spot a known trap three moves early. That's what we're after: recognise, name, and judge.</p>
+</div>
+
+<h2 id="families">Four books, four kinds of pattern</h2>
+<p>"Design pattern" is used loosely for at least four different catalogues. They solve problems at different scales, so it helps to know which shelf a pattern comes from.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 920 300" role="img" aria-label="Four pattern catalogues from small scale to large scale: GoF 1994 for objects inside one process, Fowler's PoEAA 2002 for application layers and databases, Hohpe and Woolf's EIP 2003 for messages between systems, and microservices patterns for distributed services. Each column lists examples from this codebase.">
+  <defs>
+    <marker id="p18f1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="20" width="200" height="220" rx="12"/>
+  <rect class="box sky" x="245" y="20" width="200" height="220" rx="12"/>
+  <rect class="box sky" x="470" y="20" width="200" height="220" rx="12"/>
+  <rect class="box hl" x="695" y="20" width="205" height="220" rx="12"/>
+  <text class="ttl" x="120" y="48" text-anchor="middle">GoF (1994)</text>
+  <text class="sm" x="120" y="66" text-anchor="middle">Gamma, Helm, Johnson, Vlissides</text>
+  <text class="sm" x="120" y="82" text-anchor="middle">objects in one process</text>
+  <text class="lbl" x="40" y="114">Strategy (CustomerDao)</text>
+  <text class="lbl" x="40" y="138">Template Method</text>
+  <text class="lbl" x="40" y="162">Chain of Responsibility</text>
+  <text class="lbl" x="40" y="186">Proxy, Adapter, Facade</text>
+  <text class="lbl" x="40" y="210">Builder, Factory</text>
+  <text class="ttl" x="345" y="48" text-anchor="middle">PoEAA (2002)</text>
+  <text class="sm" x="345" y="66" text-anchor="middle">Martin Fowler</text>
+  <text class="sm" x="345" y="82" text-anchor="middle">layers, data, transactions</text>
+  <text class="lbl" x="265" y="114">Repository / DAO</text>
+  <text class="lbl" x="265" y="138">Data Transfer Object</text>
+  <text class="lbl" x="265" y="162">Unit of Work</text>
+  <text class="lbl" x="265" y="186">Optimistic Offline Lock</text>
+  <text class="lbl" x="265" y="210">Service Layer</text>
+  <text class="ttl" x="570" y="48" text-anchor="middle">EIP (2003)</text>
+  <text class="sm" x="570" y="66" text-anchor="middle">Hohpe &amp; Woolf</text>
+  <text class="sm" x="570" y="82" text-anchor="middle">messages between systems</text>
+  <text class="lbl" x="490" y="114">Publish-Subscribe Channel</text>
+  <text class="lbl" x="490" y="138">Dead Letter Channel</text>
+  <text class="lbl" x="490" y="162">Idempotent Receiver</text>
+  <text class="lbl" x="490" y="186">Message Key, Correlation</text>
+  <text class="lbl" x="490" y="210">Polling Consumer</text>
+  <text class="ttl" x="797" y="48" text-anchor="middle">Microservices (2018)</text>
+  <text class="sm" x="797" y="66" text-anchor="middle">Chris Richardson and others</text>
+  <text class="sm" x="797" y="82" text-anchor="middle">services that fail apart</text>
+  <text class="lbl" x="715" y="114">Transactional Outbox</text>
+  <text class="lbl" x="715" y="138">Database per service</text>
+  <text class="lbl" x="715" y="162">Idempotent Consumer</text>
+  <text class="lbl" x="715" y="186">Polling publisher</text>
+  <text class="lbl" x="715" y="210">CQRS (lite)</text>
+  <path class="ln" d="M40 270H880" marker-end="url(#p18f1)"/>
+  <text class="sm" x="40" y="292">small scale: one method, one object</text>
+  <text class="sm" x="880" y="292" text-anchor="end">large scale: many processes, a network, partial failure</text>
+</svg>
+<figcaption>Same idea, growing scope. GoF patterns arrange objects; PoEAA patterns arrange an application around a database; EIP patterns arrange messages; microservices patterns deal with systems that can half-fail. Our code has members of all four.</figcaption>
+</figure>
+
+<p>A quick tour of the shelves:</p>
+<ul>
+  <li><strong>Gang of Four</strong> (<em>Design Patterns</em>, 1994). Twenty-three patterns for arranging objects and their responsibilities, split into creational (how things get made), structural (how things fit together) and behavioral (how things talk and share work). Some of them look quaint in 2026 because languages absorbed them: a Java lambda <em>is</em> a Strategy, an <code>Iterator</code> is built in.</li>
+  <li><strong>Patterns of Enterprise Application Architecture</strong> (Fowler, 2002). Patterns for the boring-but-crucial middle of business software: how you talk to a database, where transactions start, how you ship data across a layer. Spring Data, JPA and Hibernate are basically PoEAA in a box.</li>
+  <li><strong>Enterprise Integration Patterns</strong> (Hohpe and Woolf, 2003). A vocabulary for messaging: channels, routers, dead letters, idempotent receivers. Kafka, Spring Kafka and Spring Integration speak this language fluently.</li>
+  <li><strong>Microservices patterns</strong> (Richardson's catalogue at microservices.io, and books around 2018). What breaks when one app becomes several: the dual write problem, sagas, database per service, the outbox.</li>
+</ul>
+
+<div class="callout warn">
+  <p class="t">Gotcha: pattern-itis</p>
+  <p>The classic symptom: a <code>CustomerStrategyFactoryProvider</code> that builds exactly one strategy. Every pattern adds a level of indirection, and indirection is a cost you pay every time someone reads the code. A good rule of thumb is <strong>the rule of three</strong>: the first time, just write it; the second time, notice the duplication; the third time, extract the pattern. Our <code>NotificationTemplate</code> Strategy earns its keep because there are three event types today and more are obviously coming. A Strategy with one implementation and no test double is just a longer way to call a method.</p>
+</div>
+
+<h3>How to read the field guide</h3>
+<p>Every entry below has the same five parts, so you can skim:</p>
+<ul>
+  <li><b>The problem</b>, in plain words.</li>
+  <li><b>Where it lives</b>, as file paths.</li>
+  <li><b>A trimmed real excerpt</b> from the repo (and a diagram for the six that matter most).</li>
+  <li><b>When not to use it.</b> Every pattern has a failure mode.</li>
+  <li><b>Where we met it</b> in the course.</li>
+</ul>
+<p>Reading on a laptop? The course pages themselves take Vim keys too: <kbd>j</kbd>/<kbd>k</kbd> to scroll, <kbd>]</kbd><kbd>]</kbd> and <kbd>[</kbd><kbd>[</kbd> to hop between sections, <kbd>?</kbd> for the full list. Handy in a guide this long.</p>
+
+<h2 id="creational">Creational patterns: how things get made</h2>
+
+<h3 id="di">Dependency Injection: the pattern under all the others</h3>
+<p><b>The problem.</b> If <code>CustomerService</code> did <code>new CustomerJDBCDataAccessService(new JdbcTemplate(...))</code> itself, you couldn't swap the DAO, couldn't pass a mock in a unit test, and every class would need to know how to build its own collaborators. DI flips it: a class <em>declares</em> what it needs in its constructor, and someone else (Spring's container, Angular's injector, a test) hands it over. Strictly speaking DI is a technique for the Dependency Inversion Principle rather than a GoF pattern, but it's what makes every Strategy, Adapter and test double in this guide cheap.</p>
+<p><b>Where it lives.</b> Everywhere. Every Spring bean in <code>backend/</code> and <code>notification-service/</code> uses constructor injection, and <code>backend/src/test/java/com/amigoscode/architecture/ArchitectureTest.java</code> fails the build if anyone sneaks in field injection. Angular uses <code>inject()</code>; React's closest relative is Context (see <a href="#frontend">frontend</a>).</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> then type <code>ArchitectureTest</code> to open the rules</li>
+  <li><kbd>/</kbd><code>noFieldInjection</code> <kbd>Enter</kbd> to land on the rule, then <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> to run just that nearest test with neotest</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> and type <code>CustomerService</code> to jump to any bean across the workspace by symbol, then read its constructor: that is the injection</li>
+</ul></div>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/architecture/ArchitectureTest.java (excerpt)</figcaption>
+<pre><code class="language-java">@ArchTest
+static final ArchRule noFieldInjection = NO_CLASSES_SHOULD_USE_FIELD_INJECTION;</code></pre></figure>
+<figure class="code"><figcaption>frontend/angular/src/app/services/notification/notification.service.ts (excerpt)</figcaption>
+<pre><code class="language-typescript">@Injectable({ providedIn: 'root' })
+export class NotificationService {
+  private readonly http = inject(HttpClient);
+  // …
+}</code></pre></figure>
+<p><b>When not to.</b> Value objects and records (<code>CustomerEvent</code>, <code>CustomerDTO</code>) are just <code>new</code>-ed. Don't make a bean out of something with no collaborators and no lifecycle. And beware the constructor with eleven parameters: DI didn't cause that class to do too much, but it does make it easy to not notice.</p>
+<p><b>Where we met it.</b> <a href="02-spring-boot-4.html#gotchas">Chapter 2</a> (the <code>@Value</code> fields ArchUnit flagged), <a href="04-backend-testing.html#archunit">Chapter 4</a> (the rule), <a href="12-angular.html#inject-forms">Chapter 12</a> (<code>inject()</code>).</p>
+
+<h3 id="builder">Builder</h3>
+<p><b>The problem.</b> A JWT has a subject, an issuer, issued-at, expiry, custom claims and a signing key. A constructor with eight positional arguments is a bug factory (was the fourth one expiry or issued-at?). A Builder lets you set the parts by name, in any order, and produces an immutable result at the end with <code>build()</code> or <code>compact()</code>.</p>
+<p><b>Where it lives.</b> <code>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java</code> (<code>Jwts.builder()</code>), <code>s3/S3Config.java</code> and <code>s3/S3Service.java</code> (AWS SDK builders), <code>outbox/OutboxConfig.java</code> and the notification-service's <code>kafka/KafkaConfig.java</code> (<code>TopicBuilder</code>).</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java (excerpt)</figcaption>
+<pre><code class="language-java">return Jwts.builder()
+        .claims(claims)
+        .subject(subject)
+        .issuer(ISSUER)
+        .issuedAt(Date.from(now))
+        .expiration(Date.from(now.plus(15, DAYS)))
+        .signWith(signingKey, Jwts.SIG.HS256)
+        .compact();</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxConfig.java (excerpt)</figcaption>
+<pre><code class="language-java">return TopicBuilder.name(topic)
+        .partitions(3)
+        .replicas(1)
+        .build();</code></pre></figure>
+<p><b>When not to.</b> For two or three required fields, a Java record with a compact constructor is clearer and the compiler checks you passed everything. A builder will happily <code>build()</code> an object with a required field missing unless its author validates. In our own code we mostly <em>use</em> builders from libraries and write records ourselves, which is the right split.</p>
+<p><b>Where we met it.</b> <a href="02-spring-boot-4.html#jwt">Chapter 2</a> (jjwt 0.13's builder API), <a href="07-kafka-outbox.html#build">Chapter 7</a> (<code>TopicBuilder</code>).</p>
+
+<h3 id="static-factory">Static factory method</h3>
+<p><b>The problem.</b> Every <code>CustomerEvent</code> needs a fresh random <code>eventId</code> and the current time. If each caller did that, sooner or later someone would forget, or reuse an id, and the consumer's dedupe would silently swallow a real event. A static factory gives creation a <em>name</em> and puts the defaults in one place. (This one is from Joshua Bloch's <em>Effective Java</em>, item 1, not from GoF.)</p>
+<p><b>Where it lives.</b> <code>backend/src/main/java/com/amigoscode/customer/event/CustomerEvent.java</code>; also <code>NotificationResponse.from(Notification)</code> in the notification-service.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/event/CustomerEvent.java (excerpt)</figcaption>
+<pre><code class="language-java">public record CustomerEvent(UUID eventId, CustomerEventType type, Integer customerId,
+                            String name, String email, Instant occurredAt) {
+    /** Static factory: fills in a fresh eventId and the current instant. */
+    public static CustomerEvent of(CustomerEventType type, Integer customerId, String name, String email) {
+        return new CustomerEvent(UUID.randomUUID(), type, customerId, name, email, Instant.now());
+    }
+}</code></pre></figure>
+<p><b>When not to.</b> If the factory needs collaborators (a clock, a repository, a registry), promote it to a real Factory bean so you can inject and test it. Notice <code>Instant.now()</code> here is fine for a tiny record, but the notification-service went further and injects a <code>Clock</code>, which is exactly that promotion.</p>
+<p><b>Where we met it.</b> <a href="07-kafka-outbox.html#contract">Chapter 7</a>.</p>
+
+<h3 id="factory">Factory</h3>
+<p><b>The problem.</b> Turning a <code>CustomerEvent</code> into a <code>Notification</code> entity needs the right template, the current time from an injectable clock, and some sanity checks. That's creation logic with dependencies, and it doesn't belong in the Kafka listener or in the entity's constructor. A Factory object owns "how to make one of these".</p>
+<p><b>Where it lives.</b> <code>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationFactory.java</code>. It's also the registry for the Strategy below, so the code is in the <a href="#strategy">Strategy entry</a>.</p>
+<p><b>When not to.</b> If creation is just <code>new X(a, b)</code>, a factory class is ceremony. And resist the full GoF "Abstract Factory" (a factory of families of factories) until you genuinely have families; we don't.</p>
+<p><b>Where we met it.</b> <a href="08-notification-service.html#strategy">Chapter 8</a>.</p>
+
+<h2 id="structural">Structural patterns: how things fit together</h2>
+
+<h3 id="adapter">Adapter (and its modern cousin, the port)</h3>
+<p><b>The problem.</b> You have code that expects one interface and a thing that offers another. Or you want your core code to depend on <em>your</em> interface ("send this notification") rather than on a vendor's (SMTP, SES, Twilio). An Adapter wraps the foreign thing so it fits your socket. In hexagonal-architecture language, the interface is a <strong>port</strong> and each implementation is an <strong>adapter</strong>.</p>
+<p><b>Where it lives.</b> Four places, each a slightly different flavour:</p>
+<ul>
+  <li><code>notification-service/.../notification/NotificationSender.java</code> (port) and <code>LoggingNotificationSender.java</code> (adapter). Delivery can become email or SMS without touching Kafka or JPA code.</li>
+  <li><code>backend/src/main/java/com/amigoscode/s3/FakeS3.java</code> implements the AWS <code>S3Client</code> interface on top of the local file system. Selected by <code>aws.s3.mock=true</code> in <code>S3Config</code>.</li>
+  <li><code>frontend/react/src/services/notificationClient.js</code>: <code>toNotificationList</code> adapts "plain array <em>or</em> Spring <code>Page</code>" into one shape the UI understands.</li>
+  <li><code>frontend/angular/src/app/services/notification/notification.service.ts</code> does the same with an RxJS <code>map</code>.</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 280" role="img" aria-label="Adapter pattern. NotificationService depends on the NotificationSender interface. LoggingNotificationSender implements it today; an EmailNotificationSender could implement it by wrapping JavaMailSender. Separately, S3Service depends on the AWS S3Client interface, implemented by the real AWS client or by FakeS3, which writes to the local disk.">
+  <defs>
+    <marker id="p18ad1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <text class="sm" x="20" y="20">notification-service: our own port</text>
+  <rect class="box" x="20" y="34" width="180" height="50" rx="8"/>
+  <text class="lbl" x="110" y="64" text-anchor="middle">NotificationService</text>
+  <rect class="box hl" x="250" y="34" width="190" height="50" rx="8"/>
+  <text class="sm" x="345" y="54" text-anchor="middle">«interface» port</text>
+  <text class="ttl" x="345" y="73" text-anchor="middle">NotificationSender</text>
+  <path class="ln" d="M200 59H246" marker-end="url(#p18ad1)"/>
+  <text class="sm" x="223" y="50" text-anchor="middle">uses</text>
+  <rect class="box" x="160" y="170" width="200" height="50" rx="8"/>
+  <text class="lbl" x="260" y="192" text-anchor="middle">LoggingNotificationSender</text>
+  <text class="sm" x="260" y="209" text-anchor="middle">today: log.info(...)</text>
+  <rect class="box" x="380" y="170" width="200" height="50" rx="8" stroke-dasharray="5 4"/>
+  <text class="lbl" x="480" y="192" text-anchor="middle">EmailNotificationSender</text>
+  <text class="sm" x="480" y="209" text-anchor="middle">Mission 1: wraps JavaMailSender</text>
+  <path class="ln" d="M260 170V130H480V170"/>
+  <path class="ln" d="M345 130V100"/>
+  <path class="box" d="M345 86L337 100H353Z"/>
+  <text class="sm" x="352" y="122">implements</text>
+  <text class="sm" x="620" y="20">backend: a vendor port</text>
+  <rect class="box" x="620" y="34" width="220" height="50" rx="8"/>
+  <text class="sm" x="730" y="54" text-anchor="middle">«interface» AWS SDK</text>
+  <text class="ttl" x="730" y="73" text-anchor="middle">S3Client</text>
+  <rect class="box" x="610" y="170" width="110" height="50" rx="8"/>
+  <text class="lbl" x="665" y="192" text-anchor="middle">real client</text>
+  <text class="sm" x="665" y="209" text-anchor="middle">S3Client.builder()</text>
+  <rect class="box hl" x="735" y="170" width="110" height="50" rx="8"/>
+  <text class="lbl acc" x="790" y="192" text-anchor="middle">FakeS3</text>
+  <text class="sm" x="790" y="209" text-anchor="middle">~/.amigoscode/s3</text>
+  <path class="ln" d="M665 170V130H790V170"/>
+  <path class="ln" d="M730 130V100"/>
+  <path class="box" d="M730 86L722 100H738Z"/>
+  <text class="sm" x="730" y="250" text-anchor="middle">S3Config picks one: aws.s3.mock=true|false</text>
+  <text class="sm" x="370" y="250" text-anchor="middle">Spring injects whichever adapter is the bean</text>
+</svg>
+<figcaption>Two adapters side by side. On the left the interface is ours, so the core never learns what "sending" means. On the right the interface is Amazon's, and <code>FakeS3</code> adapts the local disk to it so the rest of the backend can't tell the difference.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationSender.java + LoggingNotificationSender.java (trimmed)</figcaption>
+<pre><code class="language-java">/** Pattern: Strategy / Adapter (port). */
+public interface NotificationSender {
+    void send(Notification notification);
+}
+
+@Component
+public class LoggingNotificationSender implements NotificationSender {
+    @Override
+    public void send(Notification notification) {
+        log.info("Sending {} notification to {} &lt;{}&gt;: subject='{}' message='{}'",
+                notification.getType(), notification.getRecipientName(),
+                notification.getRecipientEmail(), notification.getSubject(), notification.getMessage());
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>frontend/react/src/services/notificationClient.js (excerpt)</figcaption>
+<pre><code class="language-javascript">/**
+ * The endpoint may return either a plain JSON array or a Spring Data `Page`
+ * ({ content: [...], totalElements, ... }). Normalise both to an array.
+ */
+export const toNotificationList = (data) =&gt; {
+    if (Array.isArray(data)) return data;
+    if (data &amp;&amp; Array.isArray(data.content)) return data.content;
+    return [];
+};</code></pre></figure>
+<p>Is <code>NotificationSender</code> an Adapter or a Strategy? Honestly, both: the class diagram is identical. The <em>intent</em> differs. Strategy says "pick one of several algorithms"; Adapter says "make a foreign thing fit my interface". The Javadoc in the repo says "Strategy / Adapter (port)" and that's fair. Don't lose sleep over the label; know the intent.</p>
+<p><b>When not to.</b> Don't wrap a library in your own interface "just in case we switch vendors" if you have no second implementation, no test double and no real plan to switch. You'll end up with an interface that mirrors the vendor's API one-to-one, which protects you from nothing. The React adapter, on the other hand, exists because the backend's shape <em>did</em> change during the course. That's a real reason.</p>
+<p><b>Where we met it.</b> <a href="02-spring-boot-4.html#fake-s3">Chapter 2</a> (FakeS3), <a href="08-notification-service.html#sender">Chapter 8</a> (the port), <a href="10-react.html#activity">Chapter 10</a> (the array-vs-page adapter).</p>
+
+<h3 id="facade">Facade</h3>
+<p><b>The problem.</b> Registering a customer touches a DAO, a password encoder, an audit log, an outbox and (for images) S3. If the controller orchestrated all that, every controller would need to know the dance and the transaction boundaries. A Facade offers one simple method per use case, <code>addCustomer(request)</code>, and hides the subsystem behind it. Fowler would also call this a <strong>Service Layer</strong>.</p>
+<p><b>Where it lives.</b> <code>backend/src/main/java/com/amigoscode/customer/CustomerService.java</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (trimmed)</figcaption>
+<pre><code class="language-java">@Transactional
+public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
+    String email = customerRegistrationRequest.email();
+    auditLogService.record("CUSTOMER_REGISTRATION_ATTEMPT", "email=" + email);
+    if (customerDao.existsCustomerWithEmail(email)) {
+        throw new DuplicateResourceException("email already taken");
+    }
+    Customer customer = new Customer(/* name, email, encoded password, age, gender */);
+    Integer id = customerDao.insertCustomer(customer);
+    customerEventOutbox.append(CustomerEvent.of(
+            CustomerEventType.CUSTOMER_REGISTERED, id, customer.getName(), customer.getEmail()));
+}</code></pre></figure>
+<p><b>When not to.</b> A facade becomes a "god service" when it collects every method anyone ever needed. <code>CustomerService</code> has seven collaborators; that's about the upper limit before I'd split it (for example, the profile image methods could move to their own <code>CustomerProfileImageService</code>). Also, a facade method that just forwards to one DAO method adds nothing. Ours earn their place because they own the transaction boundary.</p>
+<p><b>Where we met it.</b> <a href="05-transactions.html#why">Chapter 5</a> and <a href="07-kafka-outbox.html#build">Chapter 7</a>.</p>
+
+<h3 id="proxy">Proxy (and AOP): how @Transactional actually happens</h3>
+<p><b>The problem.</b> You want "start a transaction, run the method, commit or roll back" around dozens of methods without writing that code dozens of times. A Proxy stands in front of the real object, with the same interface, and adds behaviour before and after each call. Spring builds these proxies for you (CGLIB subclasses at runtime) whenever a bean has <code>@Transactional</code>, <code>@Async</code>, <code>@Cacheable</code> and friends. That's Aspect-Oriented Programming in its everyday form.</p>
+<p><b>Where it lives.</b> Every <code>@Transactional</code> bean. The clearest teaching example is <code>backend/src/main/java/com/amigoscode/audit/AuditLogService.java</code>, whose <code>REQUIRES_NEW</code> only works because it's a separate bean.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 860 270" role="img" aria-label="Proxy pattern. CustomerService calls auditLogService.record. The call first hits a Spring proxy which suspends the outer transaction, starts a new one, calls the real AuditLogService, and commits. Below, a call from inside the same class, this.record, goes straight to the target and skips the proxy, so the annotation is ignored.">
+  <defs>
+    <marker id="p18px1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="p18px2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="40" width="180" height="60" rx="8"/>
+  <text class="lbl" x="110" y="66" text-anchor="middle">CustomerService</text>
+  <text class="sm" x="110" y="84" text-anchor="middle">tx #1 open</text>
+  <rect class="box hl" x="280" y="30" width="260" height="80" rx="8"/>
+  <text class="ttl" x="410" y="54" text-anchor="middle">Spring proxy (CGLIB)</text>
+  <text class="sm" x="410" y="74" text-anchor="middle">before: suspend tx #1, begin tx #2</text>
+  <text class="sm" x="410" y="92" text-anchor="middle">after: commit tx #2, resume tx #1</text>
+  <rect class="box" x="620" y="40" width="220" height="60" rx="8"/>
+  <text class="lbl" x="730" y="66" text-anchor="middle">AuditLogService (target)</text>
+  <text class="sm" x="730" y="84" text-anchor="middle">INSERT INTO audit_log</text>
+  <path class="ln acc" d="M200 70H276" marker-end="url(#p18px2)"/>
+  <text class="lbl acc" x="238" y="62" text-anchor="middle">record()</text>
+  <path class="ln" d="M540 70H616" marker-end="url(#p18px1)"/>
+  <text class="sm" x="578" y="62" text-anchor="middle">delegates</text>
+  <text class="ttl" x="20" y="165">The self-invocation trap</text>
+  <rect class="box" x="20" y="180" width="300" height="60" rx="8"/>
+  <text class="lbl" x="170" y="206" text-anchor="middle">inside the target object:</text>
+  <text class="lbl" x="170" y="225" text-anchor="middle">this.record(...)</text>
+  <path class="ln dash" d="M320 210H616" marker-end="url(#p18px1)"/>
+  <text class="sm" x="468" y="200" text-anchor="middle">never passes through the proxy</text>
+  <rect class="box" x="620" y="180" width="220" height="60" rx="8"/>
+  <text class="lbl" x="730" y="206" text-anchor="middle">same target method</text>
+  <text class="lbl acc" x="730" y="225" text-anchor="middle">@Transactional ignored</text>
+</svg>
+<figcaption>The proxy only sees calls that come <em>through</em> it, from another bean. A <code>this.method()</code> call inside the target object goes straight to the real method, and the annotation silently does nothing.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/audit/AuditLogService.java (trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Note: this only works because the call goes through the Spring proxy, i.e. from
+ * another bean. A this.record(...) call from inside this class would ignore the annotation.
+ */
+@Service
+public class AuditLogService {
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void record(String action, String details) {
+        jdbcClient.sql("INSERT INTO audit_log (action, details) VALUES (:action, :details)")
+                .param("action", action)
+                .param("details", details)
+                .update();
+    }
+}</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>AuditLogService.java</code>, <kbd>g</kbd><kbd>r</kbd> on <code>record</code>: every caller should be in a <em>different</em> class. A hit inside <code>AuditLogService</code> itself would be the self-invocation trap</li>
+  <li><kbd>K</kbd> on <code>@Transactional</code> shows its Javadoc, including the proxy-mode note</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>this\.</code> in a <code>@Transactional</code> class for a quick self-call audit</li>
+</ul></div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: stubbing through a proxy</p>
+  <p>When we first wrote <code>CustomerTransactionsIT</code>, we spied <code>OutboxRepository</code> (a <code>@Transactional</code> bean, so a proxy) and stubbed it with <code>doThrow(...).when(outboxRepository).insert(any())</code>. <code>when(...)</code> hands back the <em>proxy</em>, so <code>.insert(any())</code> ran the transaction interceptor first and blew up with "No existing transaction found for propagation 'mandatory'". Mockito was left with an unfinished stubbing that corrupted the next test. The fix was to spy a bean that isn't proxied, <code>CustomerEventOutbox</code>. Proxies are invisible right up until they aren't.</p>
+</div>
+<p><b>When not to.</b> When the cross-cutting behaviour is really part of the logic and you want it visible. That's why the <code>OutboxRelay</code> uses a <code>TransactionTemplate</code> instead (next family). Also avoid annotating <code>private</code> methods or calling annotated methods on <code>this</code>: both silently skip the proxy.</p>
+<p><b>Where we met it.</b> <a href="05-transactions.html#spring-proxy">Chapter 5</a>.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">Spot the pattern #1: In the Angular app, <code>provideHttpClient(withInterceptors([authInterceptor]))</code> registers a function that receives every request and either calls <code>next(req)</code> or <code>next(req.clone(...))</code>. Which pattern is that?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Decorator: it wraps HttpClient in a new class</button>
+    <button data-k="b" type="button">Chain of Responsibility: each interceptor handles the request and passes it to the next link</button>
+    <button data-k="c" type="button">Observer: the interceptor subscribes to HTTP events</button>
+  </div>
+  <p class="explain">Each interceptor gets the request plus a <code>next</code> handler, does its bit, and passes it on (or short-circuits). That's exactly the shape of the servlet filter chain in the backend, which is why the next family starts with it. Decorator is a close cousin (both wrap behaviour around a call), but an ordered list of handlers each deciding whether to forward is the textbook Chain of Responsibility.</p>
+</div>
+
+<h2 id="behavioral">Behavioral patterns: who decides, who does the work</h2>
+
+<h3 id="strategy">Strategy (twice: by qualifier, and by registry)</h3>
+<p><b>The problem.</b> Several interchangeable ways to do the same job, and you want to pick one without <code>if/else</code> spreading through the callers. Strategy puts each way behind a common interface; the caller holds the interface and doesn't care which implementation it got.</p>
+<p>We have two flavours, and the difference is worth seeing.</p>
+<p><b>Flavour 1: chosen at wiring time.</b> <code>CustomerDao</code> has three implementations: JDBC, JPA, and an in-memory list. Spring's <code>@Qualifier</code> picks one per client, once, at startup.</p>
+<p><b>Where it lives.</b> <code>backend/src/main/java/com/amigoscode/customer/CustomerDao.java</code>, <code>CustomerJDBCDataAccessService.java</code> (<code>@Repository("jdbc")</code>), <code>CustomerJPADataAccessService.java</code> (<code>"jpa"</code>), <code>CustomerListDataAccessService.java</code> (<code>"list"</code>).</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Open <code>CustomerDao.java</code> (<kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>), put the cursor on <code>CustomerDao</code> and press <kbd>g</kbd><kbd>I</kbd>: jdtls lists all three implementations, which is the Strategy family at a glance</li>
+  <li>On <code>@Qualifier("jdbc")</code> in <code>CustomerService</code>, <kbd>c</kbd><kbd>i</kbd><kbd>"</kbd> then type <code>jpa</code> to swap strategies; <kbd>u</kbd> undoes it</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>selectCustomerById</code> shows every caller of the strategy method</li>
+</ul></div>
+
+<figure class="diagram">
+<svg viewBox="0 0 780 280" role="img" aria-label="Strategy pattern with qualifiers. CustomerService depends on the CustomerDao interface with qualifier jdbc and receives the JDBC implementation. CustomerUserDetailsService depends on CustomerDao with qualifier jpa and receives the JPA implementation. A third list implementation exists for teaching.">
+  <defs>
+    <marker id="p18st1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="p18st2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="24" width="200" height="56" rx="8"/>
+  <text class="lbl" x="120" y="57" text-anchor="middle">CustomerService</text>
+  <rect class="box" x="560" y="24" width="200" height="56" rx="8"/>
+  <text class="lbl" x="660" y="57" text-anchor="middle">CustomerUserDetailsService</text>
+  <rect class="box hl" x="290" y="24" width="200" height="56" rx="8"/>
+  <text class="sm" x="390" y="45" text-anchor="middle">«interface»</text>
+  <text class="ttl" x="390" y="66" text-anchor="middle">CustomerDao</text>
+  <path class="ln" d="M220 52H286" marker-end="url(#p18st1)"/>
+  <path class="ln" d="M560 52H494" marker-end="url(#p18st1)"/>
+  <text class="sm" x="253" y="44" text-anchor="middle">uses</text>
+  <text class="sm" x="527" y="44" text-anchor="middle">uses</text>
+  <rect class="box sky" x="20" y="190" width="220" height="60" rx="8"/>
+  <text class="ttl" x="130" y="216" text-anchor="middle">JDBC</text>
+  <text class="sm" x="130" y="236" text-anchor="middle">@Repository("jdbc") · JdbcTemplate</text>
+  <rect class="box sky" x="280" y="190" width="220" height="60" rx="8"/>
+  <text class="ttl" x="390" y="216" text-anchor="middle">JPA</text>
+  <text class="sm" x="390" y="236" text-anchor="middle">@Repository("jpa") · Spring Data</text>
+  <rect class="box" x="540" y="190" width="220" height="60" rx="8"/>
+  <text class="ttl" x="650" y="216" text-anchor="middle">List</text>
+  <text class="sm" x="650" y="236" text-anchor="middle">@Repository("list") · in memory</text>
+  <path class="ln" d="M130 190V140H650V190"/>
+  <path class="ln" d="M390 190V96"/>
+  <path class="box" d="M390 82L382 96H398Z"/>
+  <text class="sm" x="400" y="132">implements</text>
+  <path class="ln acc dash" d="M70 80V186" marker-end="url(#p18st2)"/>
+  <text class="lbl acc" x="78" y="112">@Qualifier("jdbc")</text>
+  <path class="ln acc dash" d="M700 80L460 186" marker-end="url(#p18st2)"/>
+  <text class="lbl acc" x="600" y="112">@Qualifier("jpa")</text>
+</svg>
+<figcaption>Two clients, one interface, three strategies. The dashed orange arrows are what Spring actually injects. Swapping the API to JPA is a one-word change in <code>CustomerService</code>'s constructor.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java and CustomerUserDetailsService.java (constructors, trimmed)</figcaption>
+<pre><code class="language-java">public CustomerService(@Qualifier("jdbc") CustomerDao customerDao, /* … */) { … }
+
+public CustomerUserDetailsService(@Qualifier("jpa") CustomerDao customerDao) { … }</code></pre></figure>
+
+<p><b>Flavour 2: chosen per call, from a registry.</b> In the notification-service, each event type needs different wording. One <code>NotificationTemplate</code> implementation per type, and an <code>EnumMap</code> picks the right one for every event at runtime. Spring hands the factory <em>all</em> template beans as a <code>List</code>; the factory indexes them and refuses to start if a type is missing or doubled. Adding a new kind of notification means adding one <code>@Component</code>. No <code>switch</code> to edit.</p>
+<p><b>Where it lives.</b> <code>notification-service/src/main/java/com/amigoscode/notification/notification/template/</code> (<code>NotificationTemplate</code>, <code>WelcomeTemplate</code>, <code>ProfileUpdatedTemplate</code>, <code>GoodbyeTemplate</code>) and <code>notification/NotificationFactory.java</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 820 250" role="img" aria-label="Strategy registry. A CustomerEvent enters NotificationFactory.create. The factory looks up the event type in an EnumMap and delegates wording to WelcomeTemplate, ProfileUpdatedTemplate or GoodbyeTemplate, then returns a Notification entity.">
+  <defs>
+    <marker id="p18rg1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="p18rg2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="95" width="150" height="56" rx="8"/>
+  <text class="lbl" x="95" y="119" text-anchor="middle">CustomerEvent</text>
+  <text class="sm" x="95" y="137" text-anchor="middle">type = REGISTERED</text>
+  <rect class="box hl" x="230" y="40" width="250" height="170" rx="10"/>
+  <text class="ttl" x="355" y="66" text-anchor="middle">NotificationFactory</text>
+  <text class="sm" x="355" y="84" text-anchor="middle">EnumMap&lt;CustomerEventType, Template&gt;</text>
+  <rect class="box" x="250" y="98" width="210" height="28" rx="5"/>
+  <text class="lbl acc" x="260" y="117">REGISTERED → Welcome</text>
+  <rect class="box" x="250" y="132" width="210" height="28" rx="5"/>
+  <text class="lbl" x="260" y="151">UPDATED → ProfileUpdated</text>
+  <rect class="box" x="250" y="166" width="210" height="28" rx="5"/>
+  <text class="lbl" x="260" y="185">DELETED → Goodbye</text>
+  <path class="ln acc" d="M170 123H226" marker-end="url(#p18rg2)"/>
+  <text class="sm" x="198" y="114" text-anchor="middle">create()</text>
+  <rect class="box sky" x="540" y="40" width="160" height="40" rx="8"/>
+  <text class="lbl" x="620" y="65" text-anchor="middle">WelcomeTemplate</text>
+  <rect class="box sky" x="540" y="104" width="160" height="40" rx="8"/>
+  <text class="lbl" x="620" y="129" text-anchor="middle">ProfileUpdatedTemplate</text>
+  <rect class="box sky" x="540" y="168" width="160" height="40" rx="8"/>
+  <text class="lbl" x="620" y="193" text-anchor="middle">GoodbyeTemplate</text>
+  <path class="ln acc" d="M460 112L536 64" marker-end="url(#p18rg2)"/>
+  <text class="sm" x="500" y="78" text-anchor="middle">subject(), message()</text>
+  <rect class="box" x="720" y="150" width="90" height="56" rx="8"/>
+  <text class="lbl" x="765" y="174" text-anchor="middle">Notification</text>
+  <text class="sm" x="765" y="192" text-anchor="middle">entity</text>
+  <path class="ln" d="M480 205C600 236 700 226 740 210" marker-end="url(#p18rg1)"/>
+  <text class="sm" x="610" y="240" text-anchor="middle">returns</text>
+</svg>
+<figcaption>The Factory decides <em>what</em> to build; the Strategy decides <em>how it's worded</em>. The map is filled once from every <code>NotificationTemplate</code> bean, and startup fails if an event type has no template.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationFactory.java (trimmed)</figcaption>
+<pre><code class="language-java">@Component
+public class NotificationFactory {
+
+    private final Map&lt;CustomerEventType, NotificationTemplate&gt; templates;
+    private final Clock clock;
+
+    public NotificationFactory(List&lt;NotificationTemplate&gt; templates, Clock clock) {
+        this.clock = clock;
+        this.templates = new EnumMap&lt;&gt;(CustomerEventType.class);
+        for (NotificationTemplate template : templates) {
+            NotificationTemplate previous = this.templates.put(template.eventType(), template);
+            if (previous != null) {
+                throw new IllegalStateException("Two templates registered for " + template.eventType());
+            }
+        }
+        List&lt;CustomerEventType&gt; missing = Arrays.stream(CustomerEventType.values())
+                .filter(type -&gt; !this.templates.containsKey(type))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException("No NotificationTemplate for event types " + missing);
+        }
+    }
+
+    public Notification create(CustomerEvent event) {
+        NotificationTemplate template = templates.get(event.type());
+        return new Notification(event.eventId(), event.customerId(), event.email(), event.name(),
+                template.notificationType(), template.subject(event), template.message(event),
+                Instant.now(clock));
+    }
+}</code></pre></figure>
+<div class="callout tip">
+  <p class="t">Tip: fail at startup, not at 3 a.m.</p>
+  <p>That "missing template" check is the quiet hero here. Without it, adding <code>CUSTOMER_SUSPENDED</code> to the enum and forgetting the template would produce a <code>NullPointerException</code> on the first real event, in production, inside a Kafka listener, which would then retry and dead-letter it. With it, the app refuses to boot and your CI tells you immediately.</p>
+</div>
+<p><b>When not to.</b> If there are two cases and they'll never grow, an <code>if</code> or a Java <code>switch</code> expression over a sealed type is clearer and the compiler checks exhaustiveness for free. And the <code>"list"</code> DAO is honest about its status: it's a teaching artifact from the original course. In a real codebase you'd delete a Strategy implementation nobody uses.</p>
+<p><b>Where we met it.</b> <a href="02-spring-boot-4.html#strategy">Chapter 2</a> mentions the DAO; <a href="08-notification-service.html#strategy">Chapter 8</a> builds the registry.</p>
+
+<h3 id="template-method">Template Method and callbacks</h3>
+<p><b>The problem.</b> Most of JDBC is boilerplate: get a connection, prepare a statement, bind parameters, execute, loop over the result set, translate <code>SQLException</code>, close everything in the right order even when something fails. Only one bit differs per query: "turn this row into an object". Template Method fixes the skeleton of an algorithm and lets you fill in just the step that varies. Classic GoF does it with an abstract method in a subclass; Spring's modern take passes the step in as a <strong>callback</strong> object or lambda.</p>
+<p><b>Where it lives.</b> <code>backend/src/main/java/com/amigoscode/customer/CustomerRowMapper.java</code> (the step) and <code>CustomerJDBCDataAccessService.java</code> (the call); <code>outbox/OutboxRepository.java</code> uses a lambda <code>RowMapper</code>; <code>outbox/OutboxRelay.java</code> passes a callback to <code>TransactionTemplate.execute</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRowMapper.java (trimmed) and its caller</figcaption>
+<pre><code class="language-java">// Template Method / callback: JdbcTemplate owns the JDBC boilerplate and calls
+// mapRow() for each row of the ResultSet.
+@Component
+public class CustomerRowMapper implements RowMapper&lt;Customer&gt; {
+    @Override
+    public Customer mapRow(ResultSet rs, int rowNum) throws SQLException {
+        Customer customer = new Customer(rs.getInt("id"), rs.getString("name"), rs.getString("email"),
+                rs.getString("password"), rs.getInt("age"),
+                Gender.valueOf(rs.getString("gender")), rs.getString("profile_image_id"));
+        customer.setVersion(rs.getInt("version"));
+        return customer;
+    }
+}
+
+// CustomerJDBCDataAccessService
+return jdbcTemplate.query(sql, customerRowMapper, id).stream().findFirst();</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRelay.java (excerpt)</figcaption>
+<pre><code class="language-java">Integer sent = transactionTemplate.execute(status -&gt; {
+    // at most ONE row per customer: the oldest unpublished one, and only once it is due
+    List&lt;OutboxMessage&gt; batch = outboxRepository.lockUnpublishedBatch(properties.batchSize());
+    int count = 0;
+    for (OutboxMessage message : batch) {
+        if (!publish(message)) {
+            break;          // one failed send usually means Kafka is down: stop, retry later
+        }
+        count++;
+    }
+    return count;
+});</code></pre></figure>
+<p><code>TransactionTemplate</code> is the explicit twin of the <code>@Transactional</code> proxy: the template begins, calls your lambda, commits, or rolls back if the lambda throws. The boundary is right there on screen, and there's no proxy to bypass. The relay chose it on purpose.</p>
+<p><b>When not to.</b> Inheritance-based Template Method (an abstract base class with hooks) gets brittle fast: subclasses depend on the base class's call order, and you can only inherit once. Prefer the callback flavour, as Spring does. The <code>SeleniumPage</code> base class in the E2E suite is a gentle, acceptable use: it provides helpers, not a rigid skeleton.</p>
+<p><b>Where we met it.</b> <a href="04-backend-testing.html#persistence">Chapter 4</a> (row mapper tests), <a href="05-transactions.html#programmatic">Chapter 5</a> (<code>TransactionTemplate</code>).</p>
+
+<h3 id="chain">Chain of Responsibility</h3>
+<p><b>The problem.</b> Every HTTP request needs several independent checks: CORS, "is there a token?", "is this user allowed here?", "turn auth failures into a 401". Hard-coding them in one method would be a mess, and different endpoints need different subsets. A chain lines up small handlers; each one does its job and either passes the request to the next link or stops it.</p>
+<p><b>Where it lives.</b> Backend: <code>backend/src/main/java/com/amigoscode/security/SecurityFilterChainConfig.java</code> builds the chain and inserts <code>jwt/JWTAuthenticationFilter.java</code>. Angular: <code>frontend/angular/src/app/services/interceptor/auth.interceptor.ts</code>, registered in <code>app.config.ts</code>.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 880 250" role="img" aria-label="Chain of Responsibility. A request passes through the CORS filter, then the JWT authentication filter, which sets the security context if a valid bearer token is present and otherwise just passes the request on, then the authorization filter which allows or rejects, and finally reaches the controller. A rejected request goes to the authentication entry point which writes 401.">
+  <defs>
+    <marker id="p18ch1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="p18ch2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="10" y="70" width="100" height="60" rx="8"/>
+  <text class="lbl" x="60" y="97" text-anchor="middle">request</text>
+  <text class="sm" x="60" y="115" text-anchor="middle">Bearer eyJ…</text>
+  <rect class="box" x="150" y="70" width="130" height="60" rx="8"/>
+  <text class="lbl" x="215" y="97" text-anchor="middle">CorsFilter</text>
+  <text class="sm" x="215" y="115" text-anchor="middle">preflight, headers</text>
+  <rect class="box hl" x="320" y="70" width="170" height="60" rx="8"/>
+  <text class="lbl acc" x="405" y="97" text-anchor="middle">JWTAuthenticationFilter</text>
+  <text class="sm" x="405" y="115" text-anchor="middle">valid token? set context</text>
+  <rect class="box" x="530" y="70" width="150" height="60" rx="8"/>
+  <text class="lbl" x="605" y="97" text-anchor="middle">AuthorizationFilter</text>
+  <text class="sm" x="605" y="115" text-anchor="middle">permitAll / authenticated</text>
+  <rect class="box sky" x="720" y="70" width="150" height="60" rx="8"/>
+  <text class="lbl" x="795" y="97" text-anchor="middle">CustomerController</text>
+  <text class="sm" x="795" y="115" text-anchor="middle">finally, your code</text>
+  <path class="ln" d="M110 100H146" marker-end="url(#p18ch1)"/>
+  <path class="ln" d="M280 100H316" marker-end="url(#p18ch1)"/>
+  <path class="ln acc" d="M490 100H526" marker-end="url(#p18ch2)"/>
+  <path class="ln" d="M680 100H716" marker-end="url(#p18ch1)"/>
+  <text class="sm" x="508" y="90" text-anchor="middle">next</text>
+  <rect class="box" x="530" y="180" width="150" height="50" rx="8"/>
+  <text class="lbl" x="605" y="203" text-anchor="middle">entry point</text>
+  <text class="sm" x="605" y="220" text-anchor="middle">writes 401 ApiError</text>
+  <path class="ln dash" d="M605 130V176" marker-end="url(#p18ch1)"/>
+  <text class="sm" x="612" y="158">rejected</text>
+  <text class="sm" x="405" y="160" text-anchor="middle">no header? pass it on untouched;</text>
+  <text class="sm" x="405" y="176" text-anchor="middle">the authorization link decides</text>
+  <text class="sm" x="440" y="40" text-anchor="middle">addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)</text>
+</svg>
+<figcaption>Simplified: the real Spring Security chain has more links (security context, exception translation and so on). Our filter is one link; it never rejects anything itself, it only adds identity. The decision belongs to a later link.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTAuthenticationFilter.java (trimmed)</figcaption>
+<pre><code class="language-java">String authHeader = request.getHeader("Authorization");
+if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+    filterChain.doFilter(request, response);      // not my business: next link
+    return;
+}
+String jwt = authHeader.substring(7);
+String subject = jwtUtil.getSubject(jwt);
+if (subject != null &amp;&amp; SecurityContextHolder.getContext().getAuthentication() == null) {
+    UserDetails userDetails = userDetailsService.loadUserByUsername(subject);
+    if (jwtUtil.isTokenValid(jwt, userDetails.getUsername())) {
+        // … build the authentication token and put it in the SecurityContext
+    }
+}
+filterChain.doFilter(request, response);</code></pre></figure>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>Split the two links side by side: open <code>SecurityFilterChainConfig.java</code>, press <kbd>Space</kbd><kbd>|</kbd>, then <kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>JWTAuthenticationFilter</code> in the new window</li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to move between them; <kbd>g</kbd><kbd>d</kbd> on <code>OncePerRequestFilter</code> to read the chain's base class, <kbd>Ctrl</kbd>+<kbd>o</kbd> to come back</li>
+  <li><kbd>*</kbd> on <code>filterChain</code> highlights every "pass it on" in the method; <kbd>n</kbd> walks through them</li>
+</ul></div>
+<figure class="code"><figcaption>frontend/angular/src/app/services/interceptor/auth.interceptor.ts</figcaption>
+<pre><code class="language-typescript">export const authInterceptor: HttpInterceptorFn = (req, next) =&gt; {
+  const token = getStoredToken();
+  if (!token) {
+    return next(req);
+  }
+  return next(req.clone({ setHeaders: { Authorization: `Bearer ${token}` } }));
+};</code></pre></figure>
+<p>Same shape on both sides of the wire: a handler, the thing being handled, and a <code>next</code>. Note the Angular one clones the request instead of mutating it, because <code>HttpRequest</code> is immutable. It's a nice habit for any chain: links shouldn't change things behind each other's backs.</p>
+<p><b>When not to.</b> Chains are hard to debug when order matters and isn't obvious. "Why is my filter not running?" is usually "it's after the one that rejected the request". Keep links few and independent, and when two links must run in a specific order, say so in a comment next to <code>addFilterBefore</code>.</p>
+<p><b>Where we met it.</b> <a href="02-spring-boot-4.html#security">Chapter 2</a> (backend), <a href="12-angular.html#interceptor-guard">Chapter 12</a> (Angular).</p>
+
+<h2 id="enterprise">Enterprise and data patterns</h2>
+
+<h3 id="repository">Repository and DAO</h3>
+<p><b>The problem.</b> Business code shouldn't be littered with SQL strings and result-set loops. Put data access behind an object that speaks the domain's language: <code>selectCustomerById</code>, <code>existsCustomerWithEmail</code>. Fowler distinguishes the two names (a DAO is a table gateway; a Repository pretends to be an in-memory collection of aggregates), but in Spring land they blur, and that's fine.</p>
+<p><b>Where it lives.</b> <code>backend/.../customer/CustomerDao.java</code> (DAO interface, three implementations), <code>customer/CustomerRepository.java</code> (Spring Data), <code>outbox/OutboxRepository.java</code> (hand-written JDBC); <code>notification-service/.../notification/NotificationRepository.java</code> and <code>inbox/ProcessedEventRepository.java</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerRepository.java (trimmed)</figcaption>
+<pre><code class="language-java">public interface CustomerRepository extends JpaRepository&lt;Customer, Integer&gt; {
+    boolean existsCustomerByEmail(String email);
+    Optional&lt;Customer&gt; findCustomerByEmail(String email);
+    @Modifying(clearAutomatically = true)
+    @Query("UPDATE Customer c SET c.profileImageId = ?1 WHERE c.id = ?2")
+    int updateProfileImageId(String profileImageId, Integer customerId);
+}</code></pre></figure>
+<p>There's no implementation class. Spring Data reads the method names and writes the queries (that's itself a Proxy, generated at startup).</p>
+<p><b>When not to.</b> Don't wrap a Spring Data repository in a DAO that forwards every call one-to-one; that's what <code>CustomerJPADataAccessService</code> mostly does, and it only exists because the course wanted three swappable strategies. In a fresh project I'd use the repository directly from the service. And ArchUnit keeps controllers away from repositories entirely (<a href="04-backend-testing.html#archunit">Chapter 4</a>).</p>
+<p><b>Where we met it.</b> <a href="04-backend-testing.html#persistence">Chapter 4</a>.</p>
+
+<h3 id="dto">Data Transfer Object + Mapper</h3>
+<p><b>The problem.</b> The <code>Customer</code> entity has a password hash, JPA annotations, a version column and Spring Security interfaces. Serialising it straight to JSON would leak the hash and tie your public API to your table layout. A DTO is a dumb, purpose-built shape for crossing a boundary; a Mapper converts.</p>
+<p><b>Where it lives.</b> <code>backend/.../customer/CustomerDTO.java</code> (a record) and <code>customer/CustomerDTOMapper.java</code>; <code>notification-service/.../notification/NotificationResponse.java</code> with its static <code>from(Notification)</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerDTOMapper.java (trimmed)</figcaption>
+<pre><code class="language-java">// DTO + Mapper: the entity (with password hash, JPA annotations) never leaves the
+// service layer; controllers only see the CustomerDTO record.
+@Service
+public class CustomerDTOMapper implements Function&lt;Customer, CustomerDTO&gt; {
+    @Override
+    public CustomerDTO apply(Customer customer) {
+        return new CustomerDTO(customer.getId(), customer.getName(), customer.getEmail(),
+                customer.getGender(), customer.getAge(),
+                customer.getAuthorities().stream().map(GrantedAuthority::getAuthority)
+                        .collect(Collectors.toList()),
+                customer.getUsername(), customer.getProfileImageId());
+    }
+}</code></pre></figure>
+<p>Implementing <code>Function</code> is a neat trick: the service can write <code>.map(customerDTOMapper)</code> in a stream.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: a DTO is a contract, so test it like one</p>
+  <p><code>NotificationResponse</code> exposes the field <code>type</code> as the notification-service's own <code>NotificationType</code> enum (<code>WELCOME</code>, <code>PROFILE_UPDATED</code>, <code>GOODBYE</code>), while both frontends key their icons and labels on the <em>event</em> names (<code>CUSTOMER_REGISTERED</code> and friends; see <code>frontend/react/src/components/notifications/notificationTypes.js</code>). Every unit test on both sides was green because each side mocked the other with its own assumption. The full-stack journey in <a href="14-e2e-fullstack.html">Chapter 14</a> is what exposed it, on its very first run (the proving test in <code>e2e-tests/.../playwright/CustomerJourneyPlaywrightE2E.java</code> was tagged <code>known-bug</code> while the fix was made). A consumer-driven contract test would have caught it much earlier; that's a graduation mission in <a href="20-cicd-next.html#pact">Chapter 20</a>.</p>
+</div>
+<p><b>When not to.</b> For an internal admin tool where the entity <em>is</em> the API and nobody else consumes it, a DTO per entity is busywork. And don't hand-write mappers for forty fields; that's what MapStruct is for.</p>
+<p><b>Where we met it.</b> <a href="08-notification-service.html#rest">Chapter 8</a>, and the original course.</p>
+
+<h3 id="unit-of-work">Unit of Work</h3>
+<p><b>The problem.</b> You load three entities, change two, add one. Who remembers what changed, and in what order should the SQL go out? A Unit of Work tracks every object loaded or created during a business transaction and writes all the changes at the end, in one go. In JPA it has a famous name: the <strong>persistence context</strong>, managed by the <code>EntityManager</code>.</p>
+<p><b>Where it lives.</b> Not in a class you wrote, but in how you use JPA: <code>backend/.../customer/CustomerJPADataAccessService.java</code> (<code>customerRepository.save(update)</code>), and in the notification-service, <code>NotificationService.handle</code>, where <code>processedEvents.saveAndFlush(...)</code> deliberately flushes the unit of work early.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationService.java (excerpt)</figcaption>
+<pre><code class="language-java">@Transactional
+public Optional&lt;Notification&gt; handle(CustomerEvent event) {
+    if (processedEvents.existsById(event.eventId())) {
+        return Optional.empty();
+    }
+    // flush now: if a concurrent duplicate already inserted this event_id,
+    // the PK violation happens HERE, before we save or send anything
+    processedEvents.saveAndFlush(new ProcessedEvent(event.eventId(), event.type(), Instant.now(clock)));
+    Notification saved = notifications.save(factory.create(event));
+    sender.send(saved);
+    return Optional.of(saved);
+}</code></pre></figure>
+<p>(The comment about flushing is mine, for this guide; the repo's Javadoc above the method explains the same steps.) Normally the persistence context waits until commit to send SQL. <code>saveAndFlush</code> forces the INSERT out immediately so the database's primary key can veto a duplicate before we've done anything else. And when a method is <code>@Transactional(readOnly = true)</code>, Hibernate skips dirty checking entirely: the unit of work has nothing to track. That's why our query methods say so.</p>
+<p><b>When not to.</b> The JDBC DAO doesn't have one and doesn't need one: each statement goes out immediately and the transaction is the only "unit". Unit of Work pays off when you modify object graphs; for single-row updates it's invisible overhead and a source of surprises ("why didn't my change hit the DB yet?").</p>
+<p><b>Where we met it.</b> <a href="05-transactions.html#readonly">Chapter 5</a> (readOnly), <a href="08-notification-service.html#idempotent">Chapter 8</a>.</p>
+
+<h3 id="optimistic-lock">Optimistic Offline Lock</h3>
+<p><b>The problem.</b> Two admins open the same customer, both edit, both save. Without protection the second save silently overwrites the first: the lost update. Locking the row while someone stares at a form for ten minutes is out of the question. Optimistic Offline Lock adds a version number: read it with the data, and only write if it hasn't changed. Zero rows updated means someone beat you, and you tell the user.</p>
+<p><b>Where it lives.</b> <code>backend/.../customer/Customer.java</code> (<code>@Version</code>), <code>CustomerJDBCDataAccessService.updateCustomer</code> (by hand), <code>exception/DefaultExceptionHandler.java</code> (maps it to HTTP 409).</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerJDBCDataAccessService.java (trimmed)</figcaption>
+<pre><code class="language-java">var sql = """
+        UPDATE customer
+        SET name    = COALESCE(?, name),
+            email   = COALESCE(?, email),
+            age     = COALESCE(?, age),
+            version = version + 1
+        WHERE id = ? AND version = ?
+        """;
+int updated = jdbcTemplate.update(sql, update.getName(), update.getEmail(), update.getAge(),
+        update.getId(), update.getVersion());
+if (updated == 0) {
+    throw new OptimisticLockingFailureException(
+            "customer [%s] was updated or deleted by another transaction (expected version %s)"
+                    .formatted(update.getId(), update.getVersion()));
+}</code></pre></figure>
+<p><b>When not to.</b> When conflicts are frequent (a hot counter, a ticket inventory), optimistic locking turns into a retry storm. Use an atomic <code>UPDATE … SET n = n - 1 WHERE n &gt; 0</code> or a pessimistic lock instead. And for a true "offline" lock across an HTTP round trip, the version must travel to the client and back; ours is checked within one request, which protects concurrent requests but not two browser tabs. That's a nice extension to try.</p>
+<p><b>Where we met it.</b> <a href="05-transactions.html#optimistic">Chapter 5</a>.</p>
+
+<h2 id="messaging">Messaging patterns: surviving the network</h2>
+<p>These five work as a team. One picture first, then each one.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 300" role="img" aria-label="Messaging patterns as one flow. In the API, the customer row and an outbox row commit in one transaction: Transactional Outbox. The relay publishes to the customer.events topic: Publish-Subscribe. The notification service consumes; it records the event id in processed_event and writes the notification in one transaction: Idempotent Consumer. Failures are retried with exponential backoff, and records that still fail go to customer.events.DLT: Dead Letter Channel.">
+  <defs>
+    <marker id="p18ms1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="p18ms2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="40" width="230" height="160" rx="12"/>
+  <text class="ttl" x="35" y="64">amigoscode-api</text>
+  <rect class="box hl" x="35" y="78" width="200" height="56" rx="8"/>
+  <text class="lbl" x="45" y="100">customer row</text>
+  <text class="lbl acc" x="45" y="122">+ outbox_event row</text>
+  <text class="sm" x="135" y="152" text-anchor="middle">one DB transaction</text>
+  <rect class="box" x="35" y="160" width="200" height="30" rx="6"/>
+  <text class="lbl" x="45" y="180">OutboxRelay (poll)</text>
+  <rect class="box sky" x="335" y="70" width="190" height="80" rx="12"/>
+  <text class="ttl" x="430" y="100" text-anchor="middle">customer.events</text>
+  <text class="sm" x="430" y="120" text-anchor="middle">3 partitions, key = customerId</text>
+  <rect class="box" x="335" y="215" width="190" height="50" rx="10"/>
+  <text class="lbl" x="430" y="245" text-anchor="middle">customer.events.DLT</text>
+  <rect class="box" x="610" y="40" width="270" height="200" rx="12"/>
+  <text class="ttl" x="625" y="64">notification-service</text>
+  <rect class="box" x="625" y="78" width="240" height="30" rx="6"/>
+  <text class="lbl" x="635" y="98">@KafkaListener (group)</text>
+  <rect class="box hl" x="625" y="118" width="240" height="56" rx="8"/>
+  <text class="lbl acc" x="635" y="140">INSERT processed_event (PK)</text>
+  <text class="lbl" x="635" y="162">INSERT notification</text>
+  <rect class="box" x="625" y="186" width="240" height="40" rx="6"/>
+  <text class="lbl" x="635" y="203">DefaultErrorHandler</text>
+  <text class="sm" x="635" y="219">1 s, 2 s, 4 s … then recover</text>
+  <path class="ln acc" d="M235 175H290V110H331" marker-end="url(#p18ms2)"/>
+  <text class="lbl acc" x="262" y="96">① outbox</text>
+  <path class="ln acc" d="M525 100H621" marker-end="url(#p18ms2)"/>
+  <text class="lbl acc" x="573" y="88" text-anchor="middle">② pub/sub</text>
+  <path class="ln dash" d="M625 210H560V240H529" marker-end="url(#p18ms1)"/>
+  <text class="sm" x="560" y="275" text-anchor="middle">④ dead letter</text>
+  <text class="lbl acc" x="745" y="262" text-anchor="middle">③ idempotent consumer</text>
+  <text class="sm" x="135" y="225" text-anchor="middle">at-least-once out …</text>
+  <text class="sm" x="745" y="282" text-anchor="middle">… deduped in = effectively once</text>
+</svg>
+<figcaption>The outbox guarantees nothing is lost on the way out, at the price of occasional duplicates. The idempotent consumer makes duplicates harmless. Retry handles the transient failures, and the dead letter channel makes sure a hopeless message can't block everyone behind it.</figcaption>
+</figure>
+
+<h3 id="outbox">Transactional Outbox</h3>
+<p><b>The problem.</b> "Save the customer, then send to Kafka" is two writes to two systems with no shared transaction. Crash between them and you've either lost an event or announced a customer who doesn't exist. The outbox writes the event as a row in the <em>same</em> database transaction as the business change, and a relay ships rows to Kafka afterwards.</p>
+<p><b>Where it lives.</b> <code>backend/.../customer/event/CustomerEventOutbox.java</code> (write side), <code>outbox/OutboxRepository.java</code>, <code>outbox/OutboxRelay.java</code> (read side), <code>outbox/OutboxCleanup.java</code>, table <code>outbox_event</code>.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/outbox/OutboxRepository.java (excerpt)</figcaption>
+<pre><code class="language-java">/**
+ * MANDATORY: an outbox row written outside the business transaction would
+ * defeat the whole pattern, so fail loudly if there is no transaction.
+ */
+@Transactional(propagation = Propagation.MANDATORY)
+public void insert(OutboxMessage message) {
+    jdbcTemplate.update("""
+                    INSERT INTO outbox_event (id, aggregate_type, aggregate_id, event_type, payload)
+                    VALUES (?, ?, ?, ?, ?::jsonb)
+                    """,
+            message.id(), message.aggregateType(), message.aggregateId(),
+            message.eventType(), message.payload());
+}</code></pre></figure>
+<p>I love that <code>MANDATORY</code>. It turns "someone forgot the transaction" from a subtle data bug into a loud exception. That's a pattern enforcing itself.</p>
+<p><b>When not to.</b> If losing the occasional event is genuinely acceptable (analytics pings, cache warm-ups), fire-and-forget is simpler. And at high volume, a polling relay becomes a load on the database; that's when you graduate to change data capture (<a href="07-kafka-outbox.html#cdc">Chapter 7</a>, and a mission in <a href="20-cicd-next.html#debezium">Chapter 20</a>).</p>
+<p><b>Where we met it.</b> <a href="07-kafka-outbox.html#outbox">Chapter 7</a>.</p>
+
+<h3 id="idempotent-consumer">Idempotent Consumer (Inbox)</h3>
+<p><b>The problem.</b> At-least-once delivery means the same event can arrive twice. Processing it twice means two welcome emails. The consumer records each processed <code>eventId</code> in a table with a primary key, in the same transaction as the side effect. A duplicate either gets skipped by the pre-check or fails on the key and rolls back.</p>
+<p><b>Where it lives.</b> <code>notification-service/.../inbox/ProcessedEvent.java</code>, <code>notification/NotificationService.java</code> (excerpt in <a href="#unit-of-work">Unit of Work</a>), migration <code>V1__Create_notification_tables.sql</code>.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/inbox/ProcessedEvent.java (trimmed)</figcaption>
+<pre><code class="language-java">@Entity
+@Table(name = "processed_event")
+public class ProcessedEvent implements Persistable&lt;UUID&gt; {
+
+    @Id
+    @Column(name = "event_id")
+    private UUID eventId;
+
+    @Transient
+    private boolean isNew = true;
+
+    @Override
+    public boolean isNew() { return isNew; }   // so save() INSERTs instead of merge()-ing
+    // …
+}</code></pre></figure>
+<p><b>When not to.</b> If the operation is naturally idempotent ("set status to ACTIVE", an upsert keyed by the event), you don't need a separate inbox table. The table earns its keep when the side effect is <em>additive</em>: insert a row, send a message, charge a card.</p>
+<p><b>Where we met it.</b> <a href="08-notification-service.html#idempotent">Chapter 8</a>, proven in <a href="09-testing-events.html#integration">Chapter 9</a>.</p>
+
+<h3 id="retry">Retry with exponential backoff</h3>
+<p><b>The problem.</b> Most failures in distributed systems are transient: a blip, a restart, a lock timeout. Retrying immediately hammers a struggling dependency; never retrying gives up too early. Exponential backoff waits longer each time (1 s, 2 s, 4 s, capped at 10 s here) and stops after a fixed number of attempts. Errors that can't possibly succeed on retry skip the queue.</p>
+<p><b>Where it lives.</b> <code>notification-service/.../kafka/KafkaConfig.java</code>, values in <code>app.kafka.retry.*</code>. The backend's relay has its own small version, <code>outbox/RetryBackoff.java</code>: 0.5 s doubling up to 60 s, with jitter, stored per row as <code>next_attempt_at</code>. Notice the one deliberate difference: the relay has <em>no</em> attempt limit. The consumer can afford to give up because its dead letter topic keeps the message; the relay's row has nowhere better to go, so it retries until Kafka takes it. (It used to stop at 10 attempts; <a href="16-observability.html">Chapter 16</a>'s chaos drill showed why that was a bug.)</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/KafkaConfig.java (excerpt)</figcaption>
+<pre><code class="language-java">var backOff = new ExponentialBackOffWithMaxRetries(retry.maxRetries());
+backOff.setInitialInterval(retry.initialInterval().toMillis());
+backOff.setMultiplier(retry.multiplier());
+backOff.setMaxInterval(retry.maxInterval().toMillis());
+
+var errorHandler = new DefaultErrorHandler(recoverer, backOff);
+// Retrying cannot fix these - go straight to the DLT.
+errorHandler.addNotRetryableExceptions(IllegalArgumentException.class, NullPointerException.class);</code></pre></figure>
+<p><b>When not to.</b> Retrying a non-idempotent operation without an idempotency key multiplies side effects. And in-place retries in a Kafka consumer block the whole partition while waiting; for long backoffs (minutes), use Spring Kafka's non-blocking retry topics instead. Production systems also add <em>jitter</em> (a random spread) so a thousand clients don't retry in lockstep.</p>
+<p><b>Where we met it.</b> <a href="08-notification-service.html#errors">Chapter 8</a>.</p>
+
+<h3 id="dlq">Dead Letter Channel</h3>
+<p><b>The problem.</b> One malformed message (a "poison pill") at the head of a partition, retried forever, blocks every message behind it. A dead letter channel is a side topic where hopeless messages go, with their original bytes and error headers, so the partition moves on and a human can inspect them later.</p>
+<p><b>Where it lives.</b> <code>notification-service/.../kafka/KafkaConfig.java</code>: <code>DeadLetterPublishingRecoverer</code> publishing to <code>customer.events.DLT</code>, plus <code>ErrorHandlingDeserializer</code> in <code>application.yml</code>.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/KafkaConfig.java (excerpt)</figcaption>
+<pre><code class="language-java">return new DeadLetterPublishingRecoverer(deadLetterKafkaTemplate,
+        (record, exception) -&gt; {
+            log.error("Sending record key={} offset={} to {} because: {}", /* … */);
+            return new TopicPartition(props.topic().customerEventsDlt(), record.partition());
+        });</code></pre></figure>
+<p><b>When not to.</b> A DLT nobody monitors is a black hole with good intentions. If you add one, add an alert on its size (Grafana, <a href="16-observability.html">Chapter 16</a>) and a replay tool. Also, don't dead-letter messages whose order matters to later messages without thinking about what the consumer will see next.</p>
+<p><b>Where we met it.</b> <a href="08-notification-service.html#errors">Chapter 8</a>, proven in <a href="09-testing-events.html">Chapter 9</a>.</p>
+
+<h3 id="pubsub">Publish/Subscribe</h3>
+<p><b>The problem.</b> The API shouldn't know or care who's interested in "customer registered". Today it's the notification-service; tomorrow it might be analytics and billing too. Publish/subscribe decouples them: the publisher writes to a topic, and every <em>consumer group</em> gets its own copy of the stream. Within a group, partitions are shared out so the work scales. It's GoF's Observer, grown up and moved across the network.</p>
+<p><b>Where it lives.</b> Topic created in <code>backend/.../outbox/OutboxConfig.java</code>; subscriber in <code>notification-service/.../kafka/CustomerEventListener.java</code>.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/CustomerEventListener.java (excerpt)</figcaption>
+<pre><code class="language-java">@Transactional
+@KafkaListener(
+        id = "customer-events-listener",
+        topics = "${app.kafka.topic.customer-events}",
+        groupId = "notification-service"
+)
+public void onCustomerEvent(@Payload CustomerEvent event,
+                            @Header(KafkaHeaders.RECEIVED_KEY) String key) {
+    notificationService.handle(event);
+}</code></pre></figure>
+<p><b>When not to.</b> When you need an answer. "Is this email taken?" is a question, not an event; asking it over Kafka gives you a slow, complicated RPC. Pub/sub is for facts that already happened. And the contract (<code>CustomerEvent</code>) is now public: other teams depend on it, so treat changes like an API version.</p>
+<p><b>Where we met it.</b> <a href="07-kafka-outbox.html#kafka-101">Chapter 7</a>. Following one event across both services with a trace id (the Correlation Identifier pattern, done by OpenTelemetry) is in <a href="16-observability.html">Chapter 16</a>.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Spot the pattern #2: The relay sends an event to Kafka, the broker acks, and then the app crashes before <code>markPublished</code> commits. On restart the event is sent again. Which pattern makes that harmless?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Dead Letter Channel: the duplicate goes to the DLT</button>
+    <button data-k="b" type="button">Optimistic Offline Lock: the version column rejects the second send</button>
+    <button data-k="c" type="button">Idempotent Consumer: the notification-service sees the same eventId in processed_event and skips it</button>
+  </div>
+  <p class="explain">The outbox is deliberately at-least-once, so duplicates are a <em>designed</em> outcome. The fix lives on the consuming side: the event id is the primary key of <code>processed_event</code>, so the second copy is skipped (or fails on the key and rolls back). The DLT is for messages that can't be processed at all, not for ones that already were.</p>
+</div>
+
+<h2 id="testing">Testing patterns</h2>
+
+<h3 id="singleton">Singleton (singleton containers)</h3>
+<p><b>The problem.</b> Starting Postgres and Kafka takes seconds. Doing it for every test class would make the suite crawl. One instance per JVM, started lazily on first use and shared by everyone, is the classic Singleton, and Testcontainers' docs even call it the "singleton containers pattern".</p>
+<p><b>Where it lives.</b> <code>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java</code>; the notification-service's <code>support/AbstractIntegrationTest.java</code> does the same job; the E2E suite's <code>e2e-tests/.../support/FullStack.java</code> starts the whole system once per run.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/testsupport/SharedContainers.java (trimmed)</figcaption>
+<pre><code class="language-java">public final class SharedContainers {
+
+    public static final PostgreSQLContainer POSTGRES =
+            new PostgreSQLContainer("postgres:19.0-alpine")
+                    .withDatabaseName("amigoscode-test")
+                    .withTmpFs(Map.of("/var/lib/postgresql", "rw"));
+
+    public static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:4.4.0");
+
+    static {
+        Startables.deepStart(POSTGRES, KAFKA).join();   // once per JVM, in parallel
+    }
+
+    private SharedContainers() {
+    }
+}</code></pre></figure>
+<p>Java's class loading gives you thread-safe lazy initialisation for free: the <code>static</code> block runs exactly once, the first time anyone touches the class.</p>
+<p><b>When not to.</b> In production code, a hand-rolled Singleton is global mutable state in disguise and a pain to test. Let Spring manage "one instance" (every bean is a singleton by default) and inject it. Shared test state also has a cost: tests must not depend on each other's data, which is why our tests generate unique emails with Faker.</p>
+<p><b>Where we met it.</b> <a href="04-backend-testing.html#testcontainers">Chapter 4</a>.</p>
+
+<h3 id="page-object">Page Object</h3>
+<p><b>The problem.</b> Browser tests that sprinkle selectors everywhere break all at once when the login form changes. A Page Object wraps one screen: it knows the <em>how</em> (locators, clicks), and tests only say the <em>what</em> (<code>loginAs(email, password)</code>). Methods return the next page, so a test reads like a user journey.</p>
+<p><b>Where it lives.</b> <code>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/</code> (<code>LoginPage</code>, <code>DashboardPage</code>, <code>CustomersPage</code>, <code>SignupPage</code>, <code>ActivityPage</code>) and <code>e2e-tests/.../selenium/pages/</code> with a <code>SeleniumPage</code> base class. The frontend Playwright suites are smaller and use lighter helpers instead (a <code>login()</code> function and a fixture in <code>frontend/angular/e2e/fixtures.ts</code>; a fake backend in <code>frontend/react/e2e/support/mockBackend.js</code>). <a href="14-e2e-fullstack.html">Chapter 14</a> builds the full version.</p>
+<figure class="code"><figcaption>e2e-tests/src/test/java/com/amigoscode/e2e/playwright/pages/LoginPage.java (trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Page Object for "/" (login). Page objects hold the HOW (locators, clicks); tests hold the
+ * WHAT (intent + assertions).
+ */
+public class LoginPage {
+
+    private final Page page;
+
+    public LoginPage open() {
+        page.navigate("/");
+        return this;
+    }
+
+    public DashboardPage loginAs(String email, String password) {
+        page.getByLabel("Email", new Page.GetByLabelOptions().setExact(true)).fill(email);
+        page.getByLabel("Password", new Page.GetByLabelOptions().setExact(true)).fill(password);
+        page.getByRole(AriaRole.BUTTON, new Page.GetByRoleOptions().setName("Login")).click();
+        return new DashboardPage(page);
+    }
+}</code></pre></figure>
+<p><b>When not to.</b> With two or three tests, a helper function is enough (that's exactly the call the frontend suites made). And keep assertions out of page objects, mostly: a page that asserts is a page you can't reuse for the negative case.</p>
+<p><b>Where we met it.</b> <a href="14-e2e-fullstack.html">Chapter 14</a>; the lighter versions in <a href="11-react-testing.html#playwright">Chapter 11</a> and <a href="13-angular-testing.html#playwright">Chapter 13</a>.</p>
+
+<div class="callout tip">
+  <p class="t">Bonus sighting: Strategy in the test harness</p>
+  <p><code>e2e-tests/.../support/app/AppUnderTest.java</code> is an interface with two implementations: <code>JarProcessApp</code> (runs <code>java -jar</code>) and <code>ContainerApp</code> (runs the same jar in Docker). A static <code>create(mode, …)</code> switch picks one from <code>-De2e.apps=container</code>. Its Javadoc literally says "This is the Strategy pattern applied to test infrastructure." Patterns aren't just for production code.</p>
+</div>
+
+<h2 id="frontend">Frontend patterns</h2>
+
+<h3 id="custom-hook">Custom hook (React)</h3>
+<p><b>The problem.</b> The Activity page needs "load, then poll every 5 s, don't stack requests, track which items are new, clean up on unmount". That's stateful logic with effects, and it has nothing to do with how the page looks. A custom hook pulls it out into a reusable, testable function. Components call it and get plain values back.</p>
+<p><b>Where it lives.</b> <code>frontend/react/src/hooks/useNotifications.js</code>, used by <code>src/Notifications.jsx</code>.</p>
+<figure class="code"><figcaption>frontend/react/src/hooks/useNotifications.js (trimmed)</figcaption>
+<pre><code class="language-javascript">export function useNotifications({ intervalMs = POLL_INTERVAL_MS, live = true } = {}) {
+    const [notifications, setNotifications] = useState([]);
+    // … loading, refreshing, error, lastUpdated, newIds
+    const inFlight = useRef(false);
+
+    const refresh = useCallback(async () =&gt; {
+        if (inFlight.current) return; // never stack requests if the server is slow
+        inFlight.current = true;
+        // … fetch, diff ids, set state
+    }, []);
+
+    useEffect(() =&gt; {
+        if (!live) return undefined;
+        const id = setInterval(refresh, intervalMs);
+        return () =&gt; clearInterval(id);
+    }, [live, intervalMs, refresh]);
+
+    return { notifications, loading, refreshing, error, lastUpdated, newIds, refresh };
+}</code></pre></figure>
+<p><b>When not to.</b> Don't extract a hook for <code>useState</code> plus one setter. And if you find yourself writing caching, deduping and retries into hooks by hand across many screens, that's the moment to reach for a data library like TanStack Query instead of growing your own.</p>
+<p><b>Where we met it.</b> <a href="10-react.html#activity">Chapter 10</a>.</p>
+
+<h3 id="context">Context provider (React): DI for components</h3>
+<p><b>The problem.</b> The logged-in customer and <code>login</code>/<code>logOut</code> are needed all over the tree. Passing them through every component's props ("prop drilling") couples components that don't care. A Context provider puts the value at the top; any descendant pulls it with a hook. It's the React flavour of dependency injection, with a <a href="#custom-hook">custom hook</a> as the access point.</p>
+<p><b>Where it lives.</b> <code>frontend/react/src/components/context/AuthContext.jsx</code>.</p>
+<figure class="code"><figcaption>frontend/react/src/components/context/AuthContext.jsx (trimmed)</figcaption>
+<pre><code class="language-jsx">const AuthContext = createContext({});
+
+const AuthProvider = ({ children }) =&gt; {
+    const [customer, setCustomer] = useState(
+        () =&gt; customerFromToken(localStorage.getItem(TOKEN_KEY))
+    );
+    // … login, logOut, isCustomerAuthenticated
+    // React 19: &lt;Context&gt; can be rendered directly as a provider.
+    return (
+        &lt;AuthContext value={{ customer, login, logOut, isCustomerAuthenticated, setCustomerFromToken }}&gt;
+            {children}
+        &lt;/AuthContext&gt;
+    );
+};
+
+export const useAuth = () =&gt; useContext(AuthContext);</code></pre></figure>
+<p><b>When not to.</b> Context isn't a state manager: every consumer re-renders when the value changes. Fine for auth (changes twice per session), bad for something that ticks every second. And tests need a wrapper; ours is <code>src/test/renderWithProviders.jsx</code>.</p>
+<p><b>Where we met it.</b> <a href="10-react.html#patterns">Chapter 10</a>, tested in <a href="11-react-testing.html#tests">Chapter 11</a>.</p>
+
+<h3 id="signals">Observer, two ways: RxJS and signals (Angular)</h3>
+<p><b>The problem.</b> When data changes, the parts of the screen that depend on it should update, without the data knowing who's watching. That's Observer. Angular now has two: RxJS <code>Observable</code>s for <em>events over time</em> (an HTTP response, a stream), and <strong>signals</strong> for <em>state</em> that templates read. A <code>computed</code> signal re-derives automatically when its inputs change, and in a zoneless app, signals are how Angular knows what to re-render.</p>
+<p><b>Where it lives.</b> <code>frontend/angular/src/app/components/activity/activity.component.ts</code>.</p>
+<figure class="code"><figcaption>frontend/angular/src/app/components/activity/activity.component.ts (trimmed)</figcaption>
+<pre><code class="language-typescript">readonly notifications = signal&lt;Notification[]&gt;([]);
+readonly loading = signal(false);
+readonly error = signal&lt;string | null&gt;(null);
+
+/** Newest first. */
+readonly timeline = computed(() =&gt;
+  [...this.notifications()].sort((a, b) =&gt; Date.parse(b.sentAt) - Date.parse(a.sentAt))
+);
+
+load(): void {
+  this.loading.set(true);
+  this.notificationService.findAll().subscribe({        // Observable: one event in time
+    next: notifications =&gt; {
+      this.notifications.set(notifications);            // signal: state the template reads
+      this.loading.set(false);
+    },
+    // …
+  });
+}</code></pre></figure>
+<p>See the handshake? The Observable delivers the event, and the component writes it into a signal. The template reads <code>timeline()</code> and Angular tracks that dependency for you.</p>
+<p><b>When not to.</b> Don't turn every value into a signal or every call into an Observable pipeline. A constant is a constant. And beware <code>effect()</code> for syncing one signal into another; that's what <code>computed</code> is for.</p>
+<p><b>Where we met it.</b> <a href="12-angular.html#signals">Chapter 12</a>, tested in <a href="13-angular-testing.html#zoneless-testing">Chapter 13</a>.</p>
+
+<div class="quiz" data-answer="a">
+  <p class="q">Spot the pattern #3: <code>S3Config</code> returns <code>new FakeS3()</code> when <code>aws.s3.mock=true</code>, otherwise <code>S3Client.builder()…build()</code>. <code>S3Service</code> only ever sees an <code>S3Client</code>. Which two patterns are at work?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Adapter (FakeS3 adapts the file system to the S3Client interface) and Builder (the real client)</button>
+    <button data-k="b" type="button">Proxy (FakeS3 forwards to the real S3) and Singleton (one client)</button>
+    <button data-k="c" type="button">Facade (S3Config hides S3) and Template Method (the bean method)</button>
+  </div>
+  <p class="explain"><code>FakeS3</code> doesn't forward to the real S3 at all (so it isn't a Proxy); it makes a completely different thing, the local disk, fit Amazon's interface. That's an Adapter, and in test-double vocabulary it's a <em>fake</em>. The real client is assembled with the AWS SDK's Builder. The <code>@Bean</code> method choosing between them is a small factory method on top.</p>
+</div>
+
+<h2 id="ai">AI patterns: the newest shelf</h2>
+<p>In <a href="17-ai-assistant.html">Chapter 17</a> we added an assistant-service that answers questions about this very tutorial with Claude. LLM apps are young, but they already have recurring shapes with names, and, reassuringly, most of them are old patterns in new clothes. I'll keep this section about the shapes rather than line-by-line code; <a href="17-ai-assistant.html">Chapter 17</a> has the code.</p>
+<ul>
+  <li><strong>Retrieval-Augmented Generation (RAG).</strong> The problem: a model doesn't know your documents, and it will confidently make things up. RAG retrieves the most relevant chunks first (from pgvector in our case) and puts them in the prompt, so the model answers <em>from</em> your text and can cite it. Structurally it's a pipeline: embed the question, search, assemble a prompt, generate. When not to: if the answer lives in a structured table, a SQL query beats a vector search every time.</li>
+  <li><strong>Adapter over the LLM client, with a fallback.</strong> Same idea as <code>NotificationSender</code>: the service talks to its own small "answer generator" port, and the vendor SDK lives behind it. That seam is what makes a retrieval-only fallback possible (no API key, or the provider is down? Return the best matching passages instead of an answer) and what lets tests run without calling a paid API.</li>
+  <li><strong>Strategy for embedders.</strong> How text becomes a vector (a local ONNX model, a hosted embedding API) is an interchangeable algorithm behind one interface. Swap it, re-embed, and nothing else changes. One catch the pattern doesn't hide: vectors from different embedders aren't comparable, so switching strategies means rebuilding the index.</li>
+  <li><strong>Reciprocal Rank Fusion (RRF).</strong> Hybrid search runs two retrievers (vector similarity and keyword full-text search) that score on completely different scales. RRF ignores the raw scores and merges by <em>rank</em>: each document gets <code>1 / (k + rank)</code> from each list, summed. Simple, robust, no tuning of score weights. It's the Strategy-and-combine idea you'd recognise from search engines long before LLMs.</li>
+</ul>
+<p>And the assistant consumes <code>customer.events</code> as a third consumer group, which is plain <a href="#pubsub">Publish/Subscribe</a> paying off: a new subscriber, zero changes to the publisher.</p>
+
+<h2 id="summary">The whole field guide on one page</h2>
+<p>Pin this somewhere. Next time you open a file in this repo, try to name the pattern before you read the comment.</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>/</kbd> and grep for <code>Pattern:</code>: the repo's Javadoc labels most patterns, so this is a guided tour in one list</li>
+  <li>From the results, <kbd>Enter</kbd> opens a hit; <kbd>Space</kbd><kbd>,</kbd> switches back to a buffer you visited, <kbd>Space</kbd><kbd>b</kbd><kbd>d</kbd> closes the ones you're done with</li>
+</ul></div>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Pattern</th><th>Family</th><th>Where (main file)</th><th>Problem it solves</th><th>Chapter</th></tr></thead>
+  <tbody>
+    <tr><td><b>Dependency Injection</b></td><td>creational / principle</td><td>every bean; <code>ArchitectureTest</code></td><td>Swap collaborators, test in isolation</td><td>2, 4, 12</td></tr>
+    <tr><td><b>Builder</b></td><td>creational</td><td><code>JWTUtil</code>, <code>S3Config</code>, <code>OutboxConfig</code></td><td>Many optional parts, readable construction</td><td>2, 7</td></tr>
+    <tr><td><b>Static factory</b></td><td>creational</td><td><code>CustomerEvent.of</code></td><td>Named creation with safe defaults</td><td>7</td></tr>
+    <tr><td><b>Factory</b></td><td>creational</td><td><code>NotificationFactory</code></td><td>Creation logic with dependencies</td><td>8</td></tr>
+    <tr><td><b>Adapter / port</b></td><td>structural</td><td><code>NotificationSender</code>, <code>FakeS3</code>, <code>toNotificationList</code></td><td>Make a foreign thing fit your interface</td><td>2, 8, 10</td></tr>
+    <tr><td><b>Facade / Service Layer</b></td><td>structural</td><td><code>CustomerService</code></td><td>One method per use case, owns the transaction</td><td>5, 7</td></tr>
+    <tr><td><b>Proxy / AOP</b></td><td>structural</td><td><code>@Transactional</code>, <code>AuditLogService</code></td><td>Cross-cutting behaviour without repetition</td><td>5</td></tr>
+    <tr><td><b>Strategy</b></td><td>behavioral</td><td><code>CustomerDao</code>, <code>NotificationTemplate</code>, <code>AppUnderTest</code></td><td>Interchangeable algorithms, no if/else</td><td>2, 8, 14</td></tr>
+    <tr><td><b>Template Method / callback</b></td><td>behavioral</td><td><code>CustomerRowMapper</code>, <code>TransactionTemplate</code></td><td>Fixed skeleton, one variable step</td><td>4, 5</td></tr>
+    <tr><td><b>Chain of Responsibility</b></td><td>behavioral</td><td><code>SecurityFilterChainConfig</code>, <code>authInterceptor</code></td><td>Independent handlers in sequence</td><td>2, 12</td></tr>
+    <tr><td><b>Repository / DAO</b></td><td>enterprise</td><td><code>CustomerDao</code>, <code>CustomerRepository</code>, <code>OutboxRepository</code></td><td>Keep SQL out of business code</td><td>4</td></tr>
+    <tr><td><b>DTO + Mapper</b></td><td>enterprise</td><td><code>CustomerDTOMapper</code>, <code>NotificationResponse</code></td><td>Never leak entities across a boundary</td><td>8</td></tr>
+    <tr><td><b>Unit of Work</b></td><td>enterprise</td><td>JPA persistence context, <code>saveAndFlush</code></td><td>Track changes, write them once</td><td>5, 8</td></tr>
+    <tr><td><b>Optimistic Offline Lock</b></td><td>enterprise</td><td><code>Customer.version</code>, JDBC <code>updateCustomer</code></td><td>Prevent lost updates without locking</td><td>5</td></tr>
+    <tr><td><b>Transactional Outbox</b></td><td>messaging</td><td><code>CustomerEventOutbox</code>, <code>OutboxRelay</code></td><td>Atomic "save and announce"</td><td>7</td></tr>
+    <tr><td><b>Idempotent Consumer / Inbox</b></td><td>messaging</td><td><code>ProcessedEvent</code>, <code>NotificationService</code></td><td>Duplicates become harmless</td><td>8, 9</td></tr>
+    <tr><td><b>Retry with backoff</b></td><td>messaging</td><td><code>KafkaConfig</code></td><td>Ride out transient failures politely</td><td>8</td></tr>
+    <tr><td><b>Dead Letter Channel</b></td><td>messaging</td><td><code>KafkaConfig</code>, <code>customer.events.DLT</code></td><td>Poison pills don't block the partition</td><td>8, 9</td></tr>
+    <tr><td><b>Publish/Subscribe</b></td><td>messaging</td><td><code>customer.events</code>, <code>CustomerEventListener</code></td><td>Publisher doesn't know its consumers</td><td>7</td></tr>
+    <tr><td><b>Singleton</b></td><td>creational (testing)</td><td><code>SharedContainers</code>, <code>FullStack</code></td><td>Start expensive infrastructure once</td><td>4, 14</td></tr>
+    <tr><td><b>Page Object</b></td><td>testing</td><td><code>e2e-tests/.../pages/</code></td><td>UI tests that survive markup changes</td><td>14</td></tr>
+    <tr><td><b>Custom hook</b></td><td>frontend</td><td><code>useNotifications</code></td><td>Reusable stateful logic, no UI</td><td>10</td></tr>
+    <tr><td><b>Context provider</b></td><td>frontend</td><td><code>AuthContext</code></td><td>App-wide values without prop drilling</td><td>10, 11</td></tr>
+    <tr><td><b>Observer / signals</b></td><td>frontend</td><td><code>ActivityComponent</code></td><td>Views update when state changes</td><td>12, 13</td></tr>
+    <tr><td><b>Correlation ID / tracing</b></td><td>messaging / ops</td><td>OpenTelemetry context in Kafka headers</td><td>Follow one request across services</td><td>16</td></tr>
+    <tr><td><b>RAG</b></td><td>AI</td><td>assistant-service</td><td>Ground model answers in your own documents</td><td>17</td></tr>
+    <tr><td><b>Adapter over the LLM client</b></td><td>AI / structural</td><td>assistant-service</td><td>Swap vendors, fall back to retrieval-only, test offline</td><td>17</td></tr>
+    <tr><td><b>Strategy for embedders</b></td><td>AI / behavioral</td><td>assistant-service</td><td>Interchangeable text-to-vector algorithms</td><td>17</td></tr>
+    <tr><td><b>Reciprocal Rank Fusion</b></td><td>AI / search</td><td>assistant-service hybrid search</td><td>Merge rankings that score on different scales</td><td>17</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="missions">Missions</h2>
+
+<div class="mission">
+  <p class="t">Mission 1: an EmailNotificationSender, chosen by a property</p>
+  <p>Add a second adapter for the <code>NotificationSender</code> port that sends real email through Spring's <code>JavaMailSender</code>. Select it with <code>app.notification.sender=email</code>; keep logging as the default. Write a test that proves the property picks the right bean. You'll touch only <code>notification-service/</code>, and not a single line of the Kafka listener, the factory or the inbox. That's the payoff of the seam.</p>
+  <details><summary>Hint</summary>
+  <p>Add <code>spring-boot-starter-mail</code> and point <code>spring.mail.host</code>/<code>port</code> at a local catcher such as Mailpit (it has an SMTP port and a web UI). Two beans implementing the same interface will give you <code>NoUniqueBeanDefinitionException</code>, so put <code>@ConditionalOnProperty</code> on <em>both</em>: <code>havingValue = "email"</code> on the new one, and <code>havingValue = "logging", matchIfMissing = true</code> on the old one. For the test, <code>ApplicationContextRunner</code> lets you start a tiny context with a property set and assert which bean exists, in milliseconds, with no Kafka or Postgres.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; on the <code>notification</code> folder press <kbd>a</kbd> and type <code>EmailNotificationSender.java</code> to create the file</li>
+    <li>Type <code>JavaMailSender</code>, then <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> to add the import (repeat for each red symbol; <kbd>]</kbd><kbd>d</kbd> jumps to the next diagnostic)</li>
+    <li>In the new test, <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs the whole file; <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> shows the output if a bean is missing</li>
+  </ul></div>
+  <p>Remember the trade-off from <a href="08-notification-service.html">Chapter 8</a>: sending happens before the database commit, so a commit failure means a resend. Put the <code>eventId</code> in a header (for example <code>X-Event-Id</code>) so a real provider could dedupe.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">// notification/EmailNotificationSender.java
+@Component
+@ConditionalOnProperty(name = "app.notification.sender", havingValue = "email")
+public class EmailNotificationSender implements NotificationSender {
+
+    private final JavaMailSender mailSender;
+    private final String from;
+
+    public EmailNotificationSender(JavaMailSender mailSender,
+                                   @Value("${app.notification.from:no-reply@amigoscode.com}") String from) {
+        this.mailSender = mailSender;
+        this.from = from;
+    }
+
+    @Override
+    public void send(Notification notification) {
+        MimeMessage message = mailSender.createMimeMessage();
+        try {
+            var helper = new MimeMessageHelper(message, "UTF-8");
+            helper.setFrom(from);
+            helper.setTo(notification.getRecipientEmail());
+            helper.setSubject(notification.getSubject());
+            helper.setText(notification.getMessage());
+            message.setHeader("X-Event-Id", notification.getEventId().toString()); // idempotency key
+        } catch (MessagingException e) {
+            throw new IllegalStateException("could not build email", e);
+        }
+        mailSender.send(message);   // throws on failure → tx rollback → retry → DLT
+    }
+}
+
+// LoggingNotificationSender.java: one new annotation
+@Component
+@ConditionalOnProperty(name = "app.notification.sender", havingValue = "logging", matchIfMissing = true)
+public class LoggingNotificationSender implements NotificationSender { /* unchanged */ }
+
+// test: NotificationSenderSelectionTest.java
+class NotificationSenderSelectionTest {
+
+    private final ApplicationContextRunner runner = new ApplicationContextRunner()
+            .withUserConfiguration(LoggingNotificationSender.class, EmailNotificationSender.class)
+            .withBean(JavaMailSender.class, () -&gt; mock(JavaMailSender.class));
+
+    @Test
+    void logsByDefault() {
+        runner.run(ctx -&gt; assertThat(ctx).getBean(NotificationSender.class)
+                .isInstanceOf(LoggingNotificationSender.class));
+    }
+
+    @Test
+    void sendsEmailWhenConfigured() {
+        runner.withPropertyValues("app.notification.sender=email")
+              .run(ctx -&gt; assertThat(ctx).getBean(NotificationSender.class)
+                      .isInstanceOf(EmailNotificationSender.class));
+    }
+}</code></pre>
+  <p>Check the getter name for the event id against <code>Notification.java</code> before you compile; I've assumed <code>getEventId()</code>. For extra credit, add a unit test with a mocked <code>JavaMailSender</code> and an <code>ArgumentCaptor&lt;MimeMessage&gt;</code> that asserts the recipient, the subject and the <code>X-Event-Id</code> header.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: break the customer ↔ jwt package cycle (Dependency Inversion) and lock it with ArchUnit</p>
+  <p>Look at the imports: <code>customer.CustomerController</code> imports <code>jwt.JWTUtil</code>, and <code>jwt.JWTAuthenticationFilter</code> imports <code>customer.CustomerUserDetailsService</code>. That's a package cycle: neither package can be understood, moved or extracted without the other. Fix it by making the filter depend on the <em>abstraction</em> Spring Security already gives you, <code>UserDetailsService</code>, instead of the concrete customer class. Then add an ArchUnit rule so the cycle can never come back.</p>
+  <details><summary>Hint</summary>
+  <p>The Dependency Inversion Principle says high-level policy (the JWT filter) shouldn't depend on low-level detail (how customers are stored); both should depend on an abstraction. The filter already stores the field as <code>UserDetailsService</code>, only the constructor parameter is concrete. Since <code>CustomerUserDetailsService</code> is the only <code>UserDetailsService</code> bean, Spring will inject it without a qualifier. <code>CustomerControllerTest</code> mocks <code>CustomerUserDetailsService</code> with <code>@MockitoBean</code>; that mock is still a <code>UserDetailsService</code>, so the test should keep working. For the rule, look at <code>slices()</code> in <code>com.tngtech.archunit.library.dependencies.SlicesRuleDefinition</code>. Write the rule first and watch it fail: that's your proof the cycle existed.</p>
+  <div class="callout vim"><p class="t">In nvim</p><ul>
+    <li>In <code>JWTAuthenticationFilter.java</code>, put the cursor on <code>CustomerUserDetailsService</code> in the constructor and <kbd>c</kbd><kbd>i</kbd><kbd>w</kbd> <code>UserDetailsService</code></li>
+    <li>The old import is now unused: <kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> offers "Organize imports" (or <kbd>d</kbd><kbd>d</kbd> the line yourself), and <kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd> formats</li>
+    <li>Back in <code>ArchitectureTest</code>, <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> runs all rules; <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> lists any leftover compile errors</li>
+  </ul></div>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-java">// jwt/JWTAuthenticationFilter.java: the import of com.amigoscode.customer.* disappears
+public JWTAuthenticationFilter(JWTUtil jwtUtil,
+                               UserDetailsService userDetailsService) {
+    this.jwtUtil = jwtUtil;
+    this.userDetailsService = userDetailsService;
+}
+
+// architecture/ArchitectureTest.java: one more rule
+import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
+
+@ArchTest
+static final ArchRule noPackageCycles =
+        slices().matching("com.amigoscode.(*)..")
+                .should().beFreeOfCycles()
+                .because("packages must form a tree; a cycle means neither can change alone");</code></pre>
+  <p>Run it in both orders. Before the refactor, the rule fails and names the <code>customer</code> ↔ <code>jwt</code> cycle. After it, it passes. By my reading of the imports (<code>auth → customer, jwt</code>; <code>customer → audit, exception, jwt, outbox, s3</code>; <code>security → jwt</code>), there's no other cycle left, but let the test have the final word.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B test -Dtest='ArchitectureTest,CustomerControllerTest'</code></pre></figure>
+  <p>The expected result is both classes green, with <code>ArchitectureTest</code> now reporting six rules instead of five. I haven't run this solution, so if something surprises you, read ArchUnit's violation message; it lists every class-to-class edge in the cycle.</p>
+  </details>
+</div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>A pattern is a <strong>name for a recurring solution plus its trade-offs</strong>. The name is what makes code reviews faster.</li>
+  <li>Four shelves: <strong>GoF</strong> (objects), <strong>PoEAA</strong> (layers and data), <strong>EIP</strong> (messages), <strong>microservices</strong> (partial failure). This codebase uses all four.</li>
+  <li>The big six to really own: <strong>Strategy</strong>, <strong>Adapter/port</strong>, <strong>Proxy</strong> (and its self-invocation trap), <strong>Chain of Responsibility</strong>, <strong>Transactional Outbox</strong> and <strong>Idempotent Consumer</strong>.</li>
+  <li>Every pattern has a "when not to". Indirection costs every reader, every time. Use the rule of three.</li>
+  <li>Patterns that enforce themselves are the best kind: <code>Propagation.MANDATORY</code>, the factory's startup check, ArchUnit rules.</li>
+</ul>
+<p>Next up, the last chapter: we'll put all of this into pipelines that run on every pull request, and then talk about where you go from here.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

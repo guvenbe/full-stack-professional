@@ -1,0 +1,17 @@
+# The edge: one Gateway (Gateway API, the successor of Ingress) with one HTTP listener.
+# gatewayClassName "eg" = Envoy Gateway (installed by scripts/up.sh, see k8s/platform/).
+# Swap the class name to run on another implementation (NGINX Gateway Fabric, Traefik,
+# Istio, a cloud load balancer controller ...); the HTTPRoutes stay the same.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: amigoscode
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same

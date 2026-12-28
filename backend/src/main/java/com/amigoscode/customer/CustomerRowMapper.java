@@ -7,10 +7,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 
 @Component
+// Template Method / callback: JdbcTemplate owns the JDBC boilerplate and calls
+// mapRow() for each row of the ResultSet.
 public class CustomerRowMapper implements RowMapper<Customer> {
     @Override
     public Customer mapRow(ResultSet rs, int rowNum) throws SQLException {
-        return new Customer(
+        Customer customer = new Customer(
                 rs.getInt("id"),
                 rs.getString("name"),
                 rs.getString("email"),
@@ -18,5 +20,7 @@ public class CustomerRowMapper implements RowMapper<Customer> {
                 rs.getInt("age"),
                 Gender.valueOf(rs.getString("gender")),
                 rs.getString("profile_image_id"));
+        customer.setVersion(rs.getInt("version"));
+        return customer;
     }
 }

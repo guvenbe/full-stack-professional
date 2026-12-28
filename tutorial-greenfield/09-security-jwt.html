@@ -1,0 +1,1907 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 9: Security with JWT · Full Stack Greenfield</title>
+<meta name="claude:search" content="Lock down the customer API with Spring Security 7: authentication versus authorisation, sessions versus tokens, JWT anatomy, HS256 pinned with jjwt 0.13, BCrypt password hashing, a JWT filter in the security filter chain, CORS, 401 versus 403, login and sign-up endpoints, and tests at unit, slice and integration level. Terraform adds a secrets module that keeps the JWT key in Secrets Manager and plain config in SSM.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part B · The customer API</p>
+    <p class="kicker">Chapter 9</p>
+    <h1>Security with JWT: who are you, and may you do that?</h1>
+    <p class="lede">Right now anyone on the internet can list, edit and delete every customer. By the end of this chapter, passwords are hashed with BCrypt, every request carries a signed token that a filter checks, and the signing key lives in AWS Secrets Manager instead of someone's laptop.</p>
+    <div class="meta"><span>~90 min</span><span>Spring Security 7</span><span>jjwt 0.13</span><span>BCrypt</span><span>Secrets Manager</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="A request carrying a JWT made of header, payload and signature passes through the security filter chain; the JWT filter verifies the signature and only then does the request reach the customer controller.">
+      <defs>
+        <marker id="g09h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g09h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="16" y="26" width="96" height="40" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="122" y="26" width="132" height="40" rx="8" fill="rgb(255 255 255 / .35)"/>
+        <rect x="264" y="26" width="110" height="40" rx="8" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="30" y="118" width="460" height="120" rx="14" fill="rgb(255 255 255 / .2)" stroke-dasharray="6 5"/>
+        <rect x="48" y="150" width="100" height="62" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="170" y="150" width="120" height="62" rx="10" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <rect x="312" y="150" width="160" height="62" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <rect x="330" y="268" width="160" height="46" rx="10" fill="rgb(255 255 255 / .35)"/>
+        <path d="M200 66V112" marker-end="url(#g09h-a)"/>
+        <path d="M148 181H166" marker-end="url(#g09h-a)"/>
+        <path d="M290 181H308" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g09h-b)"/>
+        <path d="M410 212V264" marker-end="url(#g09h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="64" y="50">header</text>
+        <text x="188" y="50">payload (claims)</text>
+        <text x="319" y="50">signature</text>
+        <text x="98" y="178">CORS</text>
+        <text x="98" y="196" font-size="11">preflight ok?</text>
+        <text x="230" y="178">JWT filter</text>
+        <text x="230" y="196" font-size="11">HS256 valid?</text>
+        <text x="392" y="178">Authorization</text>
+        <text x="392" y="196" font-size="11">authenticated?</text>
+        <text x="410" y="296">CustomerController</text>
+        <text x="248" y="98" font-size="11">Authorization: Bearer …</text>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="15" font-weight="600" text-anchor="middle">
+        <text x="260" y="140">SecurityFilterChain</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: a doorman and a guest list</h2>
+<p>Let's be honest about where we are. After Chapter 8 our API runs on Postgres, has migrations, has tests, even has a Terraform-built RDS waiting for it. It also lets anybody who can reach port 8080 run <code>DELETE /api/v1/customers/1</code>. That's not an API, that's a public whiteboard.</p>
+<p>Security splits into two questions that people constantly blur together, so let's pull them apart right away:</p>
+<ul>
+  <li><strong>Authentication</strong> (authn): <em>who are you?</em> You prove it with something you know (a password), something you have (a token, a phone), or something you are (a fingerprint).</li>
+  <li><strong>Authorisation</strong> (authz): <em>given who you are, may you do this?</em> Ada may read customers. May Ada delete Bob? That's a policy decision.</li>
+</ul>
+<p>Think of a nightclub. The doorman checks your ID at the entrance: authentication. The wristband you get says "VIP" or "general", and the bouncer at the VIP stairs looks at the wristband, not your ID: authorisation. In our API, the login endpoint is the doorman, the JWT is the wristband, and Spring Security's authorisation filter is the bouncer at the stairs.</p>
+
+<div class="callout theory"><p class="t">Theory: the two questions have different failure codes</p>
+<p>HTTP has a status for each question. <code>401 Unauthorized</code> (badly named, it really means <em>unauthenticated</em>) says "I don't know who you are, prove it". <code>403 Forbidden</code> says "I know exactly who you are, and the answer is no". Keep that in your head; we'll see later that our API bends this rule in one place, and why.</p></div>
+
+<h3>Sessions or tokens?</h3>
+<p>Once you've proved who you are, the server has to remember it for the next request, because HTTP is stateless: every request arrives as a stranger. There are two classic ways to remember.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>Server-side session</th><th>Self-contained token (JWT)</th></tr></thead>
+<tbody>
+<tr><td>What the client holds</td><td>A random session id in a cookie</td><td>A signed token with the claims inside it</td></tr>
+<tr><td>What the server holds</td><td>A session store (memory, Redis, DB) mapping id → user</td><td>Only the signing key</td></tr>
+<tr><td>Scaling to many instances</td><td>Needs sticky sessions or a shared store</td><td>Any instance with the key can verify</td></tr>
+<tr><td>Logging someone out instantly</td><td>Delete the session: done</td><td>Hard: the token is valid until it expires (needs a deny-list or short expiry)</td></tr>
+<tr><td>CSRF exposure</td><td>Yes, cookies are sent automatically</td><td>No, if the token travels in an <code>Authorization</code> header</td></tr>
+<tr><td>Other services can check it</td><td>Only by calling the session owner</td><td>Yes, offline, with the key</td></tr>
+</tbody></table></div>
+<p>That last row decides it for us. In Chapter 1 we designed a notification-service (it arrives in Chapter 18) that needs to know who's calling it. With JWTs it verifies the very same token with the very same key, no call back to the customer API. That's the "stateless JWT" decision from Chapter 1 cashing in.</p>
+
+<figure class="diagram"><svg viewBox="0 0 720 300" role="img" aria-label="Where security sits: the browser sends a JWT to the customer API, whose security filter chain is new in this chapter. Later the notification service verifies the same token. Both read the signing key from Secrets Manager.">
+  <defs>
+    <marker id="g09a-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="110" width="140" height="70" rx="10"/>
+  <text class="ttl" x="90" y="140" text-anchor="middle">Browser</text>
+  <text class="sm" x="90" y="160" text-anchor="middle">React / Angular</text>
+  <rect class="box" x="230" y="40" width="250" height="150" rx="12"/>
+  <text class="ttl" x="355" y="66" text-anchor="middle">customer API (8080)</text>
+  <rect class="box hl" x="250" y="80" width="210" height="44" rx="8"/>
+  <text class="lbl acc" x="355" y="107" text-anchor="middle">SecurityFilterChain + JWT filter</text>
+  <rect class="box" x="250" y="136" width="210" height="40" rx="8"/>
+  <text class="lbl" x="355" y="161" text-anchor="middle">controllers, services, DAOs</text>
+  <rect class="box" x="560" y="60" width="140" height="60" rx="10"/>
+  <text class="lbl" x="630" y="86" text-anchor="middle">Postgres</text>
+  <text class="sm" x="630" y="104" text-anchor="middle">bcrypt hashes</text>
+  <rect class="box" x="230" y="226" width="250" height="56" rx="10" stroke-dasharray="6 5"/>
+  <text class="lbl" x="355" y="250" text-anchor="middle">notification-service (Ch 18)</text>
+  <text class="sm" x="355" y="268" text-anchor="middle">verifies the same HS256 token</text>
+  <rect class="box sky" x="560" y="200" width="140" height="70" rx="10"/>
+  <text class="lbl" x="630" y="228" text-anchor="middle">Secrets Manager</text>
+  <text class="sm" x="630" y="248" text-anchor="middle">fsp-…/jwt-secret</text>
+  <path class="ln" d="M160 140H246" marker-end="url(#g09a-a)"/>
+  <text class="sm" x="203" y="132" text-anchor="middle">Bearer JWT</text>
+  <path class="ln" d="M480 110H556" marker-end="url(#g09a-a)"/>
+  <path class="ln dash" d="M560 230H484" marker-end="url(#g09a-a)"/>
+  <path class="ln dash" d="M600 200L470 128" marker-end="url(#g09a-a)"/>
+  <text class="sm" x="560" y="176" text-anchor="middle">JWT_SECRET</text>
+</svg><figcaption>Where this chapter's work sits. The orange box is new. The notification-service is dashed because it doesn't exist yet, but our token format is already a contract with it.</figcaption></figure>
+
+<h3>Mini ADR: how we authenticate</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Option</th><th>Good</th><th>Bad</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>Spring Session + Redis</td><td>Instant logout, battle-tested</td><td>A Redis to run; other services must ask us who you are</td><td>Not for us</td></tr>
+<tr><td>A real identity provider (Keycloak, Cognito, Auth0) issuing RS256 tokens</td><td>The grown-up answer: MFA, password reset, key rotation, JWKS</td><td>A lot of moving parts for a course; hides the mechanics we want to learn</td><td>What I'd pick for a real product</td></tr>
+<tr><td>Our own login endpoint issuing HS256 JWTs</td><td>Small, every line visible, stateless, the notification-service can verify offline</td><td>We own password storage and key handling; no instant revocation</td><td><strong>Chosen</strong></td></tr>
+</tbody></table></div>
+
+<div class="callout senior"><p class="t">Senior's note</p><p>Building your own login is a fine way to <em>learn</em> security and a risky way to <em>ship</em> it. Everything in this chapter is solid, but on a team with real users I'd put an identity provider in front and let the API be a pure resource server (that's exactly what the notification-service will be in Chapter 18). Knowing how the pieces fit is what lets you configure that provider without cargo-culting.</p></div>
+
+<h2 id="jwt-anatomy">JWT anatomy: three base64url strings and a dot habit</h2>
+<p>A JSON Web Token is three parts glued with dots: <code>header.payload.signature</code>. Here's one our API really issued for a customer called Ada (I've cut the signature short):</p>
+<figure class="code"><figcaption>A real token from our API</figcaption>
+<pre><code class="language-bash">eyJhbGciOiJIUzI1NiJ9.eyJzY29wZXMiOlsiUk9MRV9VU0VSIl0sInN1YiI6ImFk…</code></pre></figure>
+<p>Each of the first two parts is just JSON encoded with base64url (base64 with <code>-</code> and <code>_</code> instead of <code>+</code> and <code>/</code>, and no padding). Decoded, they read:</p>
+<figure class="code"><figcaption>Decoded header and payload</figcaption>
+<pre><code class="language-json">{"alg":"HS256"}
+
+{"scopes":["ROLE_USER"],"sub":"ada@amigoscode.com","iss":"https://amigoscode.com","iat":1797302409,"exp":1798598409}</code></pre></figure>
+<ul>
+  <li><strong>Header</strong>: how it's signed. Ours only says <code>alg: HS256</code>.</li>
+  <li><strong>Payload</strong>: the <em>claims</em>. <code>sub</code> (subject: who), <code>iss</code> (issuer: who says so), <code>iat</code> (issued at) and <code>exp</code> (expires), both in seconds since 1970. Our <code>exp</code> is <code>iat</code> + 1,296,000 seconds: exactly 15 days. <code>scopes</code> is our own custom claim.</li>
+  <li><strong>Signature</strong>: <code>HMAC-SHA256(base64url(header) + "." + base64url(payload), secret)</code>. Change one character of the payload and the signature no longer matches.</li>
+</ul>
+
+<div class="callout warn"><p class="t">Gotcha: signed is not encrypted</p><p>Anyone holding a JWT can read its payload. Paste one into any decoder and there it is. The signature only stops people from <em>changing</em> it. So never put anything secret in a claim: no password hashes, no addresses, no "isAdmin because the client says so".</p></div>
+
+<div class="exercise"><p class="t">Decode a token by hand</p><p>Without any website, decode the payload of a token in your terminal. (Grab one from the sign-up response later in this chapter, or use the prefix above.)</p>
+<details><summary>Hint</summary><p>Split on the dot, take part two, add back the <code>=</code> padding that base64url drops, and decode with the URL-safe alphabet.</p></details>
+<details><summary>Solution</summary><pre><code class="language-bash">TOKEN='eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZGFAYW1pZ29zY29kZS5jb20ifQ.sig'
+python3 -c 'import sys,base64; p=sys.argv[1].split(".")[1]; print(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)).decode())' "$TOKEN"
+# {"sub":"ada@amigoscode.com"}</code></pre><p>Plain <code>base64 -d</code> often chokes or truncates because of the missing padding and the different alphabet. That's the whole "encoding": nothing secret about it.</p></details></div>
+
+<h3>HS256 or RS256?</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th></th><th>HS256 (HMAC + SHA-256)</th><th>RS256 (RSA signature + SHA-256)</th></tr></thead>
+<tbody>
+<tr><td>Key</td><td>One shared secret</td><td>Private key signs, public key verifies</td></tr>
+<tr><td>Who can verify</td><td>Anyone with the secret, who can therefore also <em>issue</em> tokens</td><td>Anyone with the public key, who can't issue</td></tr>
+<tr><td>Key distribution</td><td>Copy the secret to each service (Secrets Manager helps)</td><td>Publish a JWKS endpoint</td></tr>
+<tr><td>Speed and size</td><td>Very fast, 32-byte signature</td><td>Slower, 256-byte signature (2048-bit key)</td></tr>
+<tr><td>Fits when</td><td>A few services you fully control</td><td>Many services or third parties verifying</td></tr>
+</tbody></table></div>
+<p>We have two services, both ours, both reading the key from the same secret. HS256 is the honest fit. The day a partner needs to verify our tokens, we switch to RS256 and nobody needs our secret.</p>
+
+<h3>Why we pin HS256 explicitly</h3>
+<p>Here's a real trap we fell into. jjwt 0.12+ lets you write <code>signWith(key)</code> without naming an algorithm, and it picks one from the key length: a key of at least 64 bytes gets HS512, at least 48 gets HS384, at least 32 gets HS256 (shorter is refused). Our default secret is <code>foobar_123456789_</code> three times plus <code>foobar_123456789</code>:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">printf %s 'foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789' | wc -c
+#       67</code></pre></figure>
+<p>67 bytes, so an unpinned <code>signWith(key)</code> would quietly sign with HS512. Meanwhile the notification-service will verify with Spring's <code>NimbusJwtDecoder</code>, configured for HS256. Every token rejected, and the error message talks about algorithms, not about the line that caused it. The Terraform-generated secret (64 characters, as you'll see at the end of this chapter) would land on HS512 too. So we write <code>signWith(key, Jwts.SIG.HS256)</code> and a unit test that checks the header says <code>HS256</code>.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>RFC 7519, the JWT spec, includes a pronunciation guide: "The suggested pronunciation of JWT is the same as the English word 'jot'." Almost nobody says it that way. Now you can be smug about it.</p></div>
+
+<h2 id="bcrypt">Passwords: hash them slowly, on purpose</h2>
+<p>Our <code>customer</code> table has had a <code>password</code> column since V1, and so far we've been storing whatever the user typed. Let's fix that before we do anything else.</p>
+<div class="callout theory"><p class="t">Theory: hashing, salting, and why "slow" is a feature</p>
+<p><strong>Encryption</strong> is reversible with a key. <strong>Hashing</strong> isn't: you can only hash the login attempt again and compare. If the database leaks, the attacker gets hashes, not passwords. Two more ingredients make hashes survive a leak:</p>
+<ul>
+<li><strong>Salt</strong>: a random value mixed in per password, stored next to the hash. Two people with the password "password" get different hashes, and precomputed "rainbow tables" are useless.</li>
+<li><strong>Work factor</strong>: a general-purpose hash like SHA-256 runs billions of times per second on a GPU, which is terrible here. BCrypt is <em>deliberately</em> expensive, and the cost is tunable: each +1 on the cost doubles the work.</li>
+</ul></div>
+<p>Spring's <code>BCryptPasswordEncoder()</code> uses cost 10 by default (2<sup>10</sup> = 1,024 rounds of its expensive key setup). After we wire it in, here's what a real row looks like in Postgres:</p>
+<figure class="code"><figcaption>psql: a real row after sign-up</figcaption>
+<pre><code class="language-bash"> id |       email        | hash_prefix | len
+----+--------------------+-------------+-----
+  1 | ada@amigoscode.com | $2a$10$     |  60</code></pre></figure>
+<p>That prefix is the whole story: <code>$2a$</code> is the BCrypt version, <code>10</code> is the cost, and the next 22 characters are the salt, followed by the hash. 60 characters, always. Because the salt and cost travel with the hash, you can raise the cost next year and old hashes still verify.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>BCrypt was published by Niels Provos and David Mazières in 1999, built on the Blowfish cipher's notoriously slow key schedule. Twenty-plus years later it's still a respectable default, which in security years is roughly geological time.</p></div>
+<div class="callout warn"><p class="t">Gotcha: BCrypt only reads 72 bytes</p><p>BCrypt ignores anything after the 72nd byte of the password. Spring Security fixed a related bug in 2025 (CVE-2025-22228, where <code>matches</code> could say yes for long passwords sharing the first 72 bytes), and current versions refuse to encode longer passwords. If you allow long passphrases, validate the length in the request.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Add Spring Security and jjwt 0.13 to the pom.</li>
+  <li>Make <code>Customer</code> a <code>UserDetails</code>, add <code>CustomerUserDetailsService</code>, hash passwords with BCrypt.</li>
+  <li>Write <code>JWTUtilTest</code>, and drive <code>JWTUtil</code> (issue and verify HS256 tokens) out of it by <strong>TDD</strong>.</li>
+  <li>Write <code>JWTAuthenticationFilter</code> and the <code>SecurityFilterChain</code> with the lambda DSL.</li>
+  <li>Configure CORS, and decide what 401 and 403 mean for us.</li>
+  <li>Add the login endpoint; make sign-up return a token.</li>
+  <li>Fix the slice test that security just broke, and add <code>AuthenticationIT</code>.</li>
+  <li>Terraform: a <code>secrets</code> module with the JWT key in Secrets Manager and config in SSM.</li>
+</ul>
+<p><strong>Done means</strong>: <code>GET /api/v1/customers</code> without a token is refused, sign-up and login hand out a token, the token gets you in, and <code>JWTUtilTest</code>, <code>CustomerControllerTest</code> and <code>AuthenticationIT</code> are green.</p>
+
+<h2 id="build-users">Build: dependencies, users and BCrypt</h2>
+<ol class="steps">
+<li><h4>Add Spring Security and jjwt</h4>
+<p>Spring Security comes as a Boot starter. jjwt isn't managed by Boot's BOM, so we pin it with a property. Note the scopes: our code only compiles against <code>jjwt-api</code>; the implementation and the Jackson binding are runtime-only.</p>
+<figure class="code"><figcaption>backend/pom.xml (excerpt)</figcaption>
+<pre><code class="language-xml">&lt;properties&gt;
+    &lt;java.version&gt;25&lt;/java.version&gt;
+    &lt;jsonwebtoken.version&gt;0.13.0&lt;/jsonwebtoken.version&gt;
+    &lt;!-- … --&gt;
+&lt;/properties&gt;
+
+&lt;!-- ===== Web / security ===== --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-security&lt;/artifactId&gt;
+&lt;/dependency&gt;
+
+&lt;!-- ===== JWT ===== --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;io.jsonwebtoken&lt;/groupId&gt;
+    &lt;artifactId&gt;jjwt-api&lt;/artifactId&gt;
+    &lt;version&gt;${jsonwebtoken.version}&lt;/version&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;io.jsonwebtoken&lt;/groupId&gt;
+    &lt;artifactId&gt;jjwt-impl&lt;/artifactId&gt;
+    &lt;version&gt;${jsonwebtoken.version}&lt;/version&gt;
+    &lt;scope&gt;runtime&lt;/scope&gt;
+&lt;/dependency&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;io.jsonwebtoken&lt;/groupId&gt;
+    &lt;artifactId&gt;jjwt-jackson&lt;/artifactId&gt;
+    &lt;version&gt;${jsonwebtoken.version}&lt;/version&gt;
+    &lt;scope&gt;runtime&lt;/scope&gt;
+&lt;/dependency&gt;
+
+&lt;!-- test scope --&gt;
+&lt;dependency&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-security-test&lt;/artifactId&gt;
+    &lt;scope&gt;test&lt;/scope&gt;
+&lt;/dependency&gt;</code></pre></figure>
+<p>Why the split scopes? If someone writes <code>import io.jsonwebtoken.impl.…</code> by accident, it won't compile. The API is the contract; the impl is a detail jjwt may change. And <code>spring-boot-starter-security-test</code> gives us <code>@WithMockUser</code> in tests only (the original codebase had <code>spring-security-test</code> with no scope at all, so it shipped in the production jar, a nice little bug to avoid).</p>
+<div class="callout warn"><p class="t">Gotcha: the moment this starter lands, everything is locked</p><p>Add <code>spring-boot-starter-security</code>, restart, and every endpoint answers 401 with a generated password printed in the log. Spring Boot secures by default. That's good news; it also means your Chapter 5 slice tests just went red. We'll fix them properly later in this chapter rather than switching security off in tests.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>pom.xml</code>, then <kbd>/</kbd><code>Web / security</code><kbd>Enter</kbd> to land on the block</li>
+  <li><kbd>y</kbd><kbd>a</kbd><kbd>p</kbd> on an existing <code>&lt;dependency&gt;</code> paragraph, <kbd>p</kbd> to paste, then <kbd>c</kbd><kbd>i</kbd><kbd>t</kbd> inside <code>&lt;artifactId&gt;</code> to change the name</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd> formats the XML if you have <code>lang.xml</code> tooling enabled</li>
+</ul></div>
+</li>
+
+<li><h4>Make <code>Customer</code> a <code>UserDetails</code></h4>
+<p>Spring Security doesn't know what a customer is. It knows <code>UserDetails</code>: something with a username, a password hash, authorities (roles) and four account flags. The simplest bridge is to let our entity implement it. Our "username" is the email.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/Customer.java (trimmed: fields, constructors, getters/setters, equals/hashCode omitted)</figcaption>
+<pre><code class="language-java">import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.userdetails.UserDetails;
+
+@Entity
+@Table(name = "customer", uniqueConstraints = { /* … */ })
+public class Customer implements UserDetails {
+
+    // … id, name, email, age, gender, password, profileImageId …
+
+    @Override
+    public Collection&lt;? extends GrantedAuthority&gt; getAuthorities() {
+        return List.of(new SimpleGrantedAuthority("ROLE_USER"));
+    }
+
+    @Override
+    public String getPassword() {
+        return this.password;
+    }
+
+    @Override
+    public String getUsername() {
+        return email;
+    }
+
+    @Override
+    public boolean isAccountNonExpired() {
+        return true;
+    }
+
+    @Override
+    public boolean isAccountNonLocked() {
+        return true;
+    }
+
+    @Override
+    public boolean isCredentialsNonExpired() {
+        return true;
+    }
+
+    @Override
+    public boolean isEnabled() {
+        return true;
+    }
+}</code></pre></figure>
+<p>Everyone is <code>ROLE_USER</code> for now: authorities are hard-coded, not stored. That's a deliberate "you aren't gonna need it" until we have a second role. One more thing while you're in this file: make sure <code>toString()</code> does <em>not</em> print the password. Hashes in logs are a gift to attackers.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>Purists will tell you an entity shouldn't implement a framework security interface, and they have a point: <code>Customer</code> now depends on Spring Security. The alternative is a small adapter class (<code>CustomerPrincipal implements UserDetails</code>) wrapping a <code>Customer</code>. For one entity and one role, the direct approach is fine and it's what the repo does. If roles become a table, I'd introduce the adapter then.</p></div>
+<p>The DTO already has room for the security view of a customer. <code>roles</code> and <code>username</code> come from the <code>UserDetails</code> methods, so the mapper reads them from there:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerDTOMapper.java (this now matches the repo)</figcaption>
+<pre><code class="language-java">// DTO + Mapper: the entity (with password hash, JPA annotations) never leaves the
+// service layer; controllers only see the CustomerDTO record.
+@Service
+public class CustomerDTOMapper implements Function&lt;Customer, CustomerDTO&gt; {
+    @Override
+    public CustomerDTO apply(Customer customer) {
+        return new CustomerDTO(
+                customer.getId(),
+                customer.getName(),
+                customer.getEmail(),
+                customer.getGender(),
+                customer.getAge(),
+                customer.getAuthorities()
+                        .stream()
+                        .map(GrantedAuthority::getAuthority)
+                        .collect(Collectors.toList()),
+                customer.getUsername(),
+                customer.getProfileImageId()
+        );
+    }
+}</code></pre></figure>
+<p>If your <code>CustomerDTO</code> record from Chapter 5 doesn't have <code>List&lt;String&gt; roles</code> and <code>String username</code> yet, add them now; its final shape is <code>(id, name, email, gender, age, roles, username, profileImageId)</code>. Notice the password hash never appears in it. That's the whole point of the DTO.</p>
+</li>
+
+<li><h4>Teach Spring how to load a user</h4>
+<p>When someone logs in, Spring Security asks a <code>UserDetailsService</code>: "give me the user called X". Ours looks the email up through the DAO.</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerUserDetailsService.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.customer;
+
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.core.userdetails.UsernameNotFoundException;
+import org.springframework.stereotype.Service;
+
+@Service
+public class CustomerUserDetailsService implements UserDetailsService {
+
+    private final CustomerDao customerDao;
+
+    public CustomerUserDetailsService(@Qualifier("jpa") CustomerDao customerDao) {
+        this.customerDao = customerDao;
+    }
+
+    @Override
+    public UserDetails loadUserByUsername(String username)
+            throws UsernameNotFoundException {
+        return customerDao.selectUserByEmail(username)
+                .orElseThrow(() -&gt; new UsernameNotFoundException(
+                        "Username " + username + " not found"));
+    }
+}</code></pre></figure>
+<p>See the <code>@Qualifier("jpa")</code>? The customer service uses the JDBC strategy, the security lookup uses the JPA one. Both implement <code>selectUserByEmail</code> (JDBC with a <code>WHERE email = ?</code>, JPA through <code>findCustomerByEmail</code> on the repository), so this is the Strategy pattern from Chapter 5 earning its keep: same interface, picked per consumer.</p>
+</li>
+
+<li><h4>Wire BCrypt and the authentication provider</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/SecurityConfig.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.security;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
+import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+
+@Configuration
+public class SecurityConfig {
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public AuthenticationManager authenticationManager(
+            AuthenticationConfiguration configuration
+    ) throws Exception {
+        return configuration.getAuthenticationManager();
+    }
+
+    @Bean
+    public AuthenticationProvider authenticationProvider(
+            UserDetailsService userDetailsService,
+            PasswordEncoder passwordEncoder
+    ) {
+        // Spring Security 7: the UserDetailsService is a constructor argument now
+        DaoAuthenticationProvider daoAuthenticationProvider =
+                new DaoAuthenticationProvider(userDetailsService);
+        daoAuthenticationProvider.setPasswordEncoder(passwordEncoder);
+        return daoAuthenticationProvider;
+    }
+
+}</code></pre></figure>
+<p>Three beans, three jobs. <code>PasswordEncoder</code> hashes and checks. <code>DaoAuthenticationProvider</code> is "load the user via the <code>UserDetailsService</code>, then compare passwords with the encoder". <code>AuthenticationManager</code> is the front desk the login endpoint will talk to; it delegates to the provider.</p>
+<div class="callout warn"><p class="t">Gotcha: Security 7 removed the no-arg constructor</p><p>Older tutorials write <code>new DaoAuthenticationProvider()</code> followed by <code>setUserDetailsService(…)</code>. In Spring Security 7 that doesn't compile: the <code>UserDetailsService</code> is a constructor argument.</p></div>
+<p>When the app starts you'll see a <code>WARN</code> from <code>InitializeUserDetailsBeanManagerConfigurer</code>: "Global AuthenticationManager configured with an AuthenticationProvider bean. UserDetailsService beans will not be used … for automatically configuring username/password login." It's Spring being chatty, not an error: we <em>want</em> our own provider (it's the one holding the BCrypt encoder). The message itself tells you how to silence it if it bothers you.</p>
+</li>
+
+<li><h4>Hash on sign-up</h4>
+<p><code>CustomerService.addCustomer</code> now encodes the password before it builds the entity. Here's the service at this point in the build:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerService.java (for now: S3 joins in Chapter 10, the audit log and @Transactional in Chapter 11, the outbox in Chapter 17)</figcaption>
+<pre><code class="language-java">@Service
+public class CustomerService {
+
+    private final CustomerDao customerDao;
+    private final CustomerDTOMapper customerDTOMapper;
+    private final PasswordEncoder passwordEncoder;
+
+    public CustomerService(@Qualifier("jdbc") CustomerDao customerDao,
+                           CustomerDTOMapper customerDTOMapper,
+                           PasswordEncoder passwordEncoder) {
+        this.customerDao = customerDao;
+        this.customerDTOMapper = customerDTOMapper;
+        this.passwordEncoder = passwordEncoder;
+    }
+
+    public void addCustomer(CustomerRegistrationRequest customerRegistrationRequest) {
+        String email = customerRegistrationRequest.email();
+
+        // check if email exists
+        if (customerDao.existsCustomerWithEmail(email)) {
+            throw new DuplicateResourceException(
+                    "email already taken"
+            );
+        }
+
+        // add
+        Customer customer = new Customer(
+                customerRegistrationRequest.name(),
+                customerRegistrationRequest.email(),
+                passwordEncoder.encode(customerRegistrationRequest.password()),
+                customerRegistrationRequest.age(),
+                customerRegistrationRequest.gender());
+
+        customerDao.insertCustomer(customer);
+    }
+
+    // … getAllCustomers, getCustomer, deleteCustomerById, updateCustomer unchanged …
+}</code></pre></figure>
+<p>And the unit test gets a <code>@Mock PasswordEncoder</code>. The interesting assertion is that the DAO receives the <em>hash</em>, never the raw password:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerServiceTest.java (excerpt, for now)</figcaption>
+<pre><code class="language-java">@Mock
+private PasswordEncoder passwordEncoder;
+
+@Test
+void addCustomer() {
+    // Given
+    String email = "alex@gmail.com";
+    when(customerDao.existsCustomerWithEmail(email)).thenReturn(false);
+    CustomerRegistrationRequest request = new CustomerRegistrationRequest("Alex", email, "password", 19, Gender.MALE);
+    String passwordHash = "¢5554ml;f;lsd";
+    when(passwordEncoder.encode(request.password())).thenReturn(passwordHash);
+
+    // When
+    underTest.addCustomer(request);
+
+    // Then
+    ArgumentCaptor&lt;Customer&gt; customerArgumentCaptor = ArgumentCaptor.forClass(Customer.class);
+    verify(customerDao).insertCustomer(customerArgumentCaptor.capture());
+    Customer capturedCustomer = customerArgumentCaptor.getValue();
+    assertThat(capturedCustomer.getPassword()).isEqualTo(passwordHash);
+    // … name, email, age asserted the same way …
+}</code></pre></figure>
+<p>This is a <strong>unit test with a stub</strong>: the fake encoder returns a silly fixed string, which proves the service <em>uses</em> the encoder without dragging real BCrypt (slow on purpose, remember) into a test that runs in milliseconds.</p>
+</li>
+</ol>
+
+<h2 id="build-jwt">Build: JWTUtil by TDD (Red / Green / Refactor)</h2>
+<p>A token is a string with rules: who it's for, who issued it, how long it lives, how it's signed, and when to refuse it. Every one of those is checkable without Spring, so we let tests lead. (The method itself is in <a href="03-testing-mindset.html#tdd">Chapter 3</a>.)</p>
+<ol class="steps">
+<li><h4>Put the secret in configuration, not in code</h4>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml"># HMAC-SHA secret used to sign JWTs. The notification-service validates tokens
+# with the SAME secret, so override both via the JWT_SECRET env var in real deployments.
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}</code></pre></figure>
+<p><code>${JWT_SECRET:default}</code> reads the environment variable and falls back to the default. The default exists so <code>mvn spring-boot:run</code> and the tests work with zero setup; it's public in our repo, so it must never be what production uses. Terraform will generate the real one at the end of this chapter.</p>
+</li>
+
+<li><h4 id="tdd-jwt">The test list, and the first red</h4>
+<p>What must be true of our tokens? In the order we'll drive it:</p>
+<ol>
+  <li>A token carries subject, issuer, scopes and a 15-day expiry.</li>
+  <li>It's signed with HS256, whatever the key length.</li>
+  <li>We can read the subject back.</li>
+  <li>It's valid only for its own user.</li>
+  <li>Forged (other secret), expired: rejected.</li>
+  <li>A secret under 256 bits: refused at startup.</li>
+</ol>
+<p>Half of that list is about saying <em>no</em>. Writing it before the code is how you make sure the "no" cases exist at all. These are <strong>pure unit tests</strong>: no Spring, no database, no mocks even. <code>JWTUtil</code> is a function of its secret, so we just construct it.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/jwt/JWTUtilTest.java (the class and its first test)</figcaption>
+<pre><code class="language-java">package com.amigoscode.jwt;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ExpiredJwtException;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import io.jsonwebtoken.security.SignatureException;
+import org.junit.jupiter.api.Test;
+
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JWTUtilTest {
+
+    private static final String SECRET =
+            "foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789";
+    private static final SecretKey KEY = Keys.hmacShaKeyFor(SECRET.getBytes(StandardCharsets.UTF_8));
+
+    private final JWTUtil underTest = new JWTUtil(SECRET);
+
+    @Test
+    void issuedTokenCarriesSubjectIssuerScopesAndExpiry() {
+        String token = underTest.issueToken("alex@amigoscode.com", "ROLE_USER");
+
+        // parse it independently with the jjwt 0.12+ API, as the notification-service would
+        Claims claims = Jwts.parser().verifyWith(KEY).build().parseSignedClaims(token).getPayload();
+        assertThat(claims.getSubject()).isEqualTo("alex@amigoscode.com");
+        assertThat(claims.getIssuer()).isEqualTo("https://amigoscode.com");
+        assertThat(claims.get("scopes", List.class)).containsExactly("ROLE_USER");
+        assertThat(claims.getExpiration()).isAfter(Date.from(Instant.now().plusSeconds(14 * 24 * 3600)));
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>Output of mvn -B -ntp test -Dtest=JWTUtilTest (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] COMPILATION ERROR :
+[ERROR] .../JWTUtilTest.java:[25,19] cannot find symbol
+  symbol:   class JWTUtil</code></pre></figure>
+<p>With stubs that return <code>null</code>, it compiles and fails inside the test's own parser: <code>IllegalArgument CharSequence cannot be null or empty.</code> There's no token yet. Fair enough.</p>
+</li>
+
+<li><h4>RED again: HS256, not "whatever the library likes"</h4>
+<p>My first green was the natural code: build the claims and end with <code>.signWith(signingKey).compact()</code>. <code>Tests run: 1, Failures: 0</code>. Looks finished. Now item 2:</p>
+<figure class="code"><figcaption>JWTUtilTest.java</figcaption>
+<pre><code class="language-java">@Test
+void tokenIsSignedWithHs256() {
+    String token = underTest.issueToken("alex@amigoscode.com");
+
+    String algorithm = Jwts.parser().verifyWith(KEY).build()
+            .parseSignedClaims(token).getHeader().getAlgorithm();
+    assertThat(algorithm).isEqualTo("HS256");
+}</code></pre></figure>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest='JWTUtilTest#issuedTokenCarriesSubjectIssuerScopesAndExpiry+tokenIsSignedWithHs256'</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] JWTUtilTest.tokenIsSignedWithHs256 -- &lt;&lt;&lt; FAILURE!
+expected: "HS256"
+ but was: "HS512"
+[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<p>There's the trap from the theory section, caught in half a second instead of in another service's logs. The first test couldn't see it, because a parser holding the same key accepts either algorithm. That's the right red: one fact wrong, named precisely.</p>
+</li>
+
+<li><h4>GREEN: <code>JWTUtil</code></h4>
+<p>Name the algorithm: <code>.signWith(signingKey, Jwts.SIG.HS256)</code>. Two green. The remaining items each pull in one small method, and the class ends up here:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTUtil.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.jwt;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+
+import static java.time.temporal.ChronoUnit.DAYS;
+
+@Service
+public class JWTUtil {
+
+    static final String ISSUER = "https://amigoscode.com";
+
+    private final SecretKey signingKey;
+
+    // The secret now comes from configuration (jwt.secret) so the notification-service
+    // can validate the very same HMAC-SHA tokens.
+    public JWTUtil(@Value("${jwt.secret}") String secret) {
+        this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public String issueToken(String subject) {
+        return issueToken(subject, Map.of());
+    }
+
+    public String issueToken(String subject, String... scopes) {
+        return issueToken(subject, Map.of("scopes", scopes));
+    }
+
+    public String issueToken(String subject, List&lt;String&gt; scopes) {
+        return issueToken(subject, Map.of("scopes", scopes));
+    }
+
+    public String issueToken(String subject, Map&lt;String, Object&gt; claims) {
+        Instant now = Instant.now();
+        // Builder pattern: jjwt 0.12+ dropped the setXxx() style for fluent names
+        return Jwts.builder()
+                .claims(claims)
+                .subject(subject)
+                .issuer(ISSUER)
+                .issuedAt(Date.from(now))
+                .expiration(Date.from(now.plus(15, DAYS)))
+                // pin HS256: signWith(key) alone would pick HS512 for a 68-byte key,
+                // and consumers such as NimbusJwtDecoder default to HS256.
+                .signWith(signingKey, Jwts.SIG.HS256)
+                .compact();
+    }
+
+    public String getSubject(String token) {
+        return getClaims(token).getSubject();
+    }
+
+    private Claims getClaims(String token) {
+        return Jwts.parser()
+                .verifyWith(signingKey)
+                .build()
+                .parseSignedClaims(token)
+                .getPayload();
+    }
+
+    public boolean isTokenValid(String jwt, String username) {
+        String subject = getSubject(jwt);
+        return subject.equals(username) &amp;&amp; !isTokenExpired(jwt);
+    }
+
+    private boolean isTokenExpired(String jwt) {
+        return getClaims(jwt).getExpiration().before(new Date());
+    }
+}</code></pre></figure>
+<p><strong>REFACTOR.</strong> The overloads of <code>issueToken</code> all funnel into the one that takes a <code>Map</code>, and both readers share the private <code>getClaims</code>. That's the tidying you do while green; the public behaviour didn't move.</p>
+<p>Walk through it like a reviewer would:</p>
+<ul>
+  <li><strong>Constructor injection of a <code>@Value</code></strong>: no field injection (ArchUnit will enforce that later in this chapter), and it makes the class trivially unit-testable: <code>new JWTUtil("secret…")</code>.</li>
+  <li><strong><code>Keys.hmacShaKeyFor</code></strong> turns bytes into a <code>SecretKey</code> and refuses anything under 256 bits (RFC 7518 says so).</li>
+  <li><strong>The builder</strong> is the Builder pattern in its natural habitat. jjwt 0.12 renamed <code>setSubject</code>/<code>setIssuer</code> to plain <code>subject</code>/<code>issuer</code>, and parsing changed from <code>parserBuilder().setSigningKey(k).build().parseClaimsJws(t).getBody()</code> to <code>parser().verifyWith(k).build().parseSignedClaims(t).getPayload()</code>. If an older blog post doesn't compile, that's why.</li>
+  <li><strong><code>parseSignedClaims</code></strong> does the real security work: it checks the signature and the expiry, and throws if either is wrong. Our <code>isTokenExpired</code> is belt and braces on top.</li>
+</ul>
+<div class="callout warn"><p class="t">Small honesty note</p><p>The comment in the repo says "a 68-byte key". The default secret is actually 67 bytes, as <code>wc -c</code> showed (the notification-service's comment gets it right). Doesn't change anything, 67 is still over 64, but it's a nice reminder that comments rot and tests don't: the HS256 assertion above is what actually protects us.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> in <code>JWTUtil.java</code> lists the methods; jump straight to <code>getClaims</code></li>
+  <li><kbd>K</kbd> on <code>parseSignedClaims</code> shows jjwt's Javadoc, including the exceptions it throws</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>issueToken</code> lists every caller (the controller and <code>AuthenticationService</code>, once you've written them)</li>
+</ul></div>
+</li>
+
+<li><h4>The rest of the list, as tests</h4>
+<p>Edge cases belong here (expired, forged, weak key) because here they cost milliseconds:</p>
+<figure class="code"><figcaption>JWTUtilTest.java (the other five; the class now matches the repo)</figcaption>
+<pre><code class="language-java">@Test
+void getSubjectReturnsTheSubject() {
+    String token = underTest.issueToken("jamila@amigoscode.com", List.of("ROLE_USER"));
+
+    assertThat(underTest.getSubject(token)).isEqualTo("jamila@amigoscode.com");
+}
+
+@Test
+void tokenIsValidOnlyForItsOwnUser() {
+    String token = underTest.issueToken("alex@amigoscode.com");
+
+    assertThat(underTest.isTokenValid(token, "alex@amigoscode.com")).isTrue();
+    assertThat(underTest.isTokenValid(token, "someone.else@amigoscode.com")).isFalse();
+}
+
+@Test
+void tokenSignedWithAnotherSecretIsRejected() {
+    JWTUtil otherIssuer = new JWTUtil("another_secret_another_secret_another_secret_1234");
+    String forged = otherIssuer.issueToken("alex@amigoscode.com");
+
+    assertThatThrownBy(() -&gt; underTest.getSubject(forged))
+            .isInstanceOf(SignatureException.class);
+}
+
+@Test
+void expiredTokenIsRejected() {
+    String expired = Jwts.builder()
+            .subject("alex@amigoscode.com")
+            .issuedAt(Date.from(Instant.now().minusSeconds(120)))
+            .expiration(Date.from(Instant.now().minusSeconds(60)))
+            .signWith(KEY, Jwts.SIG.HS256)
+            .compact();
+
+    assertThatThrownBy(() -&gt; underTest.isTokenValid(expired, "alex@amigoscode.com"))
+            .isInstanceOf(ExpiredJwtException.class);
+}
+
+@Test
+void secretShorterThan256BitsIsRefused() {
+    // HMAC-SHA keys must be at least 256 bits; jjwt enforces it (RFC 7518)
+    assertThatThrownBy(() -&gt; new JWTUtil("too-short"))
+            .isInstanceOf(io.jsonwebtoken.security.WeakKeyException.class);
+}</code></pre></figure>
+<p>Dissect it:</p>
+<ul>
+  <li><strong>Arrange</strong> happens once, in fields: the same secret as <code>application.yml</code>'s default, and an independent <code>KEY</code> built from it. Using an independent parser (not <code>underTest.getSubject</code>) in the first two tests matters: it checks the token the way an <em>outsider</em> (the notification-service) would see it, so a bug that's symmetric inside <code>JWTUtil</code> can't hide.</li>
+  <li><strong><code>tokenIsSignedWithHs256</code></strong> is the guard for the pinning story. You saw it red, so you know it can fail: if someone "simplifies" the <code>signWith</code> call next year, it will again.</li>
+  <li><strong>The negative tests</strong> (forged, expired, weak key) are where security tests earn their money. A login that works is easy; a login that refuses correctly is the job. <code>expiredTokenIsRejected</code> builds a token by hand with an <code>exp</code> in the past, because waiting 15 days for a test is a bit much.</li>
+  <li><strong>Test names are sentences</strong>. When one fails in CI, the name alone tells you what broke.</li>
+  <li><strong>Born green.</strong> Some of these pass the moment you write them: jjwt already rejects bad signatures, expired tokens and short keys. They aren't TDD steps, they're guards on a library we depend on. Check that such a test <em>can</em> fail by breaking something on purpose: give <code>otherIssuer</code> the <em>same</em> secret and the forged-token test should go red.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note: TDD and security code</p><p>Test-first fits token logic, authorization rules ("no token means 403") and every security bug you ever fix. It fits poorly for discovering how Spring Security's filter chain behaves: I explore that with a running app and <code>curl</code>, then pin what I learned with slice tests, which is how the next sections go. And TDD never tells you that you're <em>secure</em>. It proves the refusals you thought of; threat modelling and review are for the ones you didn't.</p></div>
+<div class="checkpoint"><p class="t">Checkpoint: run the unit test</p><p>No Docker needed.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B -ntp test -Dtest=JWTUtilTest
+# [INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.672 s -- in com.amigoscode.jwt.JWTUtilTest
+# [INFO] BUILD SUCCESS</code></pre></figure></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>Inside nvim with the neotest Java adapter, put the cursor in <code>tokenIsSignedWithHs256</code> and press <kbd>Space</kbd><kbd>t</kbd><kbd>r</kbd> to run just that test, <kbd>Space</kbd><kbd>t</kbd><kbd>t</kbd> for the whole file, <kbd>Space</kbd><kbd>t</kbd><kbd>o</kbd> to see the output. On the command line, <code>-Dtest='JWTUtilTest#tokenIsSignedWithHs256'</code> runs one method.</p></div>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Do it test-first: refuse another issuer's tokens</p><p>Our tokens say <code>iss: https://amigoscode.com</code>, but <code>JWTUtil</code> never checks it. Suppose staging shares the signing key by accident (it happens): its tokens would work in production. Write the failing test first, then the one-line fix.</p>
+<details><summary>Hint</summary><p>Build a token by hand like <code>expiredTokenIsRejected</code> does, signed with <code>KEY</code>, with a future expiry and a different <code>issuer(...)</code>. jjwt's parser builder has <code>requireIssuer</code>.</p></details>
+<details><summary>Solution</summary><figure class="code"><figcaption>JWTUtilTest.java (import io.jsonwebtoken.IncorrectClaimException)</figcaption>
+<pre><code class="language-java">@Test
+void tokenFromAnotherIssuerIsRejected() {
+    String foreign = Jwts.builder()
+            .subject("alex@amigoscode.com")
+            .issuer("https://staging.amigoscode.com")
+            .expiration(Date.from(Instant.now().plusSeconds(60)))
+            .signWith(KEY, Jwts.SIG.HS256)
+            .compact();
+
+    assertThatThrownBy(() -&gt; underTest.getSubject(foreign))
+            .isInstanceOf(IncorrectClaimException.class);
+}</code></pre></figure>
+<figure class="code"><figcaption>Output (real, trimmed)</figcaption>
+<pre><code class="language-bash">[ERROR] JWTUtilTest.tokenFromAnotherIssuerIsRejected -- &lt;&lt;&lt; FAILURE!
+Expecting code to raise a throwable.
+[ERROR] Tests run: 8, Failures: 1, Errors: 0, Skipped: 0</code></pre></figure>
+<figure class="code"><figcaption>JWTUtil.getClaims, green</figcaption>
+<pre><code class="language-java">return Jwts.parser()
+        .verifyWith(signingKey)
+        .requireIssuer(ISSUER)
+        .build()
+        .parseSignedClaims(token)
+        .getPayload();</code></pre></figure>
+<p>8 green. The red matters here: it's proof that the hole was real, not a theory. The notification-service in Chapter 18 does validate the issuer; the backend in the repo doesn't, so this is an improvement to keep on a branch if you want to match the repo exactly.</p></details></div>
+
+<h2 id="filter-chain">Build: the filter chain and the JWT filter</h2>
+<div class="callout theory"><p class="t">Theory: Chain of Responsibility</p>
+<p>Spring Security is a list of servlet filters that every request walks through in order. Each filter does one job and then either passes the request on (<code>filterChain.doFilter(...)</code>) or stops it. That's the Chain of Responsibility pattern: a request travels along a chain of handlers, and no handler needs to know who comes next. Adding a feature means adding a link, not editing the others.</p></div>
+<figure class="diagram"><svg viewBox="0 0 720 270" role="img" aria-label="The security filter chain: CORS, then our JWT filter which fills the security context, then the username and password filter, exception translation and the authorization filter, and finally the dispatcher servlet and controller. If authorization fails, the exception translation filter calls our entry point.">
+  <defs>
+    <marker id="g09b-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g09b-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="sm" x="20" y="58">request</text>
+  <path class="ln" d="M20 70H44" marker-end="url(#g09b-a)"/>
+  <rect class="box" x="48" y="44" width="100" height="52" rx="8"/>
+  <text class="lbl" x="98" y="68" text-anchor="middle">CorsFilter</text>
+  <text class="sm" x="98" y="86" text-anchor="middle">preflight</text>
+  <path class="ln" d="M148 70H166" marker-end="url(#g09b-a)"/>
+  <rect class="box hl" x="170" y="44" width="124" height="52" rx="8"/>
+  <text class="lbl acc" x="232" y="68" text-anchor="middle">JWTAuthentication</text>
+  <text class="sm" x="232" y="86" text-anchor="middle">Filter (ours)</text>
+  <path class="ln" d="M294 70H312" marker-end="url(#g09b-a)"/>
+  <rect class="box" x="316" y="44" width="120" height="52" rx="8"/>
+  <text class="lbl" x="376" y="68" text-anchor="middle">UsernamePassword</text>
+  <text class="sm" x="376" y="86" text-anchor="middle">AuthenticationFilter</text>
+  <path class="ln" d="M436 70H454" marker-end="url(#g09b-a)"/>
+  <rect class="box" x="458" y="44" width="112" height="52" rx="8"/>
+  <text class="lbl" x="514" y="68" text-anchor="middle">Exception</text>
+  <text class="sm" x="514" y="86" text-anchor="middle">TranslationFilter</text>
+  <path class="ln" d="M570 70H588" marker-end="url(#g09b-a)"/>
+  <rect class="box" x="592" y="44" width="112" height="52" rx="8"/>
+  <text class="lbl" x="648" y="68" text-anchor="middle">Authorization</text>
+  <text class="sm" x="648" y="86" text-anchor="middle">Filter</text>
+  <path class="ln" d="M648 96V146" marker-end="url(#g09b-a)"/>
+  <rect class="box sky" x="568" y="150" width="140" height="48" rx="8"/>
+  <text class="lbl" x="638" y="179" text-anchor="middle">Controller</text>
+  <path class="ln dash" d="M232 96V150" marker-end="url(#g09b-a)"/>
+  <rect class="box" x="150" y="154" width="164" height="44" rx="8"/>
+  <text class="sm" x="232" y="172" text-anchor="middle">SecurityContextHolder</text>
+  <text class="sm" x="232" y="188" text-anchor="middle">= authenticated user</text>
+  <path class="ln acc" d="M514 96V214" marker-end="url(#g09b-b)"/>
+  <rect class="box hl" x="420" y="218" width="190" height="44" rx="8"/>
+  <text class="lbl acc" x="515" y="236" text-anchor="middle">DelegatedAuthEntryPoint</text>
+  <text class="sm" x="515" y="252" text-anchor="middle">not authenticated → ApiError</text>
+  <text class="sm" x="588" y="128">authenticated?</text>
+</svg><figcaption>Simplified: the real chain has more links (security context, headers, logout, anonymous). Ours is inserted before <code>UsernamePasswordAuthenticationFilter</code>; when the authorization filter says no to an anonymous request, the exception translation filter hands over to our entry point.</figcaption></figure>
+
+<ol class="steps">
+<li><h4>Write the JWT filter</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/jwt/JWTAuthenticationFilter.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.jwt;
+
+import com.amigoscode.customer.CustomerUserDetailsService;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.jspecify.annotations.NonNull;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.userdetails.UserDetails;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+
+@Component
+public class JWTAuthenticationFilter extends OncePerRequestFilter {
+
+    private final JWTUtil jwtUtil;
+    private final UserDetailsService userDetailsService;
+
+    public JWTAuthenticationFilter(JWTUtil jwtUtil,
+                                   CustomerUserDetailsService userDetailsService) {
+        this.jwtUtil = jwtUtil;
+        this.userDetailsService = userDetailsService;
+    }
+
+    @Override
+    protected void doFilterInternal(@NonNull HttpServletRequest request,
+                                    @NonNull HttpServletResponse response,
+                                    @NonNull FilterChain filterChain)
+            throws ServletException, IOException {
+
+        String authHeader = request.getHeader("Authorization");
+
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        String jwt = authHeader.substring(7);
+        String subject = jwtUtil.getSubject(jwt);
+
+        if (subject != null &amp;&amp;
+                SecurityContextHolder.getContext().getAuthentication() == null) {
+            UserDetails userDetails = userDetailsService.loadUserByUsername(subject);
+            if (jwtUtil.isTokenValid(jwt, userDetails.getUsername())) {
+                UsernamePasswordAuthenticationToken authenticationToken =
+                        new UsernamePasswordAuthenticationToken(
+                            userDetails, null, userDetails.getAuthorities()
+                        );
+                authenticationToken.setDetails(
+                        new WebAuthenticationDetailsSource().buildDetails(request)
+                );
+                SecurityContextHolder.getContext().setAuthentication(authenticationToken);
+            }
+        }
+        filterChain.doFilter(request, response);
+
+    }
+}</code></pre></figure>
+<p>Read it as a decision tree:</p>
+<ol>
+  <li><strong>No <code>Bearer</code> header?</strong> Not our business. Pass it on. Maybe it's a public endpoint; maybe the authorization filter will refuse it. This filter never says no on its own.</li>
+  <li><strong>Header present?</strong> Strip <code>"Bearer "</code> (7 characters), verify the token and read the subject.</li>
+  <li><strong>Nobody authenticated yet?</strong> Load the user and double-check the token belongs to them and hasn't expired.</li>
+  <li><strong>All good?</strong> Put an <code>Authentication</code> into the <code>SecurityContextHolder</code>. That's the "wristband": everything downstream, including the authorization filter, just asks the context who's there.</li>
+</ol>
+<p><code>OncePerRequestFilter</code> guarantees one run per request even if the request is forwarded internally (for example to <code>/error</code>). <code>org.jspecify.annotations.NonNull</code> replaces the deprecated <code>org.springframework.lang.NonNull</code>: Framework 7 adopted JSpecify for null-safety.</p>
+<div class="callout senior"><p class="t">Senior's note: the database hit per request</p><p><code>loadUserByUsername</code> runs a query on <em>every</em> authenticated request. Purely stateless JWT advocates would build the principal from the claims alone. Our way costs one indexed lookup, and buys us something real: a deleted customer's token stops working immediately, because the lookup throws. That's a cheap partial answer to the "you can't revoke a JWT" problem from the table above. I'd keep it until a profiler tells me otherwise.</p></div>
+<div class="callout warn"><p class="t">Gotcha: what if the token is garbage?</p><p><code>jwtUtil.getSubject</code> throws for a malformed, forged or expired token, and nothing in this filter catches it. We'll see exactly what the client gets in the 401-versus-403 section, and fix it in this chapter's mission.</p></div>
+</li>
+
+<li><h4>Assemble the chain with the lambda DSL</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/SecurityFilterChainConfig.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.security;
+
+import com.amigoscode.jwt.JWTAuthenticationFilter;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+/**
+ * Chain of Responsibility: every request passes through the SecurityFilterChain;
+ * our {@link JWTAuthenticationFilter} is one link inserted before the
+ * username/password filter.
+ */
+@Configuration
+@EnableWebSecurity
+public class SecurityFilterChainConfig {
+
+    private final AuthenticationProvider authenticationProvider;
+    private final JWTAuthenticationFilter jwtAuthenticationFilter;
+    private final AuthenticationEntryPoint authenticationEntryPoint;
+
+    public SecurityFilterChainConfig(AuthenticationProvider authenticationProvider,
+                                     JWTAuthenticationFilter jwtAuthenticationFilter,
+                                     @Qualifier("delegatedAuthEntryPoint") AuthenticationEntryPoint authenticationEntryPoint) {
+        this.authenticationProvider = authenticationProvider;
+        this.jwtAuthenticationFilter = jwtAuthenticationFilter;
+        this.authenticationEntryPoint = authenticationEntryPoint;
+    }
+
+    // Spring Security 7 removed and(), csrf().disable() etc. Only the lambda DSL remains.
+    @Bean
+    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(AbstractHttpConfigurer::disable)
+                .cors(Customizer.withDefaults())
+                .authorizeHttpRequests(auth -&gt; auth
+                        .requestMatchers(HttpMethod.POST, "/api/v1/customers", "/api/v1/auth/login")
+                        .permitAll()
+                        .requestMatchers(HttpMethod.GET, "/ping", "/api/v1/customers/*/profile-image")
+                        .permitAll()
+                        .requestMatchers(HttpMethod.GET, "/actuator/**")
+                        .permitAll()
+                        .anyRequest()
+                        .authenticated())
+                .sessionManagement(session -&gt; session
+                        .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authenticationProvider(authenticationProvider)
+                .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+                .exceptionHandling(ex -&gt; ex.authenticationEntryPoint(authenticationEntryPoint));
+        return http.build();
+    }
+
+}</code></pre></figure>
+<p>Line by line, with the reasoning:</p>
+<ul>
+  <li><strong><code>csrf(AbstractHttpConfigurer::disable)</code></strong>: CSRF attacks ride on credentials the browser attaches automatically (cookies). Our token travels in an <code>Authorization</code> header that JavaScript has to add on purpose, so there's nothing for a forged cross-site form to ride on. If you ever move the token into a cookie, turn CSRF protection back on.</li>
+  <li><strong><code>cors(Customizer.withDefaults())</code></strong>: use the <code>CorsConfigurationSource</code> bean we're about to write.</li>
+  <li><strong><code>authorizeHttpRequests</code></strong>: rules are checked top to bottom, first match wins, so specific rules go first and <code>anyRequest().authenticated()</code> goes last as the safety net. Public: sign-up (<code>POST /api/v1/customers</code>), login, <code>/ping</code>, health checks, and <code>GET</code> on profile images. That last one looks odd; Chapter 10 explains it (short version: an <code>&lt;img src&gt;</code> tag can't send an <code>Authorization</code> header).</li>
+  <li><strong><code>STATELESS</code></strong>: never create an <code>HttpSession</code>. Every request authenticates from scratch with its token.</li>
+  <li><strong><code>addFilterBefore</code></strong>: here's where we insert our link into the chain.</li>
+  <li><strong><code>exceptionHandling</code></strong>: what to do when an anonymous request hits a protected endpoint. Next section.</li>
+</ul>
+<div class="callout warn"><p class="t">Gotcha: <code>and()</code> is gone</p><p>Spring Security 7 removed the chained style (<code>http.csrf().disable().and().sessionManagement()…</code>). If a Stack Overflow answer has <code>.and()</code> in it, it's from an older world. The lambda DSL is the only DSL now, and honestly it reads better: each concern is one block.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>JWTAuthenticationFilter</code> in the config jumps to the class; <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+  <li><kbd>%</kbd> on the opening parenthesis of <code>authorizeHttpRequests(</code> jumps to its closing one, handy in deep lambda nesting</li>
+  <li><kbd>Space</kbd><kbd>c</kbd><kbd>a</kbd> on an unresolved <code>SessionCreationPolicy</code> offers the import</li>
+</ul></div>
+</li>
+</ol>
+
+<div class="quiz" data-answer="c"><p class="q">A request arrives with no Authorization header at GET /api/v1/customers. What does JWTAuthenticationFilter do?</p><div class="opts">
+<button data-k="a" type="button">It returns 401 immediately</button>
+<button data-k="b" type="button">It throws an exception that becomes a 500</button>
+<button data-k="c" type="button">It passes the request on unchanged; the authorization filter later refuses it because nobody is authenticated</button>
+</div><p class="explain">The filter only <em>adds</em> authentication when it finds a Bearer token. Deciding what's allowed is the authorization filter's job, and when it refuses an anonymous request the entry point produces the response. One job per link in the chain.</p></div>
+
+<h2 id="cors">CORS: the browser's bouncer, not ours</h2>
+<div class="callout theory"><p class="t">Theory: same-origin policy and preflight</p>
+<p>An <em>origin</em> is scheme + host + port. <code>http://localhost:5173</code> (the React dev server) and <code>http://localhost:8080</code> (our API) are different origins. Browsers refuse to let JavaScript from one origin read responses from another unless the server says it's OK, using <code>Access-Control-Allow-*</code> headers. For anything beyond a simple GET (a JSON POST, a request with an <code>Authorization</code> header), the browser first sends an <code>OPTIONS</code> "preflight" asking permission. CORS protects <em>users</em> from malicious sites; it does nothing against curl, which ignores it completely.</p></div>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/security/CorsConfig.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.security;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+
+import java.util.List;
+
+@Configuration
+public class CorsConfig {
+
+    @Bean
+    public CorsConfigurationSource corsConfigurationSource(
+            @Value("${cors.allowed-origins}") List&lt;String&gt; allowedOrigins,
+            @Value("${cors.allowed-methods}") List&lt;String&gt; allowedMethods,
+            @Value("${cors.allowed-headers}") List&lt;String&gt; allowedHeaders,
+            @Value("${cors.exposed-headers}") List&lt;String&gt; exposedHeaders) {
+        // Spring converts comma-separated property values to List&lt;String&gt; for us
+        CorsConfiguration configuration = new CorsConfiguration();
+        configuration.setAllowedOrigins(allowedOrigins);
+        configuration.setAllowedMethods(allowedMethods);
+        configuration.setAllowedHeaders(allowedHeaders);
+        configuration.setExposedHeaders(exposedHeaders);
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", configuration);
+        return source;
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">cors:
+  allowed-origins: "*"
+  allowed-methods: "*"
+  allowed-headers: "*"
+  exposed-headers: "*"</code></pre></figure>
+<p>Two details that bite people:</p>
+<ul>
+  <li><strong>Exposed headers.</strong> By default JavaScript can only read a handful of "safe" response headers. Our sign-up and login put the token in the <code>Authorization</code> response header, so it must be <em>exposed</em>, or the React app sees <code>undefined</code> and you spend an evening blaming axios.</li>
+  <li><strong><code>@Value</code> on bean method parameters</strong>, not fields. An ArchUnit rule ("no field injection") forbids <code>@Value</code> fields, and a <code>List&lt;String&gt;</code> parameter splits comma-separated values by itself.</li>
+</ul>
+<div class="callout senior"><p class="t">Senior's note</p><p><code>"*"</code> is fine on your laptop and wrong anywhere else. In a deployed environment set <code>CORS_ALLOWED_ORIGINS=https://app.example.com</code> (Spring's relaxed binding maps it to <code>cors.allowed-origins</code>). Better still, serve the frontend and API from one domain behind the load balancer and CORS stops being a question at all, which is exactly what our Terraform ALB does in Chapter 12.</p></div>
+
+<h2 id="401-403">401 or 403: what our API actually answers</h2>
+<p>When an anonymous request reaches a protected endpoint, Spring Security calls an <code>AuthenticationEntryPoint</code>. The default sends a bare 401 or 403 with an empty body. We want our usual <code>ApiError</code> JSON instead, so our entry point hands the exception to Spring MVC's exception resolver, which routes it to our <code>@ControllerAdvice</code>:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DelegatedAuthEntryPoint.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.exception;
+
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.stereotype.Component;
+import org.springframework.web.servlet.HandlerExceptionResolver;
+
+import java.io.IOException;
+
+@Component("delegatedAuthEntryPoint")
+public class DelegatedAuthEntryPoint implements AuthenticationEntryPoint {
+
+    private final HandlerExceptionResolver handlerExceptionResolver;
+
+    public DelegatedAuthEntryPoint(
+            @Qualifier("handlerExceptionResolver") HandlerExceptionResolver handlerExceptionResolver) {
+        this.handlerExceptionResolver = handlerExceptionResolver;
+    }
+
+    @Override
+    public void commence(HttpServletRequest request,
+                         HttpServletResponse response,
+                         AuthenticationException authException)
+            throws IOException, ServletException {
+        handlerExceptionResolver.resolveException(
+                request, response, null, authException
+        );
+    }
+}</code></pre></figure>
+<p>That's the Adapter pattern in miniature: security speaks <code>AuthenticationEntryPoint</code>, MVC speaks <code>HandlerExceptionResolver</code>, this class translates. Then two new handlers in the advice:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/exception/DefaultExceptionHandler.java (the two security handlers)</figcaption>
+<pre><code class="language-java">@ExceptionHandler(InsufficientAuthenticationException.class)
+public ResponseEntity&lt;ApiError&gt; handleException(InsufficientAuthenticationException e,
+                                                HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.FORBIDDEN.value(),
+            LocalDateTime.now()
+    );
+
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.FORBIDDEN);
+}
+
+@ExceptionHandler(BadCredentialsException.class)
+public ResponseEntity&lt;ApiError&gt; handleException(BadCredentialsException e,
+                                                HttpServletRequest request) {
+    ApiError apiError = new ApiError(
+            request.getRequestURI(),
+            e.getMessage(),
+            HttpStatus.UNAUTHORIZED.value(),
+            LocalDateTime.now()
+    );
+
+    return new ResponseEntity&lt;&gt;(apiError, HttpStatus.UNAUTHORIZED);
+}</code></pre></figure>
+<p>Here's what the running API really answers. I ran these against the finished backend with curl:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Request</th><th>Status</th><th>Body (abridged)</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/v1/customers</code>, no header</td><td>403</td><td>(the entry point path)</td></tr>
+<tr><td><code>POST /api/v1/auth/login</code>, wrong password</td><td>401</td><td><code>{"path":"/api/v1/auth/login","message":"Bad credentials","statusCode":401,…}</code></td></tr>
+<tr><td><code>GET /api/v1/customers</code>, <code>Bearer abc.def.ghi</code></td><td>403</td><td><code>{"path":"/error","message":"Full authentication is required to access this resource","statusCode":403,…}</code></td></tr>
+<tr><td><code>GET /api/v1/customers</code>, valid token</td><td>200</td><td>the customer list</td></tr>
+</tbody></table></div>
+<p>So: a missing token is a <strong>403</strong> in our API, and a wrong password at login is a <strong>401</strong>. By the textbook, "no credentials at all" should be a 401 with a <code>WWW-Authenticate</code> header. Why the bend? Spring raises <code>InsufficientAuthenticationException</code> for an anonymous request, and this codebase has always mapped it to <code>FORBIDDEN</code>. The tests assert it (<code>getCustomersWithoutAuthenticationIsForbidden</code> below), the frontends handle it, and the load-balancer checks later in the course expect it. Changing a status code is changing a contract, so we keep it and we're honest about it.</p>
+<p>And why is wrong-password a 401 even for an <em>unknown</em> email? <code>DaoAuthenticationProvider</code> deliberately turns <code>UsernameNotFoundException</code> into <code>BadCredentialsException</code>, so an attacker can't use the login form to test which emails have accounts. Good default; don't "improve" it.</p>
+<div class="callout warn"><p class="t">Gotcha: the garbage token ends up at <code>/error</code></p><p>Look at the third row. The path says <code>/error</code>, not <code>/api/v1/customers</code>. The filter's <code>getSubject</code> threw <code>MalformedJwtException</code>; the servlet container logged <code>Servlet.service() … threw exception</code>, forwarded to Boot's <code>/error</code> page, and <em>that</em> request was anonymous, so it got the 403. The client gets a sensible-ish status by accident, plus a stack trace in your logs for every junk token a bot sends. Expired tokens take the same route. This chapter's mission fixes it.</p></div>
+
+<div class="quiz" data-answer="b"><p class="q">Someone tries to log in with an email that has no account. What does our API return, and why?</p><div class="opts">
+<button data-k="a" type="button">404, because the user doesn't exist</button>
+<button data-k="b" type="button">401 Bad credentials, the same as a wrong password, so attackers can't discover which emails are registered</button>
+<button data-k="c" type="button">403, because anonymous users are forbidden</button>
+</div><p class="explain"><code>DaoAuthenticationProvider</code> hides <code>UsernameNotFoundException</code> behind <code>BadCredentialsException</code>, which our advice maps to 401. <code>AuthenticationIT</code> even asserts it: "unknown user → 401".</p></div>
+
+<h2 id="login">Build: the login endpoint and a token on sign-up</h2>
+<ol class="steps">
+<li><h4>Request and response records</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/auth/AuthenticationRequest.java and AuthenticationResponse.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.auth;
+
+public record AuthenticationRequest(
+        String username,
+        String password
+) {
+}
+
+// AuthenticationResponse.java
+package com.amigoscode.auth;
+
+import com.amigoscode.customer.CustomerDTO;
+
+public record AuthenticationResponse (
+        String token,
+        CustomerDTO customerDTO){
+}</code></pre></figure>
+</li>
+<li><h4>The service: authenticate, then issue</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/auth/AuthenticationService.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.auth;
+
+import com.amigoscode.customer.Customer;
+import com.amigoscode.customer.CustomerDTO;
+import com.amigoscode.customer.CustomerDTOMapper;
+import com.amigoscode.jwt.JWTUtil;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.stereotype.Service;
+
+@Service
+public class AuthenticationService {
+
+    private final AuthenticationManager authenticationManager;
+    private final CustomerDTOMapper customerDTOMapper;
+    private final JWTUtil jwtUtil;
+
+    public AuthenticationService(AuthenticationManager authenticationManager,
+                                 CustomerDTOMapper customerDTOMapper,
+                                 JWTUtil jwtUtil) {
+        this.authenticationManager = authenticationManager;
+        this.customerDTOMapper = customerDTOMapper;
+        this.jwtUtil = jwtUtil;
+    }
+
+    public AuthenticationResponse login(AuthenticationRequest request) {
+        Authentication authentication = authenticationManager.authenticate(
+                new UsernamePasswordAuthenticationToken(
+                        request.username(),
+                        request.password()
+                )
+        );
+        Customer principal = (Customer) authentication.getPrincipal();
+        CustomerDTO customerDTO = customerDTOMapper.apply(principal);
+        String token = jwtUtil.issueToken(customerDTO.username(), customerDTO.roles());
+        return new AuthenticationResponse(token, customerDTO);
+    }
+
+}</code></pre></figure>
+<p><code>authenticate</code> either returns a fully populated <code>Authentication</code> or throws <code>BadCredentialsException</code>. No <code>if</code> statements about passwords in <em>our</em> code at all: we never compare passwords ourselves, BCrypt does. The cast to <code>Customer</code> works because our <code>UserDetailsService</code> returns customers.</p>
+</li>
+<li><h4>The controller</h4>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/auth/AuthenticationController.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.auth;
+
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("api/v1/auth")
+public class AuthenticationController {
+
+    private final AuthenticationService authenticationService;
+
+    public AuthenticationController(AuthenticationService authenticationService) {
+        this.authenticationService = authenticationService;
+    }
+
+    @PostMapping("login")
+    public ResponseEntity&lt;?&gt; login(@RequestBody AuthenticationRequest request) {
+        AuthenticationResponse response = authenticationService.login(request);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.AUTHORIZATION, response.token())
+                .body(response);
+    }
+
+}</code></pre></figure>
+<p>The token goes out twice: in the body (handy for clients) and in the <code>Authorization</code> header (what our frontends read). Belt and braces again; it's also why CORS must expose that header.</p>
+</li>
+<li><h4>Sign-up returns a token too</h4>
+<p>A freshly registered customer shouldn't have to log in straight away, so the controller issues a token after <code>addCustomer</code> succeeds:</p>
+<figure class="code"><figcaption>backend/src/main/java/com/amigoscode/customer/CustomerController.java (for now: the profile-image endpoints arrive in Chapter 10)</figcaption>
+<pre><code class="language-java">@RestController
+@RequestMapping("api/v1/customers")
+public class CustomerController {
+
+    private final CustomerService customerService;
+    private final JWTUtil jwtUtil;
+
+    public CustomerController(CustomerService customerService,
+                              JWTUtil jwtUtil) {
+        this.customerService = customerService;
+        this.jwtUtil = jwtUtil;
+    }
+
+    @PostMapping
+    public ResponseEntity&lt;?&gt; registerCustomer(
+            @RequestBody CustomerRegistrationRequest request) {
+        customerService.addCustomer(request);
+        String jwtToken = jwtUtil.issueToken(request.email(), "ROLE_USER");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.AUTHORIZATION, jwtToken)
+                .build();
+    }
+
+    // … getCustomers, getCustomer, deleteCustomer, updateCustomer unchanged …
+}</code></pre></figure>
+<p>Hold that <code>import com.amigoscode.jwt.JWTUtil</code> in your head. The customer package now depends on the jwt package, and the jwt filter depends on <code>CustomerUserDetailsService</code> in the customer package. That's a cycle, and we'll catch it with ArchUnit in a moment.</p>
+</li>
+</ol>
+
+<figure class="diagram"><svg viewBox="0 0 720 380" role="img" aria-label="Sequence: the client posts credentials to the authentication controller, the authentication manager loads the user through the user details service and checks the BCrypt hash, JWTUtil issues an HS256 token, and the client gets it back. Then the client calls GET customers with a Bearer token; the JWT filter verifies it, loads the user and the controller answers 200.">
+  <defs>
+    <marker id="g09c-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g09c-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="10" y="10" width="100" height="34" rx="6"/><text class="lbl" x="60" y="32" text-anchor="middle">Client</text>
+  <rect class="box" x="150" y="10" width="120" height="34" rx="6"/><text class="lbl" x="210" y="32" text-anchor="middle">Auth controller</text>
+  <rect class="box" x="300" y="10" width="130" height="34" rx="6"/><text class="lbl" x="365" y="32" text-anchor="middle">AuthManager</text>
+  <rect class="box" x="460" y="10" width="120" height="34" rx="6"/><text class="lbl" x="520" y="32" text-anchor="middle">UserDetails + DB</text>
+  <rect class="box hl" x="610" y="10" width="100" height="34" rx="6"/><text class="lbl acc" x="660" y="32" text-anchor="middle">JWTUtil</text>
+  <path class="ln dash" d="M60 44V370"/><path class="ln dash" d="M210 44V370"/><path class="ln dash" d="M365 44V370"/><path class="ln dash" d="M520 44V370"/><path class="ln dash" d="M660 44V370"/>
+  <path class="ln" d="M60 70H206" marker-end="url(#g09c-a)"/><text class="sm" x="133" y="64" text-anchor="middle">POST /auth/login</text>
+  <path class="ln" d="M210 92H361" marker-end="url(#g09c-a)"/><text class="sm" x="287" y="86" text-anchor="middle">authenticate()</text>
+  <path class="ln" d="M365 114H516" marker-end="url(#g09c-a)"/><text class="sm" x="440" y="108" text-anchor="middle">loadUserByUsername</text>
+  <path class="ln dash" d="M520 136H369" marker-end="url(#g09c-a)"/><text class="sm" x="445" y="130" text-anchor="middle">Customer (hash)</text>
+  <text class="sm" x="372" y="154">BCrypt matches?</text>
+  <path class="ln dash" d="M365 170H214" marker-end="url(#g09c-a)"/><text class="sm" x="290" y="164" text-anchor="middle">Authentication</text>
+  <path class="ln acc" d="M210 192H656" marker-end="url(#g09c-b)"/><text class="sm" x="440" y="186" text-anchor="middle">issueToken(sub, scopes)  HS256</text>
+  <path class="ln dash" d="M210 214H64" marker-end="url(#g09c-a)"/><text class="sm" x="137" y="208" text-anchor="middle">200 + Authorization</text>
+  <line class="ln dash" x1="10" y1="236" x2="710" y2="236"/>
+  <path class="ln" d="M60 262H206" marker-end="url(#g09c-a)"/><text class="sm" x="133" y="256" text-anchor="middle">GET /customers Bearer</text>
+  <text class="sm" x="216" y="280">JWT filter (before controller):</text>
+  <path class="ln acc" d="M210 296H656" marker-end="url(#g09c-b)"/><text class="sm" x="440" y="290" text-anchor="middle">getSubject + isTokenValid</text>
+  <path class="ln" d="M210 318H516" marker-end="url(#g09c-a)"/><text class="sm" x="365" y="312" text-anchor="middle">loadUserByUsername (still exists?)</text>
+  <path class="ln dash" d="M210 352H64" marker-end="url(#g09c-a)"/><text class="sm" x="137" y="346" text-anchor="middle">200 customers</text>
+</svg><figcaption>Top: logging in. Bottom: every later request. The orange arrows are the only places the signing key is used.</figcaption></figure>
+
+<div class="checkpoint"><p class="t">Checkpoint: try it by hand</p><p>Start the database (<code>docker compose up -d db</code>) and the app (<code>mvn spring-boot:run</code>), then poke it. These are the real responses from my run:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">A=localhost:8080/api/v1
+
+curl -s -o /dev/null -w '%{http_code}\n' $A/customers
+# 403
+
+curl -s -D - -o /dev/null -X POST $A/customers -H 'Content-Type: application/json' \
+  -d '{"name":"Ada Lovelace","email":"ada@amigoscode.com","password":"password","age":36,"gender":"FEMALE"}'
+# HTTP/1.1 200
+# Authorization: eyJhbGciOiJIUzI1NiJ9.eyJzY29wZXMiOlsiUk9MRV9VU0VSIl0sInN1YiI6ImFk…
+
+curl -s -X POST $A/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"ada@amigoscode.com","password":"nope"}'
+# {"path":"/api/v1/auth/login","message":"Bad credentials","statusCode":401,"localDateTime":"2026-12-14T21:40:08.972947"}
+
+TOKEN=$(curl -s -X POST $A/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"ada@amigoscode.com","password":"password"}' | jq -r .token)
+curl -s $A/customers -H "Authorization: Bearer $TOKEN"
+# [{"id":1,"name":"Ada Lovelace","email":"ada@amigoscode.com","gender":"FEMALE","age":36,
+#   "roles":["ROLE_USER"],"username":"ada@amigoscode.com","profileImageId":null}]</code></pre></figure></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p>If you use the LazyVim <code>util.rest</code> extra (kulala.nvim), put these requests in a <code>backend/requests.http</code> file and send each with <kbd>Space</kbd><kbd>R</kbd><kbd>s</kbd>. Much nicer than scrolling back through curl history, and the file doubles as API documentation for the next person.</p></div>
+
+<h2 id="tests">Testing security at three levels</h2>
+<p>Security is the place where "it works on my machine" is least comforting. We test it three ways, each catching what the others can't:</p>
+<div class="bars">
+<div class="row"><span>Unit: JWTUtilTest</span><div class="track"><div class="fill" style="width:92%">0.7 s · every token edge case</div></div></div>
+<div class="row"><span>Slice: CustomerControllerTest</span><div class="track"><div class="fill" style="width:60%">~4 s · real filter chain, mocked service</div></div></div>
+<div class="row"><span>Integration: AuthenticationIT</span><div class="track"><div class="fill acc" style="width:30%">real Postgres + Tomcat + BCrypt</div></div></div>
+</div>
+
+<h3>The slice test that security broke</h3>
+<p>Remember the warning when we added the starter? <code>@WebMvcTest</code> loads Spring Security's auto-configuration, so every Chapter 5 controller test started answering 401. Two ways out. The lazy one is <code>@AutoConfigureMockMvc(addFilters = false)</code>, which switches security off in the test. Don't. Then nothing tests that the right endpoints are public and the rest aren't. The better way: import our <em>real</em> security configuration into the slice and mock only what's behind the controller.</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/customer/CustomerControllerTest.java (for now: Chapter 11 adds a sixth test, concurrentModificationIsMappedTo409)</figcaption>
+<pre><code class="language-java">/**
+ * Web slice test: only the MVC layer + our real security configuration are
+ * loaded (no database, no Kafka). The service is replaced with a Mockito mock.
+ * &lt;p&gt;
+ * Boot 4: {@code @MockBean} is gone, use Spring Framework's {@code @MockitoBean}.
+ * MockMvcTester is the AssertJ-flavoured MockMvc API (Spring 6.2+).
+ */
+@WebMvcTest(CustomerController.class)
+@Import({
+        SecurityConfig.class,
+        SecurityFilterChainConfig.class,
+        CorsConfig.class,
+        DelegatedAuthEntryPoint.class,
+        JWTAuthenticationFilter.class,
+        JWTUtil.class
+})
+class CustomerControllerTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @Autowired
+    private JWTUtil jwtUtil;
+
+    @MockitoBean
+    private CustomerService customerService;
+
+    @MockitoBean
+    private CustomerUserDetailsService userDetailsService;
+
+    private static final CustomerDTO ALEX = new CustomerDTO(
+            1, "Alex", "alex@amigoscode.com", Gender.MALE, 21,
+            List.of("ROLE_USER"), "alex@amigoscode.com", null);
+
+    @Test
+    void getCustomersWithoutAuthenticationIsForbidden() {
+        assertThat(mvc.get().uri("/api/v1/customers"))
+                .hasStatus(403);
+    }
+
+    @Test
+    @WithMockUser // pretend a user is already authenticated, bypassing JWT
+    void getCustomersReturnsJsonList() {
+        when(customerService.getAllCustomers()).thenReturn(List.of(ALEX));
+
+        MvcTestResult result = mvc.get().uri("/api/v1/customers").exchange();
+
+        assertThat(result)
+                .hasStatusOk()
+                .hasContentType(MediaType.APPLICATION_JSON)
+                .bodyJson()
+                .extractingPath("$[0].email").isEqualTo("alex@amigoscode.com");
+        assertThat(result).bodyJson()
+                .extractingPath("$[0].roles").asArray().containsExactly("ROLE_USER");
+    }
+
+    @Test
+    void getCustomerWithRealJwtIsAuthenticatedByOurFilter() {
+        // a token signed with the configured jwt.secret, checked by JWTAuthenticationFilter
+        Customer alex = new Customer(1, "Alex", "alex@amigoscode.com", "hash", 21, Gender.MALE);
+        when(userDetailsService.loadUserByUsername("alex@amigoscode.com")).thenReturn(alex);
+        when(customerService.getCustomer(1)).thenReturn(ALEX);
+        String token = jwtUtil.issueToken("alex@amigoscode.com", "ROLE_USER");
+
+        assertThat(mvc.get().uri("/api/v1/customers/1")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                .hasStatusOk()
+                .bodyJson()
+                .extractingPath("$.name").isEqualTo("Alex");
+    }
+
+    @Test
+    void registrationIsPublicAndReturnsJwtInAuthorizationHeader() {
+        MvcTestResult result = mvc.post().uri("/api/v1/customers")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"name":"Jamila","email":"jamila@amigoscode.com",
+                         "password":"password","age":19,"gender":"FEMALE"}
+                        """)
+                .exchange();
+
+        assertThat(result).hasStatusOk();
+        String token = result.getResponse().getHeader(HttpHeaders.AUTHORIZATION);
+        assertThat(jwtUtil.getSubject(token)).isEqualTo("jamila@amigoscode.com");
+        verify(customerService).addCustomer(new CustomerRegistrationRequest(
+                "Jamila", "jamila@amigoscode.com", "password", 19, Gender.FEMALE));
+    }
+
+    @Test
+    @WithMockUser
+    void unknownCustomerIs404WithApiErrorBody() {
+        when(customerService.getCustomer(99))
+                .thenThrow(new ResourceNotFoundException("customer with id [99] not found"));
+
+        assertThat(mvc.get().uri("/api/v1/customers/99"))
+                .hasStatus(404)
+                .bodyJson()
+                .extractingPath("$.message").isEqualTo("customer with id [99] not found");
+    }
+}</code></pre></figure>
+<p>This is a <strong>slice test</strong>: a real Spring context, but only the web layer. Dissect it:</p>
+<ul>
+  <li><strong><code>@WebMvcTest(CustomerController.class)</code></strong> loads one controller, Jackson, validation and MockMvc. No DAOs, no Postgres, no Tomcat. In Boot 4 it lives in <code>org.springframework.boot.webmvc.test.autoconfigure</code> (from <code>spring-boot-starter-webmvc-test</code>).</li>
+  <li><strong><code>@Import({…})</code></strong> is the important line: our real <code>SecurityFilterChain</code>, entry point, JWT filter and <code>JWTUtil</code>. The test now proves our <em>actual</em> rules, not Spring's defaults.</li>
+  <li><strong><code>@MockitoBean</code></strong> replaces the service and the user lookup with Mockito mocks (Boot 4 removed <code>@MockBean</code>). Two kinds of doubles appear: <code>when(…).thenReturn(…)</code> makes them <em>stubs</em>; <code>verify(customerService).addCustomer(…)</code> uses one as a <em>mock</em>, asserting the interaction.</li>
+  <li><strong>Two ways to be logged in.</strong> <code>@WithMockUser</code> drops a fake user straight into the security context, skipping the JWT filter, perfect when the test is about the controller's JSON. <code>getCustomerWithRealJwtIsAuthenticatedByOurFilter</code> does it for real: a token signed with the configured secret, run through our filter. Having both is deliberate.</li>
+  <li><strong><code>MockMvcTester</code></strong> is the AssertJ flavour of MockMvc: <code>hasStatus(403)</code>, <code>bodyJson().extractingPath("$.name")</code>. Reads like a sentence and gives far better failure messages than the old <code>andExpect(jsonPath(…))</code>.</li>
+</ul>
+<p><strong>Why a slice and not a unit test?</strong> Because the thing under test <em>is</em> configuration: URL matchers, filter order, the entry point. You can't unit-test a <code>SecurityFilterChain</code> in a meaningful way; it only means something when Spring assembles it. <strong>Why a slice and not an integration test?</strong> Speed and focus: no database means a failure here is about web and security, nothing else.</p>
+
+<h3>The integration test: login for real</h3>
+<p>First, the shared base class from Chapter 6 gets the HTTP client we need. At this point it only has Postgres:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/AbstractIntegrationTest.java (for now: Chapter 17 adds a Kafka container next to Postgres)</figcaption>
+<pre><code class="language-java">@SpringBootTest(webEnvironment = RANDOM_PORT)
+@AutoConfigureRestTestClient
+public abstract class AbstractIntegrationTest {
+
+    @ServiceConnection
+    protected static final PostgreSQLContainer POSTGRES = SharedContainers.POSTGRES;
+
+    protected static final Faker FAKER = new Faker();
+
+    @Autowired
+    protected RestTestClient restTestClient;
+}</code></pre></figure>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/AuthenticationIT.java</figcaption>
+<pre><code class="language-java">package com.amigoscode.journey;
+
+import com.amigoscode.AbstractIntegrationTest;
+import com.amigoscode.auth.AuthenticationRequest;
+import com.amigoscode.auth.AuthenticationResponse;
+import com.amigoscode.customer.CustomerDTO;
+import com.amigoscode.customer.CustomerRegistrationRequest;
+import com.amigoscode.jwt.JWTUtil;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.client.EntityExchangeResult;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class AuthenticationIT extends AbstractIntegrationTest {
+
+    private static final String AUTHENTICATION_PATH = "/api/v1/auth";
+    private static final String CUSTOMER_PATH = "/api/v1/customers";
+
+    @Autowired
+    private JWTUtil jwtUtil;
+
+    @Test
+    void canLogin() {
+        // Given
+        CustomerRegistrationRequest customerRegistrationRequest = CustomerIT.randomRegistrationRequest();
+        AuthenticationRequest authenticationRequest = new AuthenticationRequest(
+                customerRegistrationRequest.email(),
+                customerRegistrationRequest.password()
+        );
+
+        // unknown user → 401
+        restTestClient.post()
+                .uri(AUTHENTICATION_PATH + "/login")
+                .accept(MediaType.APPLICATION_JSON)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(authenticationRequest)
+                .exchange()
+                .expectStatus()
+                .isUnauthorized();
+
+        // register
+        restTestClient.post()
+                .uri(CUSTOMER_PATH)
+                .accept(MediaType.APPLICATION_JSON)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(customerRegistrationRequest)
+                .exchange()
+                .expectStatus()
+                .isOk();
+
+        // When
+        EntityExchangeResult&lt;AuthenticationResponse&gt; result = restTestClient.post()
+                .uri(AUTHENTICATION_PATH + "/login")
+                .accept(MediaType.APPLICATION_JSON)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(authenticationRequest)
+                .exchange()
+                .expectStatus()
+                .isOk()
+                .expectBody(AuthenticationResponse.class)
+                .returnResult();
+
+        // Then
+        String jwtToken = result.getResponseHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+        AuthenticationResponse authenticationResponse = result.getResponseBody();
+        CustomerDTO customerDTO = authenticationResponse.customerDTO();
+
+        assertThat(jwtUtil.isTokenValid(jwtToken, customerDTO.username())).isTrue();
+        assertThat(authenticationResponse.token()).isEqualTo(jwtToken);
+
+        assertThat(customerDTO.email()).isEqualTo(customerRegistrationRequest.email());
+        assertThat(customerDTO.age()).isEqualTo(customerRegistrationRequest.age());
+        assertThat(customerDTO.name()).isEqualTo(customerRegistrationRequest.name());
+        assertThat(customerDTO.username()).isEqualTo(customerRegistrationRequest.email());
+        assertThat(customerDTO.gender()).isEqualTo(customerRegistrationRequest.gender());
+        assertThat(customerDTO.roles()).isEqualTo(List.of("ROLE_USER"));
+    }
+
+    @Test
+    void wrongPasswordIsUnauthorized() {
+        CustomerRegistrationRequest registration = CustomerIT.randomRegistrationRequest();
+        restTestClient.post()
+                .uri(CUSTOMER_PATH)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(registration)
+                .exchange()
+                .expectStatus()
+                .isOk();
+
+        restTestClient.post()
+                .uri(AUTHENTICATION_PATH + "/login")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(new AuthenticationRequest(registration.email(), "wrong-password"))
+                .exchange()
+                .expectStatus()
+                .isUnauthorized();
+    }
+}</code></pre></figure>
+<p>This is an <strong>integration test</strong> (failsafe runs it because the name ends in <code>IT</code>). What it proves that nothing else can:</p>
+<ul>
+  <li>The password really goes through <strong>real BCrypt</strong> on the way in (sign-up) and the way out (login). The unit test stubbed the encoder; the slice test mocked the service. Only here do the hash written and the hash checked have to agree.</li>
+  <li><strong>The JPA lookup</strong> (<code>@Qualifier("jpa")</code> in <code>CustomerUserDetailsService</code>) finds a row the <strong>JDBC</strong> DAO inserted. Two strategies, one table, and only a real database can say they agree on column names.</li>
+  <li><strong>Real HTTP</strong> on a random port through Tomcat: headers, JSON, the whole filter chain.</li>
+</ul>
+<p>Its anatomy: <code>@SpringBootTest(webEnvironment = RANDOM_PORT)</code> boots the whole app on a free port; <code>@ServiceConnection</code> points the datasource at the shared Testcontainers Postgres (<code>postgres:19.0-alpine</code>, tmpfs data dir, started once per JVM); <code>RestTestClient</code> (new in Framework 7, opted in with <code>@AutoConfigureRestTestClient</code>) is the blocking sibling of <code>WebTestClient</code>. Every test makes a <em>random</em> email (<code>CustomerIT.randomRegistrationRequest()</code>), so tests never collide on the unique constraint even though they share one database. The cost: seconds of startup and Docker. That's why there are two tests here and seven in <code>JWTUtilTest</code>.</p>
+<p>The existing <code>CustomerIT</code> journeys need one change: every call except sign-up now needs a token. The helper that registers returns it:</p>
+<figure class="code"><figcaption>backend/src/test/java/com/amigoscode/journey/CustomerIT.java (helper excerpt)</figcaption>
+<pre><code class="language-java">/** Registers the customer and returns the JWT from the Authorization header. */
+private String register(CustomerRegistrationRequest request) {
+    return restTestClient.post()
+            .uri(CUSTOMER_PATH)
+            .accept(MediaType.APPLICATION_JSON)
+            .contentType(MediaType.APPLICATION_JSON)
+            .body(request)
+            .exchange()
+            .expectStatus()
+            .isOk()
+            .returnResult()
+            .getResponseHeaders()
+            .getFirst(AUTHORIZATION);
+}</code></pre></figure>
+<p>…and every later request adds <code>.header(AUTHORIZATION, "Bearer " + jwtToken)</code>. Note <code>getFirst</code>: in Framework 7 <code>HttpHeaders</code> is no longer a <code>MultiValueMap</code>, so the old <code>.get(AUTHORIZATION).get(0)</code> doesn't compile.</p>
+
+<div class="checkpoint"><p class="t">Checkpoint: slice and integration tests</p><p>Docker must be running for the IT. These are my real results on the finished backend (where <code>CustomerControllerTest</code> already has its sixth test from Chapter 11; at this point in the build you'll see 5):</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -B -ntp test -Dtest='JWTUtilTest,CustomerControllerTest'
+# [INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.jwt.JWTUtilTest
+# [INFO] Tests run: 6, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.customer.CustomerControllerTest
+
+mvn -B -ntp verify -Dit.test='AuthenticationIT,CustomerIT' -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false
+# [INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 23.13 s -- in com.amigoscode.journey.CustomerIT
+# [INFO] Tests run: 2, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 1.061 s -- in com.amigoscode.journey.AuthenticationIT
+# [INFO] BUILD SUCCESS</code></pre></figure>
+<p>Notice the times: <code>CustomerIT</code> pays for booting Spring and the container (23 s), <code>AuthenticationIT</code> reuses the cached context and takes about a second. Same configuration, same context: that's why every IT extends the one base class.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut</p><p><code>-Dtest=none -Dsurefire.failIfNoSpecifiedTests=false</code> is the incantation for "skip the unit tests, run only these ITs". Failsafe picks classes ending in <code>IT</code> (see the <code>&lt;includes&gt;</code> in the pom), surefire excludes them. Put the line in a shell alias like <code>alias mit='mvn -B -ntp verify -Dtest=none -Dsurefire.failIfNoSpecifiedTests=false -Dit.test='</code> and type <code>mit AuthenticationIT</code>.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>/</kbd> and search <code>randomRegistrationRequest</code> to see every test that builds a random customer</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens a floating terminal for the <code>mvn verify</code> line; <kbd>Esc</kbd><kbd>Esc</kbd> then <kbd>Ctrl</kbd>+<kbd>/</kbd> hides it while it runs</li>
+  <li><kbd>Space</kbd><kbd>t</kbd><kbd>s</kbd> opens the neotest summary so you can rerun a single failing IT method</li>
+</ul></div>
+
+<h2 id="archunit">ArchUnit and a cycle we're choosing to see</h2>
+<p>Our ArchUnit <code>ArchitectureTest</code> checks rules like "controllers don't talk to DAOs" and "no field injection" (that's why <code>@Value</code> sits on constructor and bean-method parameters everywhere in this chapter). It still passes:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">mvn -B -ntp test -Dtest=ArchitectureTest
+# [INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0 -- in com.amigoscode.architecture.ArchitectureTest</code></pre></figure>
+<p>But there's a rule it doesn't have. Let's add it in a scratch test and watch what happens:</p>
+<figure class="code"><figcaption>A throwaway rule (not in the repo)</figcaption>
+<pre><code class="language-java">@ArchTest
+static final ArchRule packagesAreFreeOfCycles =
+        slices().matching("com.amigoscode.(*)..").should().beFreeOfCycles();</code></pre></figure>
+<figure class="code"><figcaption>Real output</figcaption>
+<pre><code class="language-bash">Architecture Violation [Priority: MEDIUM] - Rule 'slices matching 'com.amigoscode.(*)..' should be free of cycles' was violated (1 times):
+Cycle detected: Slice customer -&gt;
+                Slice jwt -&gt;
+                Slice customer
+  1. Dependencies of Slice customer
+    - Constructor &lt;com.amigoscode.customer.CustomerController.&lt;init&gt;(com.amigoscode.customer.CustomerService, com.amigoscode.jwt.JWTUtil)&gt; has parameter of type &lt;com.amigoscode.jwt.JWTUtil&gt; in (CustomerController.java:0)
+    …
+  2. Dependencies of Slice jwt
+    - Constructor &lt;com.amigoscode.jwt.JWTAuthenticationFilter.&lt;init&gt;(com.amigoscode.jwt.JWTUtil, com.amigoscode.customer.CustomerUserDetailsService)&gt; has parameter of type &lt;com.amigoscode.customer.CustomerUserDetailsService&gt; in (JWTAuthenticationFilter.java:0)</code></pre></figure>
+<p>That's the cycle I warned you about. It's a <strong>known gap in the repo</strong>: the finished code ships with it, and the rule above isn't in <code>ArchitectureTest</code>. It works fine at runtime (Spring doesn't care about package cycles), but it means you can't reason about, or later extract, either package on its own.</p>
+<div class="exercise"><p class="t">Break the customer ↔ jwt cycle</p><p>Make the cycle rule pass without moving any class to another package.</p>
+<details><summary>Hint</summary><p>Look at the filter's <em>field</em> type. It's already the interface <code>UserDetailsService</code>. Only the constructor parameter insists on the concrete class.</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">// JWTAuthenticationFilter.java: drop the import of com.amigoscode.customer.CustomerUserDetailsService
+public JWTAuthenticationFilter(JWTUtil jwtUtil,
+                               UserDetailsService userDetailsService) {
+    this.jwtUtil = jwtUtil;
+    this.userDetailsService = userDetailsService;
+}</code></pre><p>Depend on the abstraction (Spring's interface), not the implementation: the Dependency Inversion Principle in one line. I tried it: the cycle rule passes, <code>ArchitectureTest</code> stays green and <code>CustomerControllerTest</code> still passes 6/6, because its <code>@MockitoBean CustomerUserDetailsService</code> is still the only <code>UserDetailsService</code> bean. If you want to keep the repo identical to the course's destination, leave the fix on a branch, but I'd merge it on a real team and add the rule to <code>ArchitectureTest</code> so the cycle can't come back.</p></details></div>
+
+<h2 id="terraform">Terraform: the JWT key in Secrets Manager</h2>
+<p>The default secret in <code>application.yml</code> is public, on GitHub, in this very tutorial. Production needs a key nobody has seen. Here's the infrastructure side: a <code>secrets</code> module that generates the key, stores it in Secrets Manager, and publishes plain configuration to SSM Parameter Store.</p>
+<div class="callout theory"><p class="t">Theory: secrets versus config</p><p><strong>Secrets Manager</strong> is for things that must stay secret and may rotate: the JWT key now, database credentials in Chapter 18. It costs a little per secret per month and supports rotation and fine-grained IAM. <strong>SSM Parameter Store</strong> (standard tier) is free, versioned and IAM-controlled, perfect for plain config like a DB host or bucket name. Putting config in Secrets Manager wastes money; putting secrets in plain SSM parameters wastes the point.</p></div>
+<ol class="steps">
+<li><h4>The module</h4>
+<figure class="code"><figcaption>infra/terraform/modules/secrets/main.tf</figcaption>
+<pre><code class="language-hcl"># -----------------------------------------------------------------------------
+# Secrets &amp; configuration module
+#
+#   Secrets Manager -&gt; things that must stay secret and may be rotated
+#                      (JWT signing key shared by backend + notification-service)
+#   SSM Parameter Store -&gt; plain configuration (endpoints, bucket names).
+#                      Free for standard parameters, versioned, IAM-controlled.
+# -----------------------------------------------------------------------------
+
+# random_password is "sensitive": Terraform hides it in plan output.
+# NOTE: it IS stored in the state file - protect your state (encrypted S3
+# backend with restricted access) exactly like you would protect the secret.
+resource "random_password" "jwt" {
+  length  = var.jwt_secret_length
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "jwt" {
+  name                    = "${var.name}/jwt-secret"
+  description             = "HS256 key used by amigoscode-api to sign and notification-service to verify JWTs"
+  recovery_window_in_days = var.secret_recovery_window_days
+  tags                    = var.tags
+}
+
+resource "aws_secretsmanager_secret_version" "jwt" {
+  secret_id     = aws_secretsmanager_secret.jwt.id
+  secret_string = random_password.jwt.result
+}
+
+resource "aws_ssm_parameter" "config" {
+  for_each = var.parameters
+
+  name        = "/${var.name}/${each.key}"
+  description = "Managed by Terraform"
+  type        = "String"
+  value       = each.value
+  tags        = var.tags
+}</code></pre></figure>
+<p>Notice the split between <code>aws_secretsmanager_secret</code> (the container: name, policy, recovery window) and <code>aws_secretsmanager_secret_version</code> (the value). Rotation creates new versions in the same container. And <code>for_each</code> over a map gives each SSM parameter a stable address like <code>aws_ssm_parameter.config["db/host"]</code>, so adding a key later never renumbers the others (the count-versus-for_each lesson from Chapter 8).</p>
+<p><code>special = false</code> is pragmatic: the key ends up in environment variables and shell scripts, and a <code>$</code> or a quote in a secret is a fun way to lose an afternoon. 64 characters from <code>[A-Za-z0-9]</code> is about 381 bits of entropy, far beyond HS256's 256-bit minimum.</p>
+<figure class="code"><figcaption>infra/terraform/modules/secrets/variables.tf</figcaption>
+<pre><code class="language-hcl">variable "name" {
+  description = "Prefix for secret and parameter names, e.g. \"fsp-localstack\"."
+  type        = string
+}
+
+variable "jwt_secret_length" {
+  description = "Length of the generated HS256 signing key. HS256 needs &gt;= 32 bytes (256 bits)."
+  type        = number
+  default     = 64
+
+  validation {
+    condition     = var.jwt_secret_length &gt;= 32
+    error_message = "HS256 keys must be at least 32 characters (256 bits)."
+  }
+}
+
+variable "parameters" {
+  description = &lt;&lt;-EOT
+    Plain (non-secret) configuration published to SSM Parameter Store under
+    /&lt;name&gt;/&lt;key&gt;. Example: { "kafka/bootstrap-servers" = "b-1...:9092" }.
+  EOT
+  type        = map(string)
+  default     = {}
+}
+
+variable "secret_recovery_window_days" {
+  description = "Days a deleted secret stays recoverable. 0 = delete immediately (handy for labs)."
+  type        = number
+  default     = 7
+}
+
+variable "tags" {
+  description = "Extra tags."
+  type        = map(string)
+  default     = {}
+}</code></pre></figure>
+<p>The <code>validation</code> block mirrors jjwt's <code>WeakKeyException</code> at the infrastructure layer: the same rule, enforced before anything is created. Defence in depth, written twice in two languages.</p>
+<figure class="code"><figcaption>infra/terraform/modules/secrets/outputs.tf and versions.tf</figcaption>
+<pre><code class="language-hcl">output "jwt_secret_arn" {
+  description = "ARN of the JWT signing key secret."
+  value       = aws_secretsmanager_secret.jwt.arn
+}
+
+output "jwt_secret_value" {
+  description = "The JWT key itself - only for local runs; sensitive so it is never printed."
+  value       = random_password.jwt.result
+  sensitive   = true
+}
+
+output "parameter_arns" {
+  description = "key =&gt; ARN of the SSM parameter."
+  value       = { for k, p in aws_ssm_parameter.config : k =&gt; p.arn }
+}
+
+output "parameter_names" {
+  description = "key =&gt; full SSM parameter name."
+  value       = { for k, p in aws_ssm_parameter.config : k =&gt; p.name }
+}
+
+# versions.tf
+terraform {
+  required_version = "&gt;= 1.11"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "&gt;= 6.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "&gt;= 3.6"
+    }
+  }
+}</code></pre></figure>
+<p>That's the full module; it now matches the repo.</p>
+<div class="callout warn"><p class="t">Gotcha: <code>sensitive</code> hides, it doesn't protect</p><p><code>sensitive = true</code> keeps the value out of <code>plan</code> and <code>apply</code> output. It's still in plain text in <code>terraform.tfstate</code>. For the LocalStack lab a local state file is fine; on real AWS, state lives in an encrypted, access-controlled S3 bucket (Chapter 25), because whoever reads the state reads your signing key.</p></div>
+</li>
+
+<li><h4>Call it from the stack</h4>
+<p>In <code>stack/main.tf</code>, after the <code>rds</code> module from Chapter 8. For now the only config we have to publish is where the database lives:</p>
+<figure class="code"><figcaption>infra/terraform/stack/main.tf (addition, for now: S3 adds a parameter in Chapter 10, Kafka and the per-service JDBC URLs in Chapters 17–18)</figcaption>
+<pre><code class="language-hcl">locals {
+  recovery_window = var.lab_mode ? 0 : 7
+}
+
+# ---- 4. Secrets + SSM config ------------------------------------------------
+module "secrets" {
+  source = "../modules/secrets"
+
+  name                        = var.name
+  secret_recovery_window_days = local.recovery_window
+  tags                        = var.tags
+
+  parameters = {
+    "db/host" = module.rds.address
+    "db/port" = tostring(module.rds.port)
+  }
+}</code></pre></figure>
+<figure class="code"><figcaption>infra/terraform/stack/outputs.tf and envs/localstack/outputs.tf (additions)</figcaption>
+<pre><code class="language-hcl"># stack/outputs.tf
+output "jwt_secret_arn" {
+  description = "JWT secret ARN."
+  value       = module.secrets.jwt_secret_arn
+}
+
+output "jwt_secret_value" {
+  description = "JWT key (sensitive)."
+  value       = module.secrets.jwt_secret_value
+  sensitive   = true
+}
+
+# envs/localstack/outputs.tf
+output "jwt_secret_arn" {
+  description = "JWT secret ARN."
+  value       = module.stack.jwt_secret_arn
+}</code></pre></figure>
+<p><code>recovery_window</code> uses the <code>lab_mode</code> switch: in the lab a destroyed secret disappears immediately (so the next <code>apply</code> can reuse the name), in production it stays recoverable for 7 days. The stack also needs the <code>random</code> provider in its <code>required_providers</code> (<code>hashicorp/random &gt;= 3.6</code>; the LocalStack root pins <code>~&gt; 3.9</code>). Run <code>terraform init -upgrade</code> in <code>envs/localstack</code> after adding it.</p>
+<div class="callout tf"><p class="t">Terraform: what this adds</p><ul>
+<li><code>random_password.jwt</code>: a 64-character key, generated once, kept in state.</li>
+<li><code>aws_secretsmanager_secret.jwt</code> + <code>_version</code>: <code>fsp-localstack/jwt-secret</code>.</li>
+<li><code>aws_ssm_parameter.config["db/host"]</code>, <code>["db/port"]</code>: <code>/fsp-localstack/db/host</code> and <code>/fsp-localstack/db/port</code>.</li>
+<li>Outputs: <code>jwt_secret_arn</code> (and the sensitive value inside the stack).</li>
+</ul></div>
+</li>
+
+<li><h4>Feed the key to the app</h4>
+<p>The app doesn't read Secrets Manager itself. Something outside hands it <code>JWT_SECRET</code>: in Chapter 12 the ECS task definition injects it, and locally the repo's <code>infra/scripts/run-apps-local.sh</code> does this:</p>
+<figure class="code"><figcaption>infra/scripts/run-apps-local.sh (excerpt)</figcaption>
+<pre><code class="language-bash">JWT=$(aws secretsmanager get-secret-value --secret-id "$(tf_out jwt_secret_arn)" --query SecretString --output text)
+# …
+JWT_SECRET="$JWT" \
+  nohup java -jar "$API_JAR" &gt;"$RUN_DIR/api.log" 2&gt;&amp;1 &amp;</code></pre></figure>
+<p>When the whole stack was applied for this course, the smoke script checked it like this (real output from <code>infra/scripts/smoke.sh</code>):</p>
+<figure class="code"><figcaption>Real output (excerpt)</figcaption>
+<pre><code class="language-bash">==&gt; Secrets Manager / SSM
+  ✔ JWT secret is &gt;= 32 chars (HS256)</code></pre></figure>
+<div class="callout senior"><p class="t">Senior's note: keep the app ignorant</p><p>Could the backend call Secrets Manager on startup? Sure, with the AWS SDK. I prefer it doesn't: an app that reads plain environment variables runs the same on your laptop, in CI, in ECS and in Kubernetes, and swapping secret stores never touches Java code. The platform (ECS, a script, a Kubernetes secret) is responsible for delivery. That's the Twelve-Factor "config in the environment" rule, and it ages well.</p></div>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Write the missing secrets module test</p><p>The repo has <code>terraform test</code> files for the network, rds, s3 and iam modules, but none for <code>secrets</code>. Write <code>infra/terraform/modules/secrets/tests/unit.tftest.hcl</code>: assert the naming conventions (<code>&lt;name&gt;/jwt-secret</code>, <code>/&lt;name&gt;/&lt;key&gt;</code>), the 64-character default, and that a 16-character key is rejected. Offline, no LocalStack.</p>
+<details><summary>Hint</summary><p>Mock <em>both</em> providers (<code>mock_provider "aws" {}</code> and <code>mock_provider "random" {}</code>), use <code>command = plan</code>, and test the validation with <code>expect_failures = [var.jwt_secret_length]</code>.</p></details>
+<details><summary>Solution</summary><pre><code class="language-hcl"># Unit tests for the secrets module (offline: both providers are mocked).
+mock_provider "aws" {}
+mock_provider "random" {}
+
+variables {
+  name = "unit"
+  parameters = {
+    "db/host"            = "db.example.internal"
+    "s3/customer-bucket" = "unit-customer-images"
+  }
+}
+
+run "jwt_secret_and_parameters_are_named_by_convention" {
+  command = plan
+
+  assert {
+    condition     = aws_secretsmanager_secret.jwt.name == "unit/jwt-secret"
+    error_message = "The JWT secret must be called &lt;name&gt;/jwt-secret."
+  }
+
+  assert {
+    condition     = random_password.jwt.length == 64 &amp;&amp; random_password.jwt.special == false
+    error_message = "Default key: 64 characters, no special characters."
+  }
+
+  assert {
+    condition     = aws_ssm_parameter.config["db/host"].name == "/unit/db/host"
+    error_message = "SSM parameters live under /&lt;name&gt;/&lt;key&gt;."
+  }
+
+  assert {
+    condition     = alltrue([for p in aws_ssm_parameter.config : p.type == "String"])
+    error_message = "Only plain config goes to SSM; secrets belong in Secrets Manager."
+  }
+}
+
+run "rejects_a_key_too_short_for_hs256" {
+  command = plan
+
+  variables {
+    jwt_secret_length = 16
+  }
+
+  expect_failures = [var.jwt_secret_length]
+}</code></pre>
+<p>I ran exactly this file against a copy of the module:</p>
+<pre><code class="language-bash">$ cd infra/terraform/modules/secrets &amp;&amp; terraform init -backend=false &amp;&amp; terraform test
+tests/unit.tftest.hcl... in progress
+  run "jwt_secret_and_parameters_are_named_by_convention"... pass
+  run "rejects_a_key_too_short_for_hs256"... pass
+tests/unit.tftest.hcl... tearing down
+tests/unit.tftest.hcl... pass
+
+Success! 2 passed, 0 failed.</code></pre>
+<p>It's a <strong>unit test for infrastructure</strong>: <code>mock_provider</code> is Mockito for providers, so nothing leaves your laptop and it runs in about a second. What it can't prove is that LocalStack or AWS accept the resources; that's the integration test's job (Chapter 8 showed one for RDS). Adding this file means your tree has one file more than the repo; that's a good kind of difference.</p></details></div>
+
+<div class="quiz" data-answer="a"><p class="q">Terraform marks the JWT key output <code>sensitive = true</code>. Where can the key still be read in plain text?</p><div class="opts">
+<button data-k="a" type="button">In the Terraform state file, which is why state must be stored encrypted with restricted access</button>
+<button data-k="b" type="button">Nowhere: sensitive values are encrypted by Terraform</button>
+<button data-k="c" type="button">Only in the plan output</button>
+</div><p class="explain"><code>sensitive</code> redacts CLI output only. State stores every attribute, secrets included. That's true for <code>random_password</code> and for any data source that reads a secret.</p></div>
+
+<h2 id="mission">Mission: answer bad tokens with a clean 401</h2>
+<div class="mission"><p class="t">Make malformed, forged and expired tokens a 401</p>
+<p>Right now a junk token makes the filter throw, the container logs a stack trace, and the client gets a 403 from <code>/error</code>. Change <code>JWTAuthenticationFilter</code> so any invalid token gets a 401 with a <code>WWW-Authenticate: Bearer error="invalid_token"</code> header (RFC 6750's way of saying "your token is bad"), without an exception. Prove it with a slice test that sends <code>Bearer abc.def.ghi</code>. Keep the "no token at all → 403" contract unchanged.</p>
+<details><summary>Hint 1</summary><p>Every jjwt failure (<code>MalformedJwtException</code>, <code>SignatureException</code>, <code>ExpiredJwtException</code>) extends <code>io.jsonwebtoken.JwtException</code>. And <code>parseSignedClaims</code> already checks expiry, so wrapping <code>getSubject</code> catches expired tokens too.</p></details>
+<details><summary>Hint 2</summary><p>For the test, copy the <code>@WebMvcTest</code> + <code>@Import</code> setup from <code>CustomerControllerTest</code> into a new class. Before your fix, MockMvc reports "Request failed unexpectedly: io.jsonwebtoken.MalformedJwtException".</p></details>
+<details><summary>Solution</summary><pre><code class="language-java">// JWTAuthenticationFilter.java (add: import io.jsonwebtoken.JwtException;)
+String jwt = authHeader.substring(7);
+String subject;
+try {
+    subject = jwtUtil.getSubject(jwt);   // parses + verifies signature and expiry
+} catch (JwtException e) {
+    // malformed, forged or expired: a clean 401 instead of an exception
+    response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+    response.setHeader("WWW-Authenticate", "Bearer error=\"invalid_token\"");
+    return;
+}
+
+// BadTokenTest.java
+@WebMvcTest(CustomerController.class)
+@Import({SecurityConfig.class, SecurityFilterChainConfig.class, CorsConfig.class,
+        DelegatedAuthEntryPoint.class, JWTAuthenticationFilter.class, JWTUtil.class})
+class BadTokenTest {
+
+    @Autowired
+    private MockMvcTester mvc;
+
+    @MockitoBean
+    private CustomerService customerService;
+
+    @MockitoBean
+    private CustomerUserDetailsService userDetailsService;
+
+    @Test
+    void malformedTokenIs401() {
+        assertThat(mvc.get().uri("/api/v1/customers")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer abc.def.ghi"))
+                .hasStatus(401)
+                .containsHeader(HttpHeaders.WWW_AUTHENTICATE);
+    }
+}</code></pre>
+<p>I ran both halves: before the change the test fails with <code>MalformedJwtException</code>; after it, <code>BadTokenTest</code> passes and all 6 <code>CustomerControllerTest</code> tests still pass (the no-token case still gets 403 through the entry point). Note what we did <em>not</em> do: we didn't make the filter refuse requests without a token. Separation of duties stays intact. This is a deliberate improvement over the repo; if you want your tree to match the course destination exactly, keep it on a branch.</p></details></div>
+
+<h2 id="recap">Recap</h2>
+<div class="tiles">
+<div class="tile"><b>7</b><span>JWTUtilTest unit tests</span></div>
+<div class="tile"><b>6</b><span>controller slice tests (5 now)</span></div>
+<div class="tile"><b>2</b><span>AuthenticationIT journeys</span></div>
+<div class="tile"><b>67</b><span>bytes in the default secret</span></div>
+</div>
+<ul>
+  <li><strong>Authn vs authz</strong>: login proves who you are; the token carries it; the authorization filter decides what you may do.</li>
+  <li><strong>JWT</strong>: header.payload.signature, readable by anyone, tamper-proof thanks to HMAC-SHA256. Pinned to HS256 because jjwt would pick HS512 for our 67-byte key.</li>
+  <li><strong>BCrypt</strong> at cost 10: salted, slow on purpose, 60 characters starting <code>$2a$10$</code>.</li>
+  <li><strong>The filter chain</strong> is a Chain of Responsibility; our <code>JWTAuthenticationFilter</code> is one link that only ever <em>adds</em> authentication.</li>
+  <li><strong>Our status contract</strong>: no token → 403, bad credentials → 401. Junk tokens currently take a detour through <code>/error</code> (mission fixes it).</li>
+  <li><strong>TDD</strong>: <code>JWTUtil</code> grew from a test list, and a red <code>HS512</code> is why the algorithm is pinned.</li>
+  <li><strong>Tests</strong>: unit for token logic, slice with the real security config for rules, integration for BCrypt + both DAOs + HTTP together.</li>
+  <li><strong>Terraform</strong>: the <code>secrets</code> module generates the key into Secrets Manager and publishes config to SSM; the app only ever sees <code>JWT_SECRET</code>.</li>
+  <li><strong>Known gap</strong>: the customer ↔ jwt package cycle, one constructor parameter away from fixed.</li>
+</ul>
+<p>Next up, customers want faces. In <a href="10-s3-profile-images.html">Chapter 10</a> we add profile pictures with multipart uploads, the AWS SDK and S3 (LocalStack locally), and you'll finally see why one <code>GET</code> in our security rules is public.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

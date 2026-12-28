@@ -1,0 +1,59 @@
+# Same path routing as the AWS ALB in infra/terraform/stack/main.tf:
+#   /api/v1/customers*, /api/v1/auth*  -> amigoscode-api
+#   /api/v1/notifications*             -> notification-service
+#   everything else                    -> the React app
+# (components/ add /api/v1/assistant, /ws/events, /sse/events, /api/stats and /angular)
+#
+# PathPrefix matches whole path segments: /api/v1/customers matches /api/v1/customers
+# and /api/v1/customers/7, but not /api/v1/customersXYZ (the ALB's glob would).
+# The most specific match wins, so "/" only gets what no other route claims.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: amigoscode-api
+spec:
+  parentRefs:
+    - name: amigoscode
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/customers
+        - path:
+            type: PathPrefix
+            value: /api/v1/auth
+      backendRefs:
+        - name: amigoscode-api
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: notification-service
+spec:
+  parentRefs:
+    - name: amigoscode
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/notifications
+      backendRefs:
+        - name: notification-service
+          port: 8081
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: amigoscode-react
+spec:
+  parentRefs:
+    - name: amigoscode
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: amigoscode-react
+          port: 80

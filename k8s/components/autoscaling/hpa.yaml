@@ -1,0 +1,34 @@
+# Keep the api's average CPU around 70% of its REQUEST (250m -> ~175m per pod).
+# Once the HPA exists it owns spec.replicas: a later `kubectl apply` of the Deployment
+# or a manual `kubectl scale` gets overridden at the next HPA sync.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: amigoscode-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: amigoscode-api
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      # default: no stabilisation on the way up, at most double (or +4 pods) every 15s
+      stabilizationWindowSeconds: 0
+    scaleDown:
+      # The default is 300s: after the load stops the HPA waits 5 minutes before it removes
+      # pods (protects against flapping). 60s here so the demo doesn't take forever; in
+      # production keep the default or longer.
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30

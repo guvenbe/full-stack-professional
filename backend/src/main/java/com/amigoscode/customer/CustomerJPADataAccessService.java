@@ -28,8 +28,8 @@ public class CustomerJPADataAccessService implements CustomerDao {
     }
 
     @Override
-    public void insertCustomer(Customer customer) {
-        customerRepository.save(customer);
+    public Integer insertCustomer(Customer customer) {
+        return customerRepository.save(customer).getId();
     }
 
     @Override

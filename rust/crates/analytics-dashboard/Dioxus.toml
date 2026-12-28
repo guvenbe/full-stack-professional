@@ -1,0 +1,11 @@
+# Dioxus CLI (dx) configuration. `dx serve --platform web` reads this.
+[application]
+name = "analytics-dashboard"
+default_platform = "web"
+
+[web.app]
+title = "Event Analytics | Full Stack Professional"
+
+[web.watcher]
+reload_html = true
+watch_path = ["src", "assets"]

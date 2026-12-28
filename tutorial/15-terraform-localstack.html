@@ -1,0 +1,1812 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 15: Terraform on AWS, locally · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Infrastructure as code with Terraform: desired state, plan and apply, state and drift, providers, modules and composition, count and for_each, lifecycle and sensitive values. We describe the whole system (VPC, RDS PostgreSQL with a managed master password, per-service database roles, S3, Secrets Manager, SSM, IAM, ECR, ECS Fargate, ALB, S3 website) and apply it to AWS emulated by LocalStack, then test the infrastructure with terraform test, mocked providers and a LocalStack integration test.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 15</p>
+    <h1>Terraform on AWS, locally: the whole cloud in two minutes, for free</h1>
+    <p class="lede">By the end you'll describe our entire system as code (network, RDS Postgres, S3, secrets, IAM, containers, load balancer), apply it to an AWS that runs on your laptop, boot the real apps against it, and prove the infrastructure is right with tests, the same way we prove the Java code is right.</p>
+    <div class="meta"><span>~90 min</span><span>Terraform 1.15</span><span>AWS provider 6.75</span><span>LocalStack Pro 2026.9</span><span>RDS Postgres 18</span><span>terraform test</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Terraform files are turned into a plan that adds 85 resources; apply creates them in LocalStack, which pretends to be AWS on localhost port 4566; Terraform records what it created in a state file.">
+      <defs>
+        <marker id="t15h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="t15h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="30" width="130" height="120" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <path d="M30 70H120M30 88H104M30 106H126M30 124H96" stroke-width="1.2"/>
+        <rect x="190" y="50" width="110" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="340" y="20" width="166" height="230" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="356" y="72" width="134" height="34" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="356" y="116" width="134" height="34" rx="6" stroke="#ff7a1a" stroke-width="2.4" fill="rgb(255 255 255 / .35)"/>
+        <rect x="356" y="160" width="62" height="34" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="428" y="160" width="62" height="34" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="356" y="204" width="134" height="30" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <path d="M144 90H186" marker-end="url(#t15h1)"/>
+        <path d="M300 90H336" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#t15h2)"/>
+        <rect x="150" y="230" width="150" height="70" rx="12" stroke-dasharray="6 4" fill="rgb(255 255 255 / .35)"/>
+        <path d="M245 130V226" stroke-dasharray="5 4" marker-end="url(#t15h1)"/>
+        <path d="M340 265C320 265 320 265 304 265" stroke-dasharray="5 4" marker-end="url(#t15h1)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="79" y="56">*.tf</text>
+        <text x="245" y="84">plan</text>
+        <text x="423" y="50">LocalStack :4566</text>
+        <text x="225" y="260">state</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12" text-anchor="middle">
+        <text x="245" y="106">+85  ~0  -0</text>
+        <text x="165" y="80">diff</text>
+        <text x="318" y="80">apply</text>
+        <text x="423" y="94">VPC · 4 subnets</text>
+        <text x="423" y="138">RDS Postgres 18</text>
+        <text x="387" y="182">S3</text>
+        <text x="459" y="182">Secrets</text>
+        <text x="423" y="224">ECS · ALB · ECR</text>
+        <text x="225" y="280">what I believe exists</text>
+        <text x="79" y="172">desired state</text>
+        <text x="322" y="256">refresh</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">You can't code-review a click</h2>
+<p>Remember how this app first got to AWS in the original course? Elastic Beanstalk, an RDS instance made in the console, a <code>Dockerrun.aws.json</code> with an image tag, and an <code>application-test.yml</code> that points at a hostname like <code>awseb-…rds.amazonaws.com</code>. It worked. And if that account vanished tomorrow, could you rebuild it? Which security group did you tick? Was storage encryption on? Who changed the instance class last March, and why?</p>
+<p>That's the problem with "click-ops". Clicks leave no diff. You can't review them in a pull request, you can't repeat them in a second region, and you can't write a test that fails when somebody makes the database public. Every one of those is something we already take for granted for our Java code.</p>
+<p><strong>Infrastructure as code</strong> (IaC) fixes it by treating the cloud like any other source file. You describe what you want in text, commit it, review it, and a tool makes reality match. In this chapter that tool is <strong>Terraform</strong>, and the "reality" is an AWS that runs in a Docker container on your laptop: <strong>LocalStack</strong>. We'll describe every piece the system needs (VPC, RDS PostgreSQL, S3, Secrets Manager, SSM, IAM, ECR, ECS Fargate, an ALB, a website bucket for React), create all 85 resources in about two minutes, point the real apps at them, and then test the infrastructure.</p>
+
+<div class="callout human">
+  <p class="t">How I'd read this chapter</p>
+  <p>It's long, because it's really three chapters: a Terraform crash course, a guided build of a production-shaped AWS setup, and a testing chapter for infrastructure. If Terraform is new to you, read the theory sections properly. If you've used it before, skim to <a href="#build-db">the database</a> and <a href="#test-infra">the tests</a>; those have the parts that bite. All the code lives under <code>infra/</code>, and everything you see in a "Checkpoint" box is real output from the run that built this chapter.</p>
+</div>
+
+<h2 id="mental-model">Terraform's mental model: desired state, plan, apply, state</h2>
+<p>Terraform is <strong>declarative</strong>. You don't write "create a VPC, then create a subnet". You write "there is a VPC with this CIDR, and there are two subnets in it", and Terraform works out the steps. It's the difference between giving a taxi driver turn-by-turn directions and giving them an address.</p>
+<p>The workflow has three verbs you'll type a hundred times:</p>
+<ul>
+  <li><code>terraform init</code> downloads the <em>providers</em> (plugins that talk to APIs) and sets up the state backend. Once per checkout, or when you add a provider.</li>
+  <li><code>terraform plan</code> compares three things: your code (the desired state), the <em>state file</em> (what Terraform believes it created), and the real world (it refreshes by calling the APIs). It prints a diff: <code>+</code> create, <code>~</code> update in place, <code>-/+</code> replace, <code>-</code> destroy. Nothing changes yet.</li>
+  <li><code>terraform apply</code> computes the same plan and, after you say yes, executes it in dependency order, in parallel where it can.</li>
+</ul>
+
+<div class="callout theory">
+  <p class="t">Theory: the state file, and why it's precious</p>
+  <p>Terraform needs memory. When your code says <code>resource "aws_vpc" "this"</code>, Terraform must know that this block corresponds to <code>vpc-3a320b9cec3cbeb4e</code> out there, otherwise every apply would create a fresh VPC. That mapping, plus every attribute it read back (IDs, ARNs, endpoints, and yes, generated passwords), lives in <code>terraform.tfstate</code>, a JSON file.</p>
+  <p>Three consequences. First, <strong>state is a belief, not the truth</strong>: if someone deletes a bucket by hand, state still lists it until the next refresh. Second, <strong>losing state means orphans</strong>: the resources still exist (and still cost money on real AWS) but Terraform no longer knows they're "its". Third, <strong>state contains secrets in plain text</strong>, even values you marked <code>sensitive</code>. For a throw-away lab a local file is fine. A team keeps it in a versioned, encrypted S3 bucket with tight access and a lock, so two people can't apply at once. Our <code>envs/aws/versions.tf</code> has exactly that backend, ready to uncomment.</p>
+</div>
+
+<p><strong>Drift</strong> is the gap between state and reality: a console click, a script, an emulator restart. <code>terraform plan</code> shows drift as changes it wants to make to put things back. <code>terraform plan -refresh-only</code> shows just the drift without proposing fixes, which is handy when you want to understand what happened before deciding who's right.</p>
+
+<h2 id="why-localstack">Why LocalStack, and where it lies to you</h2>
+<p>We could do all of this against real AWS. Here's why we don't, at least not while learning:</p>
+<ul>
+  <li><strong>Money.</strong> This stack on real AWS is roughly $200–250 a month (RDS, MSK, ALB, NAT, Fargate; the table is <a href="#real-aws">near the end</a>). Forget to tear it down once and you've paid for a nice dinner. On LocalStack every resource costs zero.</li>
+  <li><strong>Speed.</strong> A real RDS instance takes 5–10 minutes to create, MSK 20–40. LocalStack's RDS came up in 1m30s, and the whole apply took about two minutes from an empty container.</li>
+  <li><strong>Offline and safe.</strong> Fake keys (<code>test</code>/<code>test</code>), no account, nothing to leak, nothing public. <code>down.sh</code> leaves no trace.</li>
+</ul>
+<p>LocalStack emulates the AWS APIs on one port, <code>localhost:4566</code> (the "edge"). Many services are real software underneath: RDS Postgres is an actual PostgreSQL server, S3 actually stores bytes. But it is an emulator, and you need to know exactly where it differs, or you'll trust it for things it can't prove. Here's the honest list from our run (LocalStack Pro 2026.9.0.dev500):</p>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Service</th><th>On LocalStack</th></tr></thead>
+<tbody>
+<tr><td>VPC, subnets, route tables, IGW, security groups</td><td>Works.</td></tr>
+<tr><td>RDS PostgreSQL (subnet group, parameter group, managed master password)</td><td>Works. Real Postgres 18.7 on host port 4510. Parameter values like <code>rds.force_ssl</code> aren't enforced. <strong>Max engine is 18</strong>; the course uses Postgres 19 locally, and our Flyway migrations ran unchanged on 18.</td></tr>
+<tr><td>Secrets Manager, SSM Parameter Store</td><td>Works, including the RDS-owned master secret.</td></tr>
+<tr><td>S3 (versioning, encryption, public access block, lifecycle, website)</td><td>Works. Bucket policies aren't enforced unless you start LocalStack with <code>ENFORCE_IAM=1</code>.</td></tr>
+<tr><td>IAM roles and policies</td><td>Created, but <strong>not enforced</strong> by default. Least privilege is decorative locally.</td></tr>
+<tr><td>ECR</td><td>Works. Both images pushed with Jib, no Docker daemon needed.</td></tr>
+<tr><td>ECS cluster, task definitions, services</td><td>Created. Tasks <strong>did not run</strong> on the course machine: LocalStack runs tasks as Docker containers, Docker had to pull from LocalStack ECR, and the Docker Desktop disk was full. Services are parked with <code>ecs_desired_count = 0</code>.</td></tr>
+<tr><td>ALB, target groups, path rules</td><td>Works on 2026.9 (fails on an old 4.5 image). URLs need <code>:4566</code>.</td></tr>
+<tr><td>MSK (Kafka)</td><td><strong>Not in the license</strong>: <code>Sorry, the kafka service is not included within your LocalStack license</code>. The module is written and validated; locally a plain Apache Kafka 4.4 container stands in.</td></tr>
+</tbody></table></div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: the <code>latest</code> image on your machine might be ancient</p>
+  <p>The first apply died creating the ALB with <code>Key health_check_logs.s3.enabled not valid</code>. The cached <code>localstack/localstack-pro:latest</code> on the course machine was LocalStack 4.5.1 from June 2025, and AWS provider 6.x sends load balancer attributes that old version doesn't know. The fix is to run a current image. The compose file reads <code>LOCALSTACK_IMAGE</code>, and the course was verified with <code>LOCALSTACK_IMAGE=localstack/localstack-pro:dev</code> (or just <code>docker pull</code> the latest). Lesson: an emulator is a dependency. Pin it and update it, like your provider versions.</p>
+</div>
+
+<h2 id="architecture">What we're building, on one page</h2>
+<p>Here's everything Terraform provisions. Take a minute with it; every box is a module or a resource we'll write. Note the security group chain (internet → ALB → app → database), the database in private subnets with no public IP, and the regional services on the right that the apps reach with IAM roles.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1100 650" role="img" aria-label="Architecture: in region eu-west-1 emulated by LocalStack, a VPC 10.20.0.0/16 spans two availability zones. Public subnets hold the ALB behind an internet gateway; the ALB security group allows port 80 from anywhere. Private subnets hold the ECS Fargate services api on 8080 and notification on 8081, whose app security group only allows traffic from the ALB, and RDS PostgreSQL 18, whose db security group only allows 5432 from the app security group. Outside the VPC: S3 bucket for profile images, S3 website bucket for React, Secrets Manager, SSM Parameter Store, ECR, CloudWatch Logs and IAM task roles. A Kafka container stands in for MSK. Terraform on the host talks to the LocalStack APIs and, through the postgresql provider, to the database.">
+  <defs>
+    <marker id="t15a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="t15b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <!-- outside -->
+  <rect class="box sky" x="20" y="40" width="160" height="70" rx="12"/>
+  <text class="ttl" x="100" y="70" text-anchor="middle">Browser</text>
+  <text class="sm" x="100" y="90" text-anchor="middle">React app</text>
+  <rect class="box" x="20" y="250" width="160" height="90" rx="12"/>
+  <text class="ttl" x="100" y="278" text-anchor="middle">Terraform</text>
+  <text class="sm" x="100" y="298" text-anchor="middle">aws provider → :4566</text>
+  <text class="sm" x="100" y="316" text-anchor="middle">postgresql provider → RDS</text>
+  <rect class="box" x="20" y="470" width="160" height="90" rx="12"/>
+  <text class="ttl" x="100" y="498" text-anchor="middle">fsp-kafka</text>
+  <text class="sm" x="100" y="518" text-anchor="middle">apache/kafka 4.4 (KRaft)</text>
+  <text class="sm" x="100" y="536" text-anchor="middle">stands in for MSK</text>
+
+  <!-- region -->
+  <rect class="box" x="200" y="12" width="885" height="626" rx="16"/>
+  <text class="ttl" x="220" y="38">eu-west-1 · LocalStack (account 000000000000)</text>
+
+  <!-- vpc -->
+  <rect class="box" x="215" y="52" width="580" height="572" rx="14"/>
+  <text class="ttl" x="232" y="76">VPC 10.20.0.0/16</text>
+  <rect class="box" x="640" y="58" width="140" height="34" rx="8"/>
+  <text class="lbl" x="710" y="80" text-anchor="middle">Internet GW</text>
+
+  <!-- AZ columns -->
+  <rect class="box" x="228" y="100" width="275" height="510" rx="12" stroke-dasharray="6 4" fill="none"/>
+  <rect class="box" x="510" y="100" width="275" height="510" rx="12" stroke-dasharray="6 4" fill="none"/>
+  <text class="sm" x="240" y="118">AZ eu-west-1a</text>
+  <text class="sm" x="522" y="118">AZ eu-west-1b</text>
+
+  <!-- public subnets -->
+  <rect class="box sky" x="240" y="128" width="252" height="120" rx="10"/>
+  <rect class="box sky" x="522" y="128" width="252" height="120" rx="10"/>
+  <text class="sm" x="250" y="146">public 10.20.0.0/24</text>
+  <text class="sm" x="532" y="146">public 10.20.1.0/24</text>
+  <rect class="box hl" x="300" y="166" width="420" height="58" rx="10"/>
+  <text class="lbl" x="510" y="190" text-anchor="middle">ALB :80 · /customers*, /auth* → api · /notifications* → notification</text>
+  <text class="sm" x="510" y="210" text-anchor="middle">sg alb: 80 from 0.0.0.0/0 · default rule: 404 {"error":"no route"}</text>
+
+  <!-- private subnets -->
+  <rect class="box" x="240" y="262" width="252" height="336" rx="10"/>
+  <rect class="box" x="522" y="262" width="252" height="336" rx="10"/>
+  <text class="sm" x="250" y="280">private 10.20.10.0/24</text>
+  <text class="sm" x="532" y="280">private 10.20.11.0/24</text>
+  <rect class="box" x="260" y="298" width="494" height="92" rx="10"/>
+  <text class="ttl" x="507" y="322" text-anchor="middle">ECS Fargate · cluster fsp-localstack-cluster</text>
+  <text class="lbl" x="507" y="346" text-anchor="middle">service api :8080 · service notification :8081 (desired_count 0 here)</text>
+  <text class="sm" x="507" y="368" text-anchor="middle">sg app: 8080/8081 from sg alb only · task roles · secrets injected by ECS</text>
+  <rect class="box hl" x="260" y="440" width="222" height="140" rx="10"/>
+  <text class="ttl" x="371" y="464" text-anchor="middle">RDS PostgreSQL 18</text>
+  <text class="sm" x="371" y="484" text-anchor="middle">db.t4g.micro · gp3 · encrypted</text>
+  <text class="sm" x="371" y="502" text-anchor="middle">publicly_accessible = false</text>
+  <text class="sm" x="371" y="520" text-anchor="middle">dbs: customer, notification</text>
+  <text class="sm" x="371" y="538" text-anchor="middle">roles: customer_svc, notification_svc</text>
+  <text class="lbl acc" x="371" y="562" text-anchor="middle">sg db: 5432 from sg app only</text>
+  <rect class="box" x="532" y="440" width="222" height="140" rx="10" stroke-dasharray="6 4"/>
+  <text class="lbl" x="643" y="500" text-anchor="middle">standby (multi_az = true</text>
+  <text class="lbl" x="643" y="520" text-anchor="middle">in envs/aws only)</text>
+  <text class="sm" x="620" y="428" text-anchor="middle">DB subnet group spans both private subnets</text>
+
+  <!-- regional services -->
+  <rect class="box hl" x="810" y="52" width="260" height="70" rx="10"/>
+  <text class="ttl" x="822" y="76">S3 customer-images</text>
+  <text class="sm" x="822" y="96">versioned · AES256 · public access blocked</text>
+  <text class="sm" x="822" y="112">TLS-only policy · profile-images/…</text>
+  <rect class="box" x="810" y="132" width="260" height="56" rx="10"/>
+  <text class="ttl" x="822" y="156">S3 website: frontend</text>
+  <text class="sm" x="822" y="176">React build, public read</text>
+  <rect class="box hl" x="810" y="198" width="260" height="86" rx="10"/>
+  <text class="ttl" x="822" y="222">Secrets Manager</text>
+  <text class="sm" x="822" y="242">rds-…  (master, owned by RDS)</text>
+  <text class="sm" x="822" y="258">fsp-localstack/db/api, /db/notification</text>
+  <text class="sm" x="822" y="274">fsp-localstack/jwt-secret</text>
+  <rect class="box" x="810" y="294" width="260" height="70" rx="10"/>
+  <text class="ttl" x="822" y="318">SSM Parameter Store</text>
+  <text class="sm" x="822" y="338">/fsp-localstack/db/*, kafka/*, s3/*</text>
+  <text class="sm" x="822" y="354">plain config, free</text>
+  <rect class="box" x="810" y="374" width="260" height="56" rx="10"/>
+  <text class="ttl" x="822" y="398">ECR</text>
+  <text class="sm" x="822" y="418">amigoscode-api, notification-service</text>
+  <rect class="box" x="810" y="440" width="260" height="56" rx="10"/>
+  <text class="ttl" x="822" y="464">CloudWatch Logs</text>
+  <text class="sm" x="822" y="484">/ecs/fsp-localstack/{api,notification}</text>
+  <rect class="box" x="810" y="506" width="260" height="70" rx="10"/>
+  <text class="ttl" x="822" y="530">IAM</text>
+  <text class="sm" x="822" y="550">api-task, notification-task (least privilege)</text>
+  <text class="sm" x="822" y="566">ecs-execution (pull, logs, read secrets)</text>
+
+  <!-- arrows -->
+  <path class="ln" d="M180 75H200V66H636" marker-end="url(#t15a)"/>
+  <path class="ln" d="M710 92V162" marker-end="url(#t15a)"/>
+  <text class="sm" x="716" y="132">HTTP</text>
+  <path class="ln" d="M100 40V24H1078V160H1074" stroke-dasharray="5 4" marker-end="url(#t15a)"/>
+  <text class="sm" x="560" y="20" text-anchor="middle">static files from the website bucket</text>
+  <path class="ln" d="M510 224V294" marker-end="url(#t15a)"/>
+  <text class="sm" x="518" y="262">forward</text>
+  <path class="ln acc" d="M371 390V436" marker-end="url(#t15b)"/>
+  <text class="lbl acc" x="378" y="418">5432</text>
+  <path class="ln" d="M754 330H806" marker-end="url(#t15a)"/>
+  <path class="ln" d="M180 515H230V380H256" marker-end="url(#t15a)"/>
+  <text class="sm" x="236" y="510">Kafka</text>
+  <path class="ln dash" d="M180 300H210V520H256" marker-end="url(#t15a)"/>
+  <text class="sm" x="185" y="420" transform="rotate(-90 196 420)">roles, 2nd db</text>
+</svg>
+<figcaption>What <code>terraform apply</code> builds. In the LocalStack env the tasks actually sit in the public subnets with a public IP (no NAT gateway in the lab); in <code>envs/aws</code> they move to the private subnets.</figcaption>
+</figure>
+
+<p>And here's what happens when somebody actually uses it. It's the same flow you built in Chapters <a href="07-kafka-outbox.html">7</a> and <a href="08-notification-service.html">8</a>, now running on "AWS":</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1100 560" role="img" aria-label="Sequence: the browser loads the React app from the S3 website bucket. It registers through the ALB, which forwards to the api by rule priority 10. The api writes the customer and an outbox row to RDS in one transaction and returns a JWT. A profile image upload goes through the ALB to the api, which puts the object into S3. The outbox relay polls RDS and publishes to Kafka. The notification service consumes the event and writes a notification and a processed event row to its own database. The browser reads notifications through the ALB, routed by rule priority 20 to the notification service, using the same JWT.">
+  <defs>
+    <marker id="t15c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="t15d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="16" width="100" height="40" rx="8"/><text class="lbl" x="70" y="41" text-anchor="middle">Browser</text>
+  <rect class="box" x="140" y="16" width="100" height="40" rx="8"/><text class="lbl" x="190" y="41" text-anchor="middle">S3 website</text>
+  <rect class="box hl" x="260" y="16" width="100" height="40" rx="8"/><text class="lbl" x="310" y="41" text-anchor="middle">ALB</text>
+  <rect class="box" x="380" y="16" width="100" height="40" rx="8"/><text class="lbl" x="430" y="41" text-anchor="middle">api</text>
+  <rect class="box" x="500" y="16" width="110" height="40" rx="8"/><text class="lbl" x="555" y="41" text-anchor="middle">RDS customer</text>
+  <rect class="box" x="630" y="16" width="100" height="40" rx="8"/><text class="lbl" x="680" y="41" text-anchor="middle">S3 images</text>
+  <rect class="box sky" x="750" y="16" width="100" height="40" rx="8"/><text class="lbl" x="800" y="41" text-anchor="middle">Kafka</text>
+  <rect class="box" x="870" y="16" width="100" height="40" rx="8"/><text class="lbl" x="920" y="41" text-anchor="middle">notification</text>
+  <rect class="box" x="985" y="16" width="105" height="40" rx="8"/><text class="lbl" x="1037" y="41" text-anchor="middle">RDS notif.</text>
+  <g>
+    <path class="ln dash" d="M70 56V545"/><path class="ln dash" d="M190 56V545"/><path class="ln dash" d="M310 56V545"/><path class="ln dash" d="M430 56V545"/><path class="ln dash" d="M555 56V545"/><path class="ln dash" d="M680 56V545"/><path class="ln dash" d="M800 56V545"/><path class="ln dash" d="M920 56V545"/><path class="ln dash" d="M1037 56V545"/>
+  </g>
+  <path class="ln" d="M70 85H186" marker-end="url(#t15c)"/><text class="sm" x="128" y="78" text-anchor="middle">GET index.html</text>
+  <path class="ln" d="M70 130H306" marker-end="url(#t15c)"/><text class="sm" x="188" y="123" text-anchor="middle">POST /api/v1/customers</text>
+  <path class="ln" d="M310 150H426" marker-end="url(#t15c)"/><text class="sm" x="368" y="143" text-anchor="middle">rule 10</text>
+  <path class="ln acc" d="M430 175H551" marker-end="url(#t15d)"/><text class="lbl acc" x="492" y="168" text-anchor="middle">one tx</text>
+  <text class="sm" x="562" y="180">customer + outbox_event</text>
+  <path class="ln dash" d="M430 205H74" marker-end="url(#t15c)"/><text class="sm" x="250" y="198" text-anchor="middle">200 + Authorization: JWT</text>
+  <path class="ln" d="M70 245H306" marker-end="url(#t15c)"/><text class="sm" x="188" y="238" text-anchor="middle">POST …/profile-image</text>
+  <path class="ln" d="M310 262H426" marker-end="url(#t15c)"/>
+  <path class="ln" d="M430 285H676" marker-end="url(#t15c)"/><text class="sm" x="555" y="278" text-anchor="middle">PutObject profile-images/2/…</text>
+  <path class="ln dash" d="M555 330H434" marker-end="url(#t15c)"/><text class="sm" x="492" y="323" text-anchor="middle">poll outbox</text>
+  <path class="ln acc" d="M430 360H796" marker-end="url(#t15d)"/><text class="lbl acc" x="615" y="353" text-anchor="middle">publish customer.events</text>
+  <path class="ln" d="M800 395H916" marker-end="url(#t15c)"/><text class="sm" x="858" y="388" text-anchor="middle">consume</text>
+  <path class="ln acc" d="M920 425H1033" marker-end="url(#t15d)"/><text class="lbl acc" x="977" y="418" text-anchor="middle">one tx</text>
+  <text class="sm" x="1035" y="445" text-anchor="end">notification + processed_event</text>
+  <path class="ln" d="M70 485H306" marker-end="url(#t15c)"/><text class="sm" x="188" y="478" text-anchor="middle">GET /api/v1/notifications (JWT)</text>
+  <path class="ln" d="M310 505H916" marker-end="url(#t15c)"/><text class="sm" x="613" y="498" text-anchor="middle">rule 20</text>
+  <path class="ln dash" d="M920 530H74" marker-end="url(#t15c)"/><text class="sm" x="500" y="524" text-anchor="middle">[{"type":"WELCOME", …}]</text>
+</svg>
+<figcaption>One origin (the ALB) serves both APIs thanks to path routing. Both services trust the same JWT key, read from Secrets Manager.</figcaption>
+</figure>
+
+<h2 id="hcl">The language in fifteen minutes</h2>
+<p>Terraform's language is HCL. It looks like JSON that went to finishing school. Everything we need fits on one screen of vocabulary, and every item below appears in our code.</p>
+
+<h3>Providers, resources, data sources</h3>
+<p>A <strong>provider</strong> is a plugin that maps HCL blocks to an API. We use three: <code>hashicorp/aws</code> (AWS, or anything that speaks its API, like LocalStack), <code>cyrilgdn/postgresql</code> (talks SQL to a Postgres server), and <code>hashicorp/random</code> (generates values locally). A <strong>resource</strong> is something Terraform creates, updates and destroys. A <strong>data source</strong> only reads.</p>
+<figure class="code"><figcaption>infra/terraform/modules/network/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl"># Data source: ask the provider which AZs exist in the current region instead of
+# hard-coding "eu-west-1a" etc. Data sources only READ, they never create.
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+
+resource "aws_vpc" "this" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true # required for RDS endpoints / VPC endpoints to resolve
+
+  tags = merge(var.tags, { Name = "${var.name}-vpc" })
+</code></pre></figure>
+<p>The address of that VPC is <code>aws_vpc.this</code> (type, then a local name; <code>this</code> is the convention when a module has one of something). Its ID is <code>aws_vpc.this.id</code>. And here's the important bit: <strong>a reference is a dependency</strong>. When the internet gateway says <code>vpc_id = aws_vpc.this.id</code>, Terraform knows to create the VPC first. You almost never write ordering by hand.</p>
+
+<h3>Variables, outputs, locals</h3>
+<p>Think of a module as a function. <strong>Variables</strong> are its typed parameters (with defaults and validation), <strong>outputs</strong> are its return values, and <strong>locals</strong> are named intermediate expressions.</p>
+<figure class="code"><figcaption>infra/terraform/modules/network/variables.tf (excerpt) and main.tf locals</figcaption>
+<pre><code class="language-hcl">variable "az_count" {
+  description = "How many availability zones to spread subnets over. RDS needs at least 2."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.az_count &gt;= 2 &amp;&amp; var.az_count &lt;= 4
+    error_message = "az_count must be between 2 and 4 (an RDS subnet group needs &gt;= 2 AZs)."
+  }
+}
+
+locals {
+  azs = slice(data.aws_availability_zones.available.names, 0, var.az_count)
+
+  # cidrsubnet(prefix, newbits, netnum): 10.20.0.0/16 + 8 bits -&gt; /24 subnets.
+  #   public : 10.20.0.0/24, 10.20.1.0/24, ...
+  #   private: 10.20.10.0/24, 10.20.11.0/24, ...
+  public_cidrs  = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 8, i)]
+  private_cidrs = [for i in range(var.az_count) : cidrsubnet(var.vpc_cidr, 8, i + 10)]
+</code></pre></figure>
+<p><code>cidrsubnet</code> is one of those functions you'll love once and remember forever: carve a /16 into /24s without a spreadsheet.</p>
+
+<h3><code>count</code> vs <code>for_each</code></h3>
+<p>Both make N copies of a resource. <code>count</code> gives you a list indexed 0, 1, 2. <code>for_each</code> gives you a map keyed by strings you choose. The difference matters the day you remove an item from the middle.</p>
+<figure class="code"><figcaption>infra/terraform/modules/network/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl"># count creates N copies of a resource; count.index selects the AZ/CIDR.
+resource "aws_subnet" "private" {
+  count = var.az_count
+
+  vpc_id            = aws_vpc.this.id
+  cidr_block        = local.private_cidrs[count.index]
+  availability_zone = local.azs[count.index]
+
+  tags = merge(var.tags, { Name = "${var.name}-private-${local.azs[count.index]}", Tier = "private" })
+}
+
+# for_each over a set: one rule per app port; keys are stable (port numbers),
+# so adding a port later does not re-create the other rules (unlike count).
+resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
+  for_each = toset([for p in var.app_ports : tostring(p)])
+
+  security_group_id            = aws_security_group.app.id
+  description                  = "App port ${each.value} from the ALB only"
+  referenced_security_group_id = aws_security_group.alb.id
+  ip_protocol                  = "tcp"
+  from_port                    = tonumber(each.value)
+  to_port                      = tonumber(each.value)
+</code></pre></figure>
+<p>Subnets per AZ are a natural list (you don't remove AZ 0 and keep AZ 1), so <code>count</code> is fine. Rules per port are a set with identity, so <code>for_each</code>. The rules end up at addresses like <code>app_from_alb["8080"]</code> and <code>app_from_alb["8081"]</code>.</p>
+<p><code>count = condition ? 1 : 0</code> is also the classic way to make something optional. We do it for whole modules: <code>module "msk" { count = var.enable_msk ? 1 : 0 }</code>. Reading an optional module's output then looks like <code>one(module.ecs[*].alb_dns_name)</code>: the splat gives a list of zero or one, and <code>one()</code> turns it into a value or <code>null</code>.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">The app SG rules were written with <code>count = length(var.app_ports)</code> and <code>app_ports = [8080, 8081]</code>. You remove 8080. What does the plan show?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Only the 8080 rule is destroyed.</button>
+    <button data-k="b" type="button">Rule [0] is changed to 8081 and rule [1] is destroyed: churn on a rule you didn't touch.</button>
+    <button data-k="c" type="button">An error, because count can't shrink.</button>
+  </div>
+  <p class="explain">With <code>count</code>, identity is the position. 8081 slides from index 1 to index 0, so Terraform "updates" [0] and deletes [1]. For security group rules that can mean a moment with the wrong rule in place. With <code>for_each</code> keyed by port, only <code>["8080"]</code> goes away.</p>
+</div>
+
+<h3><code>depends_on</code>, <code>lifecycle</code>, <code>sensitive</code></h3>
+<p><strong><code>depends_on</code></strong> is for dependencies Terraform can't see because no attribute is referenced. A NAT gateway needs the internet gateway to exist, but doesn't mention it:</p>
+<figure class="code"><figcaption>infra/terraform/modules/network/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl">resource "aws_nat_gateway" "this" {
+  count         = var.enable_nat_gateway ? 1 : 0
+  allocation_id = aws_eip.nat[0].id
+  subnet_id     = aws_subnet.public[0].id
+  tags          = merge(var.tags, { Name = "${var.name}-nat" })
+
+  # Explicit dependency: AWS requires the IGW to exist before a NAT gateway can
+  # work, but no attribute of the IGW is referenced here, so Terraform cannot
+  # infer the ordering on its own.
+  depends_on = [aws_internet_gateway.this]
+</code></pre></figure>
+<p>If you find yourself sprinkling <code>depends_on</code> everywhere, stop: usually a missing reference is the real fix. The whole codebase has five (NAT → IGW, S3 lifecycle → versioning, two bucket policies → their public access blocks, ECS service → listener rule).</p>
+<p><strong><code>lifecycle</code></strong> tweaks how Terraform replaces things. Our security groups and the RDS parameter group use <code>create_before_destroy = true</code>: when a change forces a new one, build the replacement, move dependants over, then delete the old one. Otherwise AWS refuses to delete a security group that network interfaces still use (<code>DependencyViolation</code>). The other two lifecycle knobs you'll meet are <code>prevent_destroy</code> (a seatbelt for databases) and <code>ignore_changes</code> (which we'll argue about in the <a href="#drift">drift section</a>).</p>
+<p><strong><code>sensitive</code></strong> hides a value in CLI output. <code>random_password.result</code> is sensitive automatically, and you can mark outputs <code>sensitive = true</code>. It's a screen-sharing protection, not encryption: the value is still plain text in state.</p>
+
+<h2 id="layout">Modules and composition: building blocks, a stack, thin environments</h2>
+<p>You could put all 85 resources in one <code>main.tf</code>. People do, once. Then they need a second environment and copy the file, and from that day the two copies drift apart. Our layout has three layers:</p>
+<figure class="code"><figcaption>infra/terraform</figcaption>
+<pre><code class="language-bash">infra/terraform/
+├── modules/          # building blocks, one concern each
+│   ├── network/      #   VPC, subnets, routes, security group chain
+│   ├── rds/          #   subnet group, parameter group, aws_db_instance
+│   ├── db-bootstrap/ #   postgresql provider: roles, 2nd database, per-service secrets
+│   ├── s3/           #   private, encrypted, versioned bucket
+│   ├── secrets/      #   JWT secret + SSM config
+│   ├── iam/          #   least-privilege task roles
+│   ├── msk/          #   MSK cluster + configuration
+│   ├── ecs/          #   ECR, cluster, task defs, services, ALB + path rules, logs
+│   └── frontend/     #   S3 website bucket
+├── stack/            # the whole system, wired from the modules
+└── envs/
+    ├── localstack/   # provider -&gt; LocalStack, local state, tfvars   (applied)
+    └── aws/          # provider -&gt; real AWS, S3 backend stub        (validate only)</code></pre></figure>
+<p><strong>Modules</strong> know nothing about each other. <code>modules/rds</code> takes subnet IDs and security group IDs as variables; it doesn't care where they come from. That's what makes it testable on its own.</p>
+<p><strong>The stack</strong> is the system: it calls every module and wires outputs to inputs. It's the only place that knows "the database goes in the network's private subnets".</p>
+<p><strong>Environments</strong> are thin root modules: provider configuration, backend, and a handful of knobs. Here's the whole LocalStack environment:</p>
+<figure class="code"><figcaption>infra/terraform/envs/localstack/main.tf</figcaption>
+<pre><code class="language-hcl"># Thin root module: everything interesting happens in ../../stack.
+module "stack" {
+  source = "../../stack"
+
+  name                    = var.name
+  region                  = var.region
+  lab_mode                = true # fast destroy: no snapshots, no recovery windows
+  rds_engine_version      = var.rds_engine_version
+  rds_require_ssl         = false     # LocalStack Postgres has no TLS
+  db_locale               = "C.UTF-8" # en_US.UTF-8 is not installed in LocalStack's Postgres
+  customer_bucket_name    = "${var.name}-customer-images"
+  enable_msk              = var.enable_msk
+  kafka_bootstrap_servers = var.kafka_bootstrap_servers
+  enable_ecs              = var.enable_ecs
+  ecs_assign_public_ip    = true # no NAT gateway in the lab
+  ecs_desired_count       = var.ecs_desired_count
+  enable_frontend         = var.enable_frontend
+</code></pre></figure>
+<p>And <code>envs/aws/main.tf</code> calls the very same stack with <code>lab_mode = false</code>, <code>rds_multi_az = true</code>, <code>rds_require_ssl = true</code>, <code>enable_msk = true</code>, <code>ecs_assign_public_ip = false</code>. Every difference between "lab" and "prod" is a named, reviewable variable.</p>
+
+<div class="callout tip">
+  <p class="t">Pattern: module composition + environment overlays</p>
+  <p>This is <strong>composition</strong>, the same idea as building objects from small collaborators instead of one god class. The env roots are <strong>overlays</strong>: a thin layer that only says what's different, like Spring profiles or Kustomize overlays. The alternative many tutorials show for LocalStack, a <code>localstack_override.tf</code> file that silently patches providers, hides the difference. Here <code>envs/aws</code> can be validated in CI without credentials, so you know prod at least parses.</p>
+  <p>One rule worth stealing: <strong>reusable modules never configure providers</strong>. They declare which providers they need (<code>required_providers</code>), and the root module configures them. That's dependency injection for infrastructure, and it's why the same <code>rds</code> module runs against LocalStack, real AWS and a mock.</p>
+</div>
+
+<h3>The dependency graph</h3>
+<p>Terraform turns all those references into a directed acyclic graph and walks it, creating independent nodes in parallel (10 at a time by default). Here's our graph at module level. Run <code>terraform graph</code> for the resource-level one, if you enjoy spaghetti.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 1000 400" role="img" aria-label="Module dependency graph: network feeds rds, msk (optional, count 0 on LocalStack) and ecs. rds feeds db-bootstrap and secrets. db-bootstrap feeds secrets (JDBC URLs), iam (secret ARNs) and ecs. s3 feeds secrets (bucket name) and iam (bucket ARN). secrets feeds iam and ecs. iam feeds ecs. frontend is standalone. The postgresql provider is configured from rds outputs and used by db-bootstrap.">
+  <defs>
+    <marker id="t15e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="t15f" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="170" width="120" height="50" rx="10"/><text class="ttl" x="80" y="200" text-anchor="middle">network</text>
+  <rect class="box hl" x="200" y="100" width="120" height="50" rx="10"/><text class="ttl" x="260" y="130" text-anchor="middle">rds</text>
+  <rect class="box" x="200" y="300" width="120" height="50" rx="10" stroke-dasharray="6 4"/><text class="ttl" x="260" y="324" text-anchor="middle">msk</text><text class="sm" x="260" y="341" text-anchor="middle">count = 0 here</text>
+  <rect class="box hl" x="390" y="100" width="140" height="50" rx="10"/><text class="ttl" x="460" y="130" text-anchor="middle">db-bootstrap</text>
+  <rect class="box" x="390" y="20" width="140" height="44" rx="10"/><text class="lbl" x="460" y="47" text-anchor="middle">provider postgresql</text>
+  <rect class="box" x="200" y="200" width="120" height="50" rx="10"/><text class="ttl" x="260" y="230" text-anchor="middle">s3</text>
+  <rect class="box" x="600" y="160" width="120" height="50" rx="10"/><text class="ttl" x="660" y="190" text-anchor="middle">secrets</text>
+  <rect class="box" x="600" y="260" width="120" height="50" rx="10"/><text class="ttl" x="660" y="290" text-anchor="middle">iam</text>
+  <rect class="box sky" x="820" y="200" width="140" height="60" rx="10"/><text class="ttl" x="890" y="226" text-anchor="middle">ecs</text><text class="sm" x="890" y="245" text-anchor="middle">ECR · ECS · ALB</text>
+  <rect class="box" x="820" y="320" width="140" height="50" rx="10"/><text class="ttl" x="890" y="350" text-anchor="middle">frontend</text>
+
+  <path class="ln" d="M140 185L196 135" marker-end="url(#t15e)"/>
+  <text class="sm" x="18" y="160">private subnets, db sg</text>
+  <path class="ln dash" d="M140 210L196 315" marker-end="url(#t15e)"/>
+  <path class="ln acc" d="M320 125H386" marker-end="url(#t15f)"/>
+  <text class="sm" x="355" y="116" text-anchor="middle">address, port</text>
+  <path class="ln dash" d="M300 100C320 50 360 42 386 42" marker-end="url(#t15e)"/>
+  <text class="sm" x="232" y="72">configures</text>
+  <path class="ln dash" d="M460 64V96" marker-end="url(#t15e)"/>
+  <path class="ln" d="M530 135L596 172" marker-end="url(#t15e)"/>
+  <text class="sm" x="540" y="130">jdbc urls</text>
+  <path class="ln" d="M500 150L604 256" marker-end="url(#t15e)"/>
+  <text class="sm" x="530" y="196" text-anchor="end">secret arns</text>
+  <path class="ln" d="M320 225H596" marker-end="url(#t15e)"/>
+  <text class="sm" x="430" y="218">bucket name</text>
+  <path class="ln" d="M320 240L596 280" marker-end="url(#t15e)"/>
+  <text class="sm" x="330" y="262">bucket arn</text>
+  <path class="ln dash" d="M320 320L596 205" marker-end="url(#t15e)"/>
+  <text class="sm" x="380" y="322">bootstrap brokers</text>
+  <path class="ln" d="M660 210V256" marker-end="url(#t15e)"/>
+  <text class="sm" x="666" y="238">jwt arn, ssm arns</text>
+  <path class="ln" d="M720 185L816 215" marker-end="url(#t15e)"/>
+  <path class="ln" d="M720 285L816 245" marker-end="url(#t15e)"/>
+  <text class="sm" x="745" y="302">task roles</text>
+  <path class="ln" d="M530 115C700 90 860 120 885 196" marker-end="url(#t15e)"/>
+  <path class="ln" d="M80 220V385H790V235H816" stroke-dasharray="3 5" marker-end="url(#t15e)"/>
+  <text class="sm" x="300" y="380">network → ecs (vpc, subnets, alb + app sg)</text>
+</svg>
+<figcaption>Module-level dependency graph. Every arrow is a reference in <code>stack/main.tf</code>; there is no hand-written ordering. <code>frontend</code> depends on nothing, so it's created in the first wave alongside <code>network</code> and <code>s3</code>.</figcaption>
+</figure>
+
+<h2 id="build-foundation">Build it, part 1: LocalStack, providers, network</h2>
+<ol class="steps">
+  <li><h4>Get your editor ready for HCL</h4>
+  <p>LazyVim has a Terraform extra that brings <code>terraform-ls</code> (the official language server: completion, go to definition, hover docs for every resource and argument) and <code>tflint</code>. We pointed at it in <a href="01-setup.html">Chapter 1</a>; now's the time to switch it on. You'll also need the Terraform CLI itself (the course used 1.15.8; anything 1.11 or newer works, which is the minimum our <code>required_version</code> asks for) and the AWS CLI.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">brew install hashicorp/tap/terraform awscli
+terraform version</code></pre></figure>
+  <div class="callout vim"><p class="t">In nvim: turn on Terraform support</p><ul>
+    <li><code>:LazyExtras</code>, move to <code>lang.terraform</code>, press <kbd>x</kbd>, then restart with <code>:qa</code> and <code>nvim</code></li>
+    <li><code>:Mason</code> should now list <code>terraform-ls</code> and <code>tflint</code> with a tick (<kbd>q</kbd> closes it)</li>
+    <li><kbd>Space</kbd><kbd>e</kbd> opens neo-tree; walk into <code>infra/terraform/modules</code> to see the building blocks from the layout above</li>
+  </ul></div>
+  </li>
+
+  <li><h4>Start LocalStack and the stand-in Kafka</h4>
+  <p>LocalStack Pro needs an auth token (RDS, ECS, ECR and ELBv2 are Pro features). The compose file runs two containers: LocalStack, and a plain Apache Kafka in KRaft mode because our license has no MSK.</p>
+  <figure class="code"><figcaption>infra/localstack/docker-compose.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">services:
+  localstack:
+    # Needs a 2026.x LocalStack (Postgres 18 for RDS, ELBv2 attributes sent by AWS provider 6.x).
+    # A stale cached ":latest" (e.g. 4.5 from 2025) fails on the ALB; then either `docker pull`
+    # or run with LOCALSTACK_IMAGE=localstack/localstack-pro:dev (what the course was verified with).
+    image: ${LOCALSTACK_IMAGE:-localstack/localstack-pro:latest}
+    container_name: fsp-localstack
+    ports:
+      - "127.0.0.1:4566:4566"            # the single AWS API "edge" endpoint
+      - "127.0.0.1:4510-4559:4510-4559"  # external service ports (RDS Postgres, MSK brokers, ...)
+    environment:
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:?set LOCALSTACK_AUTH_TOKEN}
+      AWS_DEFAULT_REGION: eu-west-1
+      # Persist nothing between restarts: `down` really means a clean slate.
+      PERSISTENCE: 0
+    volumes:
+      - "${LOCALSTACK_VOLUME_DIR:-./.volume}:/var/lib/localstack"
+      # Needed for services that spin up sibling containers (ECS tasks, Lambda).
+      - "/var/run/docker.sock:/var/run/docker.sock"
+
+  # Fallback Kafka for when the LocalStack license has no MSK.
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: fsp-kafka
+    ports:
+      - "127.0.0.1:19092:19092"
+    # ... KRaft listeners trimmed ...
+    tmpfs:
+      - /var/lib/kafka/data:size=1g,mode=1777</code></pre></figure>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">export LOCALSTACK_AUTH_TOKEN=...                 # your token
+export LOCALSTACK_IMAGE=localstack/localstack-pro:dev
+SKIP_APPLY=1 infra/scripts/up.sh                  # containers only, no terraform yet
+curl -s localhost:4566/_localstack/info</code></pre></figure>
+  <p>You want <code>"edition": "pro"</code> and a 2026 version: the course run printed <code>{"version": "2026.9.0.dev500:c6630ba1", "edition": "pro", "is_license_activated": true, ...}</code>.</p>
+  <div class="callout warn">
+    <p class="t">Gotcha: <code>AccessDeniedException</code> from Kafka, and a full Docker disk</p>
+    <p>The Kafka container first crashed with <code>AccessDeniedException: /var/lib/kafka/data/__cluster_metadata-0</code>. The tmpfs mount was owned by root and the image runs as <code>appuser</code>; <code>mode=1777</code> fixed it. Why tmpfs at all? The Docker Desktop VM disk was full (<code>no space left on device</code> on <code>docker pull</code>). That's also why LocalStack's data directory is a host bind mount (<code>./.volume</code>): the Postgres engine LocalStack downloads for RDS lives on your Mac's disk, not in the VM. Run <code>docker system df</code> before this chapter; you'll thank me.</p>
+  </div>
+  </li>
+
+  <li><h4>Pin versions and point the AWS provider at LocalStack</h4>
+  <p>First, which providers, which versions. <code>~&gt; 6.75</code> is a <em>pessimistic constraint</em>: any 6.x from 6.75 up, never 7.0 (major versions break things). <code>terraform init</code> then writes <code>.terraform.lock.hcl</code> with the exact versions and checksums. Commit the lock file for root modules, exactly like <code>package-lock.json</code>.</p>
+  <figure class="code"><figcaption>infra/terraform/envs/localstack/versions.tf</figcaption>
+<pre><code class="language-hcl">terraform {
+  # terraform test with mock providers + override_during needs &gt;= 1.11
+  required_version = "&gt;= 1.11"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~&gt; 6.75" # pessimistic constraint: any 6.x &gt;= 6.75, never 7.0
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~&gt; 3.9"
+    }
+    postgresql = {
+      source  = "cyrilgdn/postgresql"
+      version = "~&gt; 1.27"
+    }
+  }
+
+  # State: local file (terraform.tfstate) - fine for a throw-away LocalStack lab.
+  # Real teams use a remote backend, see envs/aws/versions.tf.
+</code></pre></figure>
+  <p>Now the provider. It's the normal AWS provider, just told to send every service to one URL and to stop checking things only real AWS can answer:</p>
+  <figure class="code"><figcaption>infra/terraform/envs/localstack/providers.tf (AWS part)</figcaption>
+<pre><code class="language-hcl">provider "aws" {
+  region     = var.region
+  access_key = "test"
+  secret_key = "test"
+
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  skip_region_validation      = true
+  s3_use_path_style           = true
+
+  endpoints {
+    ec2            = var.localstack_endpoint
+    ecr            = var.localstack_endpoint
+    ecs            = var.localstack_endpoint
+    elbv2          = var.localstack_endpoint
+    iam            = var.localstack_endpoint
+    kafka          = var.localstack_endpoint
+    logs           = var.localstack_endpoint
+    rds            = var.localstack_endpoint
+    s3             = var.localstack_endpoint
+    secretsmanager = var.localstack_endpoint
+    ssm            = var.localstack_endpoint
+    sts            = var.localstack_endpoint
+    kms            = var.localstack_endpoint
+    cloudfront     = var.localstack_endpoint
+  }
+
+  # default_tags are added to every taggable resource from this provider
+  default_tags {
+    tags = {
+      Project     = "full-stack-professional"
+      Environment = "localstack"
+      ManagedBy   = "terraform"
+    }
+  }
+</code></pre></figure>
+  <ul>
+    <li><code>skip_credentials_validation</code> / <code>skip_requesting_account_id</code>: don't call STS to check the fake keys or look up the account (LocalStack's is <code>000000000000</code>).</li>
+    <li><code>skip_metadata_api_check</code>: don't look for an EC2 instance metadata endpoint for credentials.</li>
+    <li><code>s3_use_path_style</code>: talk to <code>http://localhost:4566/&lt;bucket&gt;</code> instead of <code>http://&lt;bucket&gt;.s3.amazonaws.com</code>, which wouldn't resolve.</li>
+    <li><code>default_tags</code>: every taggable resource gets these three tags for free. On real AWS that's how finance finds out what the course cost.</li>
+  </ul>
+  <div class="callout warn">
+    <p class="t">Gotcha: <code>aws $E rds …</code> in zsh</p>
+    <p>An early attempt stored <code>E="--endpoint-url http://localhost:4566"</code> and ran <code>aws $E rds describe-db-instances</code>. zsh doesn't word-split unquoted variables, so the CLI got one weird argument and said <code>Found invalid choice</code>. Don't fight it: the AWS CLI and SDKs read <code>AWS_ENDPOINT_URL=http://localhost:4566</code> natively. <code>infra/scripts/lib.sh</code> exports that plus <code>test</code>/<code>test</code> keys, so every script's plain <code>aws …</code> lands on LocalStack.</p>
+  </div>
+  </li>
+
+  <li><h4>The network: subnets in two AZs and a security group chain</h4>
+  <p>You've already seen the VPC, subnets and locals. The part worth slowing down for is the security groups, because this is where "least privilege" stops being a slogan. Four groups form a chain: <code>alb</code> accepts port 80 from anywhere, <code>app</code> accepts 8080/8081 only from <code>alb</code>, and <code>db</code> and <code>kafka</code> accept their ports only from <code>app</code>.</p>
+  <figure class="code"><figcaption>infra/terraform/modules/network/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl">resource "aws_security_group" "db" {
+  name        = "${var.name}-db"
+  description = "RDS PostgreSQL: 5432 only from the app security group"
+  vpc_id      = aws_vpc.this.id
+  tags        = merge(var.tags, { Name = "${var.name}-db" })
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# The heart of "least privilege networking": no CIDR, only a reference to the
+# app SG. Anything not in the app SG cannot open a connection to Postgres.
+resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
+  security_group_id            = aws_security_group.db.id
+  description                  = "PostgreSQL from the app tier"
+  referenced_security_group_id = aws_security_group.app.id
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
+</code></pre></figure>
+  <p>Two modern-provider details. Rules are separate <code>aws_vpc_security_group_ingress_rule</code> resources rather than inline <code>ingress {}</code> blocks: each rule has its own ID and can change without touching its neighbours. And the DB rule references a <em>group</em>, not an IP range. Tasks come and go with new IPs; membership in the app group is what counts. The private subnets have a route table with no internet route at all, and a NAT gateway exists only behind <code>enable_nat_gateway</code>, default <code>false</code> (it costs money, and a unit test guards that default).</p>
+  <div class="callout vim"><p class="t">In nvim: explore a module with terraform-ls</p><ul>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>network/main</code> to open the network module</li>
+    <li><kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists every resource and data source in the file; type <code>db_from</code> to jump to the rule</li>
+    <li><kbd>K</kbd> on <code>aws_vpc_security_group_ingress_rule</code> shows the provider docs for the resource; <kbd>K</kbd> on <code>referenced_security_group_id</code> shows just that argument</li>
+    <li><kbd>g</kbd><kbd>d</kbd> on <code>aws_security_group.app.id</code> jumps to the app group, <kbd>Ctrl</kbd>+<kbd>o</kbd> brings you back</li>
+  </ul></div>
+  </li>
+</ol>
+
+<h2 id="build-db">Build it, part 2: RDS and a password nobody ever sees</h2>
+<ol class="steps">
+  <li><h4>Subnet group, parameter group, instance</h4>
+  <p>An RDS instance needs three resources. The <strong>DB subnet group</strong> says which subnets it may live in (our two private ones; RDS insists on at least two AZs, and the module's variable validation says so before AWS does). The <strong>parameter group</strong> is <code>postgresql.conf</code> as code. And the instance itself:</p>
+  <figure class="code"><figcaption>infra/terraform/modules/rds/main.tf (trimmed)</figcaption>
+<pre><code class="language-hcl">locals {
+  # "17" or "17.5" -&gt; "17" -&gt; parameter group family "postgres17"
+  major_version = split(".", var.engine_version)[0]
+}
+
+resource "aws_db_parameter_group" "this" {
+  # name_prefix + create_before_destroy: changing the family (major upgrade)
+  # creates a new group first, switches the instance, then deletes the old one.
+  name_prefix = "${var.name}-pg${local.major_version}-"
+  family      = "postgres${local.major_version}"
+
+  parameter {
+    name  = "rds.force_ssl"
+    value = var.require_ssl ? "1" : "0"
+  }
+  parameter {
+    # log every statement slower than 500 ms - cheap observability
+    name  = "log_min_duration_statement"
+    value = "500"
+  }
+  # ... log_connections, description, tags trimmed ...
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_db_instance" "this" {
+  identifier = "${var.name}-postgres"
+
+  engine                     = "postgres"
+  engine_version             = var.engine_version
+  auto_minor_version_upgrade = true
+  instance_class             = var.instance_class
+
+  allocated_storage     = var.allocated_storage
+  max_allocated_storage = var.max_allocated_storage
+  storage_type          = "gp3"
+  storage_encrypted     = true # at-rest encryption with the AWS-managed aws/rds KMS key
+
+  db_name  = var.db_name
+  username = var.master_username
+
+  # RDS generates the password and keeps it in Secrets Manager.
+  # Output: aws_db_instance.this.master_user_secret[0].secret_arn
+  manage_master_user_password = true
+
+  db_subnet_group_name   = aws_db_subnet_group.this.name
+  vpc_security_group_ids = var.security_group_ids
+  parameter_group_name   = aws_db_parameter_group.this.name
+  publicly_accessible    = false # no public IP, only reachable inside the VPC
+  # port is left unset on purpose: AWS defaults to 5432, while LocalStack maps
+  # each instance to its own host port (4510-4559). Reading the computed value
+  # back from the API keeps the outputs right in both worlds.
+
+  multi_az                  = var.multi_az
+  backup_retention_period   = var.backup_retention_days
+  deletion_protection       = var.deletion_protection
+  skip_final_snapshot       = var.skip_final_snapshot
+  final_snapshot_identifier = var.skip_final_snapshot ? null : "${var.name}-postgres-final"
+  copy_tags_to_snapshot     = true
+  apply_immediately         = true
+
+  tags = var.tags
+</code></pre></figure>
+  <p>The star of the show is <code>manage_master_user_password = true</code>. Without it, you'd generate a password with <code>random_password</code>, pass it in, and it would sit in your state file forever. With it, <strong>RDS</strong> generates the password, stores it in a Secrets Manager secret that RDS owns (KMS-encrypted, rotatable), and Terraform only ever sees the secret's ARN. LocalStack 2026.9 supports it fully; <code>describe-db-instances</code> returned a <code>MasterUserSecret</code> with <code>"SecretStatus": "active"</code>.</p>
+  <div class="callout warn">
+    <p class="t">Gotcha: <code>port = 5432</code> worked on AWS and broke on LocalStack</p>
+    <p>The first version hard-coded <code>port = 5432</code>. The postgresql provider then tried <code>localhost.localstack.cloud:5432</code> and got <code>connection refused</code>: LocalStack gives each RDS instance its own host port from 4510–4559 (ours got 4510). Fix: don't set the port, read the computed one back (<code>aws_db_instance.this.port</code>). It's 5432 on AWS, 4510 here, and the same code is right in both. Generally: prefer reading computed attributes over assuming them.</p>
+  </div>
+  <div class="callout warn">
+    <p class="t">Gotcha: there's no Postgres 19 in RDS-land (yet)</p>
+    <p>The rest of the course runs Postgres 19. LocalStack 2026.9 offers RDS engines up to 18.4 (and actually ran 18.7 from Debian packages, which tells you it's a real server, not a fake). So the LocalStack env passes <code>rds_engine_version = "18"</code>. Our Flyway migrations V1–V5 for the API and V1 for the notification service ran unchanged on 18, because we don't use anything 19-only. On real AWS, check <code>aws rds describe-db-engine-versions --engine postgres</code> before picking a version.</p>
+  </div>
+  </li>
+
+  <li><h4>A second database and per-service roles, declaratively</h4>
+  <p>RDS creates exactly one database at launch (<code>db_name = "customer"</code>). Our system needs two, and we don't want both services logging in as the master user. Two ways to fix that:</p>
+  <ul>
+    <li>A <code>null_resource</code> / <code>terraform_data</code> with <code>local-exec psql …</code>. Imperative, runs once, invisible to <code>plan</code>, needs psql installed, and you must write idempotent SQL. HashiCorp's own docs call provisioners a last resort.</li>
+    <li>The <code>cyrilgdn/postgresql</code> provider (our choice). Roles, databases and grants become resources: <code>plan</code> shows drift, <code>destroy</code> removes them, no psql binary needed.</li>
+  </ul>
+  <figure class="code"><figcaption>infra/terraform/modules/db-bootstrap/main.tf (trimmed)</figcaption>
+<pre><code class="language-hcl">resource "random_password" "service" {
+  for_each = var.services
+
+  length  = 32
+  special = false # avoids URL/JDBC escaping headaches
+}
+
+resource "postgresql_role" "service" {
+  for_each = var.services
+
+  name     = each.value.role
+  login    = true
+  password = random_password.service[each.key].result
+
+  # (explained in the drift section below)
+  skip_drop_role = each.value.database == var.initial_database
+}
+
+# Databases other than the initial one; the service role becomes the OWNER,
+# so Flyway (running as that role) may create tables in the public schema.
+resource "postgresql_database" "service" {
+  for_each = { for k, v in var.services : k =&gt; v if v.database != var.initial_database }
+
+  name       = each.value.database
+  owner      = postgresql_role.service[each.key].name
+  encoding   = "UTF8"
+  lc_collate = var.db_locale
+  lc_ctype   = var.db_locale
+  template   = "template0"
+}
+
+# New databases let PUBLIC (= every role) CONNECT by default. Revoke that, so
+# customer_svc cannot even open a session on the notification database.
+# An empty privileges list means "revoke everything" for that role.
+resource "postgresql_grant" "revoke_public_connect" {
+  for_each = postgresql_database.service
+
+  database    = each.value.name
+  role        = "public"
+  object_type = "database"
+  privileges  = []
+}
+
+# ... and USAGE/CREATE on schema public (PostgreSQL 15+ no longer lets every
+# user create objects in public by default).
+resource "postgresql_grant" "initial_db_public_schema" {
+  for_each = { for k, v in var.services : k =&gt; v if v.database == var.initial_database }
+
+  database    = each.value.database
+  role        = postgresql_role.service[each.key].name
+  schema      = "public"
+  object_type = "schema"
+  privileges  = ["CREATE", "USAGE"]
+}
+
+# One secret per service, in the JSON shape the AWS Secrets Manager JDBC driver
+# (jdbc-secretsmanager:postgresql://...) and the RDS console understand.
+resource "aws_secretsmanager_secret_version" "service_db" {
+  for_each = var.services
+
+  secret_id = aws_secretsmanager_secret.service_db[each.key].id
+  secret_string = jsonencode({
+    engine   = "postgres"
+    host     = var.db_host
+    port     = var.db_port
+    dbname   = each.value.database
+    username = postgresql_role.service[each.key].name
+    password = random_password.service[each.key].result
+  })
+</code></pre></figure>
+  <p>Notice the input shape. The stack passes one map, <code>{ api = { database = "customer", role = "customer_svc" }, notification = { database = "notification", role = "notification_svc" } }</code>, and <code>for</code> expressions with an <code>if</code> filter split it: databases only for services that aren't on the initial DB, grants only for the one that is. Add a third service tomorrow and it's one map entry. (There's also a <code>postgresql_grant.initial_db</code> for CONNECT/CREATE/TEMPORARY on <code>customer</code> that I trimmed.)</p>
+  <div class="callout warn">
+    <p class="t">A real bug, found by poking the live system: PUBLIC can CONNECT</p>
+    <p>The first version had no <code>revoke_public_connect</code>. Everything worked, the code read fine, and then a manual check logged in as <code>customer_svc</code> to the <em>notification</em> database. The session opened. It got <code>permission denied for table notification</code> on a query, but it shouldn't have got in at all: Postgres grants <code>CONNECT</code> to <code>PUBLIC</code> on every new database. After adding the grant with <code>privileges = []</code>:</p>
+    <p><code>FATAL: permission denied for database "notification" DETAIL: User does not have CONNECT privilege.</code></p>
+    <p>Notice no unit test caught that. It took a check against real Postgres. Keep that in mind for the testing section.</p>
+  </div>
+  <div class="callout warn">
+    <p class="t">Gotcha: <code>invalid LC_COLLATE locale name: "en_US.UTF-8"</code></p>
+    <p>LocalStack's Postgres image only ships <code>C</code> and <code>C.UTF-8</code> locales. Rather than hard-code either, the module takes a <code>db_locale</code> variable (default <code>en_US.UTF-8</code> for real RDS) and the LocalStack env passes <code>C.UTF-8</code>. Another emulator difference made visible as a named knob.</p>
+  </div>
+  </li>
+
+  <li><h4>Configure the postgresql provider from the RDS outputs</h4>
+  <p>Here's a chicken-and-egg puzzle. The postgresql provider needs a host and password, and those come from an RDS instance that doesn't exist yet during the first plan.</p>
+  <figure class="code"><figcaption>infra/terraform/envs/localstack/providers.tf (PostgreSQL part)</figcaption>
+<pre><code class="language-hcl"># Data source: read the RDS-managed master secret to get the password.
+data "aws_secretsmanager_secret_version" "rds_master" {
+  secret_id = module.stack.rds_master_secret_arn
+}
+
+provider "postgresql" {
+  host      = module.stack.rds_address
+  port      = module.stack.rds_port
+  database  = "postgres"
+  username  = module.stack.rds_master_username
+  password  = jsondecode(data.aws_secretsmanager_secret_version.rds_master.secret_string)["password"]
+  sslmode   = "disable" # LocalStack's Postgres has no TLS; use "require" on real AWS
+  superuser = false     # the RDS master user is NOT a real superuser (rds_superuser)
+
+  connect_timeout = 30
+</code></pre></figure>
+  <div class="callout theory">
+    <p class="t">Theory: providers configured from resources</p>
+    <p>Terraform configures providers before it creates anything, so a provider that needs a not-yet-existing resource is normally a problem. It works here because this provider connects <em>lazily</em>: the first time a postgresql resource is touched, by which point the graph has already created RDS. Not every provider is that polite. The general fixes are two applies (or <code>-target</code> on the first), or splitting into two root modules. And on real AWS there's a second catch: the DB is private, so Terraform itself must run inside the VPC (a CI runner there, or an SSM port-forward tunnel; <code>envs/aws/providers.tf</code> has the recipe and a <code>postgres_host_override</code> variable).</p>
+  </div>
+  <p>Why <code>superuser = false</code> when LocalStack's <code>\du</code> clearly shows <code>amigoscode | Superuser</code>? Because on real RDS the master user is <em>not</em> a superuser, just a member of <code>rds_superuser</code>. The setting makes the provider avoid superuser-only tricks, so the same code works on both.</p>
+  </li>
+</ol>
+
+<h2 id="build-rest">Build it, part 3: S3, secrets, IAM, compute, frontend</h2>
+<ol class="steps">
+  <li><h4>A locked-down bucket for profile images</h4>
+  <p>Since AWS provider v4, a bucket's settings are separate resources. That's great for us: each one is a small security control we can test.</p>
+  <figure class="code"><figcaption>infra/terraform/modules/s3/main.tf (trimmed)</figcaption>
+<pre><code class="language-hcl">resource "aws_s3_bucket" "this" {
+  bucket        = var.bucket_name
+  force_destroy = var.force_destroy
+  tags          = var.tags
+}
+
+# Keep previous versions: an accidental overwrite/delete of a profile image can be undone.
+resource "aws_s3_bucket_versioning" "this" {
+  bucket = aws_s3_bucket.this.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# Server-side encryption at rest (SSE-S3 / AES256; switch to aws:kms for a customer key).
+resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
+  bucket = aws_s3_bucket.this.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+    bucket_key_enabled = true
+  }
+}
+
+# The four "block public access" switches: nobody can make this bucket public by mistake.
+resource "aws_s3_bucket_public_access_block" "this" {
+  bucket                  = aws_s3_bucket.this.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# ... ownership controls (BucketOwnerEnforced), lifecycle (expire old
+#     versions after 30 days), and a TLS-only bucket policy trimmed ...</code></pre></figure>
+  <p><code>force_destroy</code> defaults to <code>false</code> (a non-empty bucket can't be deleted) and the stack sets it to <code>var.lab_mode</code>. You'll see that pattern a lot: <strong>safe by default, convenient only when you ask</strong>.</p>
+  </li>
+
+  <li><h4>Secrets vs config: Secrets Manager and SSM</h4>
+  <p>Two stores, two jobs. <strong>Secrets Manager</strong> holds things that must stay secret and may rotate: the JWT signing key and the DB credentials (about $0.40 per secret per month). <strong>SSM Parameter Store</strong> standard parameters are free and hold plain config: endpoints, the bucket name.</p>
+  <figure class="code"><figcaption>infra/terraform/modules/secrets/main.tf (trimmed)</figcaption>
+<pre><code class="language-hcl"># random_password is "sensitive": Terraform hides it in plan output.
+# NOTE: it IS stored in the state file - protect your state (encrypted S3
+# backend with restricted access) exactly like you would protect the secret.
+resource "random_password" "jwt" {
+  length  = var.jwt_secret_length
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "jwt" {
+  name                    = "${var.name}/jwt-secret"
+  description             = "HS256 key used by amigoscode-api to sign and notification-service to verify JWTs"
+  recovery_window_in_days = var.secret_recovery_window_days
+  tags                    = var.tags
+}
+
+resource "aws_secretsmanager_secret_version" "jwt" {
+  secret_id     = aws_secretsmanager_secret.jwt.id
+  secret_string = random_password.jwt.result
+}
+
+resource "aws_ssm_parameter" "config" {
+  for_each = var.parameters
+
+  name        = "/${var.name}/${each.key}"
+  description = "Managed by Terraform"
+  type        = "String"
+  value       = each.value
+  tags        = var.tags
+</code></pre></figure>
+  <p><code>recovery_window_in_days</code> is 0 in lab mode (delete now, so the name is free for the next <code>up.sh</code>) and 7 otherwise (a deleted secret can be restored for a week; on real AWS you want that).</p>
+  <div class="callout theory">
+    <p class="t">Honest bit: what's in our state file</p>
+    <p>"Secrets never in state" is a goal, not something you get for free. Here's the truth for this stack. <strong>Not in state:</strong> the RDS master password, at least not from the RDS resource itself, which only records the ARN. <strong>In state:</strong> the JWT key and both service passwords (all <code>random_password</code>), and, yes, the master password <em>again</em>, because the root module reads it with a data source to configure the postgresql provider, and data source results are stored in state. So the win from <code>manage_master_user_password</code> is real but specific: no human ever types or sees it, it isn't in any code or tfvars, and RDS can rotate it. The state file still has to be guarded like a secret, because it is one.</p>
+  </div>
+  </li>
+
+  <li><h4>IAM: exact actions on exact resources</h4>
+  <p>Each service gets a <em>task role</em>, the identity the application runs as. The api may read and write objects under one prefix, read its own DB secret and the JWT secret, and read config. That's it.</p>
+  <figure class="code"><figcaption>infra/terraform/modules/iam/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl">data "aws_iam_policy_document" "api" {
+  statement {
+    sid       = "ProfileImagesReadWrite"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${var.bucket_arn}/${var.bucket_prefix}*"]
+  }
+
+  statement {
+    sid       = "ReadOwnSecrets"
+    actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+    resources = [var.db_secret_arns["api"], var.jwt_secret_arn]
+  }
+
+  dynamic "statement" {
+    # dynamic block: only emit the statement when there is something to grant
+    for_each = length(var.ssm_parameter_arns) &gt; 0 ? [1] : []
+    content {
+      sid       = "ReadConfig"
+      actions   = ["ssm:GetParameter", "ssm:GetParameters"]
+      resources = var.ssm_parameter_arns
+    }
+  }
+</code></pre></figure>
+  <p>No <code>s3:*</code>, no <code>"Resource": "*"</code>, and the api can't read the notification service's DB secret. <code>aws_iam_policy_document</code> is a data source that renders JSON <em>locally</em>, with no API call. That detail is going to make it beautifully testable in a minute.</p>
+  <div class="callout tip">
+    <p class="t">Pattern: least privilege, three layers deep</p>
+    <p>We apply the same idea at the network (the DB SG only admits the app SG), at the cloud API (IAM names exact actions on exact ARNs), and inside the database (each service has its own role, confined to its own database, and the master user is for Terraform and admins only). A compromise of one layer doesn't hand over the others. Remember LocalStack doesn't enforce IAM by default, so locally this layer is only checked by our tests.</p>
+  </div>
+  </li>
+
+  <li><h4>Compute: ECR, ECS Fargate, ALB with path routing</h4>
+  <p>The ECS module is the biggest one. It loops over a <code>services</code> map (typed as <code>map(object({…}))</code> with <code>optional()</code> defaults like <code>cpu = 512</code>, <code>health_path = "/actuator/health"</code>) and creates per service: an ECR repository, a log group, a task definition, an ECS service, a target group and a listener rule. The interesting bits:</p>
+  <figure class="code"><figcaption>infra/terraform/modules/ecs/main.tf (excerpts)</figcaption>
+<pre><code class="language-hcl">locals {
+  has_secrets = length(flatten([for s in values(var.services) : keys(s.secrets)])) &gt; 0
+}
+
+resource "aws_ecs_task_definition" "this" {
+  for_each = var.services
+  # ... family, FARGATE, awsvpc, cpu/memory, ARM64 runtime platform trimmed ...
+  execution_role_arn = aws_iam_role.execution.arn
+  task_role_arn      = each.value.task_role_arn
+
+  container_definitions = jsonencode([{
+    name        = each.key
+    image       = "${aws_ecr_repository.this[each.key].repository_url}:${each.value.image_tag}"
+    environment = [for k, v in each.value.environment : { name = k, value = v }]
+    secrets     = [for k, v in each.value.secrets : { name = k, valueFrom = v }]
+    # ... portMappings, awslogs logConfiguration trimmed ...
+  }])
+}
+
+resource "aws_iam_role_policy" "execution_secrets" {
+  # count must be known at PLAN time. The ARNs are unknown until the secrets
+  # exist, but the env var NAMES (map keys) are known -&gt; count on those.
+  count  = local.has_secrets ? 1 : 0
+  name   = "read-task-secrets"
+  role   = aws_iam_role.execution.id
+  policy = data.aws_iam_policy_document.execution_secrets.json
+}
+
+resource "aws_lb_listener" "http" {
+  load_balancer_arn = aws_lb.this.arn
+  port              = 80
+  protocol          = "HTTP"
+
+  # In prod: port 443 with an ACM certificate + redirect 80 -&gt; 443.
+  default_action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "application/json"
+      message_body = "{\"error\":\"no route\"}"
+      status_code  = "404"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "this" {
+  for_each = var.services
+
+  listener_arn = aws_lb_listener.http.arn
+  priority     = each.value.priority
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.this[each.key].arn
+  }
+
+  condition {
+    path_pattern {
+      values = each.value.path_patterns
+    }
+  }
+</code></pre></figure>
+  <p>The <code>secrets</code> list is how the apps get their passwords on ECS without ever seeing Secrets Manager: ECS (using the <em>execution</em> role, not the task role) fetches the value at task start and injects it as an env var. A <code>valueFrom</code> like <code>&lt;secret arn&gt;:password::</code> pulls one key out of a JSON secret. In the stack, the api's service entry looks like this:</p>
+  <figure class="code"><figcaption>infra/terraform/stack/main.tf (excerpt of module "ecs")</figcaption>
+<pre><code class="language-hcl">    api = {
+      repository    = "amigoscode/amigoscode-api"
+      image_tag     = var.image_tag
+      port          = 8080
+      priority      = 10
+      desired_count = var.ecs_desired_count
+      path_patterns = ["/api/v1/customers*", "/api/v1/auth*"]
+      task_role_arn = module.iam.task_role_arns["api"]
+      environment = {
+        SPRING_DATASOURCE_URL      = module.db_bootstrap.jdbc_urls["api"]
+        SPRING_DATASOURCE_USERNAME = module.db_bootstrap.roles["api"]
+        KAFKA_BOOTSTRAP_SERVERS    = local.kafka_bootstrap
+        AWS_REGION                 = var.region
+        AWS_S3_MOCK                = "false"
+        AWS_S3_BUCKETS_CUSTOMER    = module.s3.bucket_name
+      }
+      secrets = {
+        # "&lt;secret arn&gt;:&lt;json key&gt;::" pulls one key out of a JSON secret
+        SPRING_DATASOURCE_PASSWORD = "${module.db_bootstrap.secret_arns["api"]}:password::"
+        JWT_SECRET                 = module.secrets.jwt_secret_arn
+      }
+    </code></pre></figure>
+  <p>Look at those env var names. They're the same ones Docker Compose used in <a href="01-setup.html">Chapter 1</a>. The apps didn't change at all to move to "AWS"; only where the values come from changed. That's twelve-factor config paying off.</p>
+  <div class="callout warn">
+    <p class="t">Gotcha: <code>Invalid count argument</code></p>
+    <p>The first version said <code>count = length(local.secret_arns) &gt; 0 ? 1 : 0</code>. Plan failed:</p>
+    <p><code>Error: Invalid count argument … The "count" value depends on resource attributes that cannot be determined until apply</code></p>
+    <p>The secret ARNs don't exist until the secrets are created, and <code>count</code>/<code>for_each</code> must be known at plan time (Terraform has to know how many nodes the graph has). The fix is to count on something known: the env var <em>names</em>, which are map keys written in the code. Rule of thumb: drive <code>count</code> and <code>for_each</code> from your inputs, never from things the cloud generates.</p>
+  </div>
+  <p>Two more design choices worth calling out. <code>image_tag_mutability = "MUTABLE"</code> because the lab pushes <code>:latest</code>; the comment says to use <code>IMMUTABLE</code> and unique tags in prod. That's <strong>immutable infrastructure</strong>: you never patch a running task, you build a new image with a new tag, register a new task definition revision, and ECS replaces tasks (with <code>deployment_circuit_breaker { rollback = true }</code> rolling back a deployment whose tasks keep failing). And <code>wait_for_steady_state = false</code> so <code>apply</code> doesn't hang for minutes waiting for Spring Boot to warm up.</p>
+  </li>
+
+  <li><h4>The frontend bucket and the composition</h4>
+  <p>The frontend module is an S3 bucket with website hosting (<code>index.html</code> as both index and error document, so client-side routes work) and a deliberately relaxed public access block plus a public-read policy. Terraform creates the bucket; a script uploads the build. Build artifacts change on every build, infrastructure doesn't, and mixing the two in Terraform makes every <code>plan</code> noisy. On real AWS, the comment in the module says it plainly: use a private bucket with CloudFront and Origin Access Control instead.</p>
+  <p>The stack ties it all together. Here's its top, showing the locals and the composition style. Every module input is either a variable or another module's output:</p>
+  <figure class="code"><figcaption>infra/terraform/stack/main.tf (excerpt)</figcaption>
+<pre><code class="language-hcl">locals {
+  recovery_window = var.lab_mode ? 0 : 7
+
+  kafka_bootstrap = var.enable_msk ? module.msk[0].bootstrap_brokers : var.kafka_bootstrap_servers
+
+  # the two Spring Boot services and the databases/roles they own
+  db_services = {
+    api          = { database = "customer", role = "customer_svc" }
+    notification = { database = "notification", role = "notification_svc" }
+  }
+}
+
+module "rds" {
+  source = "../modules/rds"
+
+  name                = var.name
+  engine_version      = var.rds_engine_version
+  instance_class      = var.rds_instance_class
+  multi_az            = var.rds_multi_az
+  require_ssl         = var.rds_require_ssl
+  db_name             = "customer"
+  subnet_ids          = module.network.private_subnet_ids
+  security_group_ids  = [module.network.db_security_group_id]
+  deletion_protection = !var.lab_mode
+  skip_final_snapshot = var.lab_mode
+  tags                = var.tags
+}
+
+# count = 0/1 is the classic way to make a whole module optional.
+module "msk" {
+  source = "../modules/msk"
+  count  = var.enable_msk ? 1 : 0
+
+  name               = var.name
+  subnet_ids         = module.network.private_subnet_ids
+  security_group_ids = [module.network.kafka_security_group_id]
+  tags               = var.tags
+}
+
+# A check block validates the whole configuration and reports a warning
+# (it does not stop the apply) - great for "this combination makes no sense".
+check "kafka_configured" {
+  assert {
+    condition     = var.enable_msk || var.kafka_bootstrap_servers != ""
+    error_message = "enable_msk is false and kafka_bootstrap_servers is empty: the apps will have no Kafka."
+  }
+</code></pre></figure>
+  <p>One more thing about Kafka: Terraform doesn't create the <code>customer.events</code> topic. The backend's <code>NewTopic</code> bean from <a href="07-kafka-outbox.html">Chapter 7</a> does that (3 partitions), and the MSK configuration sets <code>auto.create.topics.enable=false</code> so a typo in a topic name fails loudly instead of quietly creating a topic nobody reads.</p>
+  <div class="callout vim"><p class="t">In nvim: follow the wiring</p><ul>
+    <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>stack/main</code>, then <kbd>g</kbd><kbd>d</kbd> on <code>module.db_bootstrap.jdbc_urls</code> to land on that output in the module</li>
+    <li><kbd>g</kbd><kbd>r</kbd> on <code>var.lab_mode</code> lists every place the lab switch flips something (snapshots, deletion protection, recovery window, force delete)</li>
+    <li><kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> and search <code>skip_drop_role</code> to find the destroy fix across all modules</li>
+    <li><kbd>Space</kbd><kbd>c</kbd><kbd>f</kbd> formats the buffer the way <code>terraform fmt</code> does (aligned <code>=</code> signs included)</li>
+  </ul></div>
+  </li>
+</ol>
+
+<h2 id="apply">Apply it, and look inside</h2>
+<p><code>up.sh</code> starts the containers, waits for LocalStack's health endpoint, and runs <code>terraform init</code> and <code>apply -auto-approve</code>. But the first time, do it by hand so you can read the plan. Reading plans is the core skill of working with Terraform; it's your code review of what's about to happen to the cloud.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd infra/terraform/envs/localstack
+terraform init
+terraform plan -out=lab.tfplan    # read it. All of it. Then:
+terraform apply lab.tfplan</code></pre></figure>
+<p>Saving the plan with <code>-out</code> and applying that file guarantees that what you reviewed is exactly what runs, even if someone pushed a change in between. CI pipelines do exactly this.</p>
+<div class="callout vim"><p class="t">In nvim: plan next to the code</p><ul>
+  <li><kbd>Space</kbd><kbd>|</kbd> opens a vertical split; in it, <code>:term</code> and run <code>terraform -chdir=infra/terraform/envs/localstack plan</code></li>
+  <li>In the terminal buffer, <kbd>Esc</kbd><kbd>Esc</kbd> drops to normal mode so you can scroll and search the plan with <kbd>/</kbd> (try <code>/must be replaced</code>), <kbd>n</kbd> for the next hit</li>
+  <li><kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> hops between the plan and the <code>.tf</code> file you're changing</li>
+  <li>For the long-running <code>up.sh</code>, <kbd>Ctrl</kbd>+<kbd>/</kbd> gives you a floating terminal you can hide while it runs</li>
+</ul></div>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: 85 resources, about two minutes</p>
+  <p>From an empty LocalStack, <code>infra/scripts/up.sh</code> took 2 min 02 s wall clock. Abridged output from the course run:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">     LocalStack 2026.9.0.dev500:c6630ba1 pro
+Plan: 85 to add, 0 to change, 0 to destroy.
+...
+module.stack.module.rds.aws_db_instance.this: Creation complete after 1m30s [id=db-E55F71E1]
+module.stack.module.db_bootstrap.postgresql_role.service["api"]: Creation complete ...
+...
+Apply complete! Resources: 85 added, 0 changed, 0 destroyed.
+
+Outputs:
+
+alb_dns_name = "fsp-localstack-alb.elb.localhost.localstack.cloud"
+customer_bucket = "fsp-localstack-customer-images"
+db_roles = {
+  "api" = "customer_svc"
+  "notification" = "notification_svc"
+}
+ecr_repository_urls = {
+  "api" = "000000000000.dkr.ecr.eu-west-1.localhost.localstack.cloud:4566/amigoscode/amigoscode-api"
+  "notification" = "000000000000.dkr.ecr.eu-west-1.localhost.localstack.cloud:4566/amigoscode/notification-service"
+}
+jdbc_urls = {
+  "api" = "jdbc:postgresql://localhost.localstack.cloud:4510/customer"
+  "notification" = "jdbc:postgresql://localhost.localstack.cloud:4510/notification"
+}
+kafka_bootstrap_servers = "localhost:19092"
+rds_address = "localhost.localstack.cloud"
+rds_endpoint = "localhost.localstack.cloud:4510"
+rds_port = 4510
+task_role_arns = {
+  "api" = "arn:aws:iam::000000000000:role/fsp-localstack-api-task"
+  "notification" = "arn:aws:iam::000000000000:role/fsp-localstack-notification-task"
+}
+# ... secret ARNs, ssm_parameters, ecs_cluster_name, frontend_bucket trimmed ...</code></pre></figure>
+  <p><code>localhost.localstack.cloud</code> is a public DNS name that resolves to 127.0.0.1; that's how LocalStack hands out real-looking endpoints. And <code>4510</code>, not 5432, is the port gotcha from earlier, now solved by reading the computed value.</p>
+</div>
+
+<p>Now let's look inside the database with only what Terraform and Secrets Manager give us. No password is typed anywhere:</p>
+<figure class="code"><figcaption>Terminal (in infra/terraform/envs/localstack, with lib.sh's AWS_* variables exported)</figcaption>
+<pre><code class="language-bash">MS=$(terraform output -raw rds_master_secret_arn)
+PW=$(aws secretsmanager get-secret-value --secret-id "$MS" --query SecretString --output text | jq -r .password)
+PGPASSWORD=$PW psql -h localhost.localstack.cloud -p 4510 -U amigoscode -d postgres -c '\l' -c '\du'</code></pre></figure>
+<figure class="code"><figcaption>Output (trimmed columns)</figcaption>
+<pre><code class="language-bash">     Name     |      Owner       | Encoding | Collate |  Ctype  | Access privileges
+--------------+------------------+----------+---------+---------+------------------------------
+ customer     | postgres         | UTF8     | C.UTF-8 | C.UTF-8 | ... amigoscode=CTc/postgres + customer_svc=CTc/postgres
+ notification | notification_svc | UTF8     | C.UTF-8 | C.UTF-8 |
+ postgres     | postgres         | UTF8     | C.UTF-8 | C.UTF-8 |
+
+    Role name     |                         Attributes
+------------------+------------------------------------------------------------
+ amigoscode       | Superuser
+ customer_svc     | Password valid until infinity
+ notification_svc | Password valid until infinity
+ postgres         | Superuser, Create role, Create DB, Replication, Bypass RLS
+ rds_iam          | Cannot login
+ rds_replication  | Superuser, Cannot login
+ rds_superuser    | Superuser, Cannot login</code></pre></figure>
+<p>Two databases, two service roles, <code>notification</code> owned by its service. No local psql? The notes' alternative is a throw-away container: <code>docker run --rm --network fsp-localstack_default -e PGPASSWORD=$PW postgres:19.0-alpine psql -h fsp-localstack -p 4510 -U amigoscode -d postgres -c '\l'</code>.</p>
+
+<div class="quiz" data-answer="c">
+  <p class="q">Which of these end up in plain text in <code>terraform.tfstate</code> for our stack?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Nothing secret, because every password is marked sensitive.</button>
+    <button data-k="b" type="button">Only the JWT key; RDS-managed passwords never touch state.</button>
+    <button data-k="c" type="button">The JWT key, both service passwords, and the master password too, via the data source the postgresql provider uses.</button>
+  </div>
+  <p class="explain"><code>sensitive</code> only hides values on screen. Every <code>random_password</code> result is in state, and data source results are stored too, so reading the RDS master secret to configure the postgresql provider puts that password in state as well. <code>manage_master_user_password</code> still helps (nobody sees or types it, RDS can rotate it), but the state file has to be protected like a secret.</p>
+</div>
+
+<h2 id="run-apps">Run the real apps against the "cloud"</h2>
+<p>Infrastructure is only proven when software runs on it. Since ECS tasks couldn't run on the course machine (more in a moment), <code>run-apps-local.sh</code> starts both jars on the host and wires them to the LocalStack resources using <em>only</em> Terraform outputs, Secrets Manager and SSM. No code changes, no hard-coded values:</p>
+<figure class="code"><figcaption>infra/scripts/run-apps-local.sh (excerpt)</figcaption>
+<pre><code class="language-bash">JDBC_API=$(tf_json jdbc_urls | python3 -c 'import json,sys;print(json.load(sys.stdin)["api"])')
+SECRET_API=$(tf_json db_secret_arns | python3 -c 'import json,sys;print(json.load(sys.stdin)["api"])')
+JWT=$(aws secretsmanager get-secret-value --secret-id "$(tf_out jwt_secret_arn)" --query SecretString --output text)
+KAFKA=$(aws ssm get-parameter --name /fsp-localstack/kafka/bootstrap-servers --query Parameter.Value --output text)
+BUCKET=$(aws ssm get-parameter --name /fsp-localstack/s3/customer-bucket --query Parameter.Value --output text)
+
+log "Starting amigoscode-api on :$API_PORT"
+SERVER_PORT=$API_PORT \
+SPRING_DATASOURCE_URL="$JDBC_API" \
+SPRING_DATASOURCE_USERNAME="$(secret_json "$SECRET_API" username)" \
+SPRING_DATASOURCE_PASSWORD="$(secret_json "$SECRET_API" password)" \
+KAFKA_BOOTSTRAP_SERVERS="$KAFKA" \
+JWT_SECRET="$JWT" \
+AWS_S3_MOCK=false \
+AWS_REGION="$AWS_DEFAULT_REGION" \
+AWS_S3_BUCKETS_CUSTOMER="$BUCKET" \
+AWS_ENDPOINT_URL_S3="http://s3.localhost.localstack.cloud:4566" \
+  nohup java -jar "$API_JAR" &gt;"$RUN_DIR/api.log" 2&gt;&amp;1 &amp;</code></pre></figure>
+<p>The one LocalStack-only line is <code>AWS_ENDPOINT_URL_S3</code>. AWS SDK v2 honours that environment variable natively, so the backend's <code>S3Config</code> (which just builds an <code>S3Client</code> with the default credential chain) needs no change. On real ECS you leave it out, and the task role provides credentials.</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">(cd backend &amp;&amp; mvn -q -DskipTests package)
+(cd notification-service &amp;&amp; mvn -q -DskipTests package)
+infra/scripts/run-apps-local.sh          # api on :18080, notification-service on :18081</code></pre></figure>
+<p>The logs are the moment of truth. Flyway, running as <code>customer_svc</code>, migrates the RDS database:</p>
+<figure class="code"><figcaption>infra/.run/api.log and notification.log (excerpts)</figcaption>
+<pre><code class="language-bash">FlywayExecutor : Database: jdbc:postgresql://localhost.localstack.cloud:4510/customer (PostgreSQL 18.7)
+DbMigrate      : Migrating schema "public" to version "1 - Initial Setup"
+...
+DbMigrate      : Migrating schema "public" to version "5 - Add Customer Version"
+DbMigrate      : Successfully applied 5 migrations to schema "public", now at version v5 (execution time 00:00.116s)
+Main           : Started Main in 5.838 seconds
+
+DbMigrate : Successfully applied 1 migration to schema "public", now at version v1
+KafkaMessageListenerContainer : notification-service: partitions assigned: [customer.events-0, customer.events-1, customer.events-2]</code></pre></figure>
+<p>That first migration working is the payoff of the PG15 schema grant: <code>customer_svc</code> doesn't own the <code>customer</code> database, but it may <code>CREATE</code> in schema <code>public</code>. Then the full flow from the sequence diagram, run for real:</p>
+<figure class="code"><figcaption>End-to-end run from the course machine</figcaption>
+<pre><code class="language-bash">POST /api/v1/customers (register)            -&gt; 200, Authorization: eyJhbGciOiJIUzI1NiJ9...
+POST /api/v1/customers/2/profile-image        -&gt; 200
+GET  /api/v1/customers/2/profile-image        -&gt; 200, bytes identical to upload
+$ aws s3 ls s3://fsp-localstack-customer-images --recursive
+2026-12-14 00:03:26         17 profile-images/2/8ccde395-b1b4-4ce4-9090-22717ef7f85b
+GET  :18081/api/v1/notifications (same JWT)   -&gt;
+[{"id":1,"customerId":2,"recipientName":"Ada","type":"WELCOME","subject":"Welcome to Amigoscode, Ada!", ...}]</code></pre></figure>
+<p>RDS → outbox → Kafka → notification service → its own RDS database, with the shared JWT key from Secrets Manager and the image in S3. Every piece of config came from the infrastructure.</p>
+
+<h3>Through the ALB</h3>
+<p>To exercise the load balancer's path rules without running ECS tasks, the course run registered the host-run apps as ALB targets by hand (<code>192.168.65.254</code> is <code>host.docker.internal</code> inside Docker Desktop):</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">aws elbv2 register-targets --target-group-arn &lt;api-tg&gt;          --targets Id=192.168.65.254,Port=18080,AvailabilityZone=all
+aws elbv2 register-targets --target-group-arn &lt;notification-tg&gt; --targets Id=192.168.65.254,Port=18081,AvailabilityZone=all
+
+ALB=http://fsp-localstack-alb.elb.localhost.localstack.cloud:4566
+/nope                          -&gt; 404 {"error":"no route"}
+/api/v1/auth/login (bad creds) -&gt; 401   (api)
+/api/v1/customers (no token)   -&gt; 403   (api: Spring Security)
+/api/v1/notifications (no tok) -&gt; 401   (notification-service: resource server)</code></pre></figure>
+<p>Three different status codes from three different places prove the routing: the ALB's own 404, the api's Spring Security 403, the notification service's resource-server 401. Registering, logging in and reading notifications through the ALB all worked too. LocalStack serves every ALB on the edge port, hence <code>:4566</code>; real AWS uses 80/443.</p>
+
+<h3>Images to ECR with Jib, and the React site</h3>
+<p>Jib builds and pushes OCI images straight from Maven to a registry, without a Docker daemon. That mattered here, with a full Docker disk. Point it at the ECR URL from the outputs:</p>
+<figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">cd backend
+mvn -DskipTests package jib:build \
+  -Djib.to.image=000000000000.dkr.ecr.eu-west-1.localhost.localstack.cloud:4566/amigoscode/amigoscode-api \
+  -Djib.allowInsecureRegistries=true</code></pre></figure>
+<p>Both images landed in LocalStack's ECR. The React app goes up with <code>infra/scripts/deploy-frontend.sh</code>, which builds <code>frontend/react</code> with <code>VITE_API_BASE_URL</code> and <code>VITE_NOTIFICATION_API_BASE_URL</code> both set to the ALB URL (into <code>infra/.run/react-dist</code>, so your normal <code>dist</code> is untouched) and runs <code>aws s3 sync</code>. The site answered 200 at <code>http://fsp-localstack-frontend.s3-website.localhost.localstack.cloud:4566/</code>, and CORS preflights to both APIs returned 204.</p>
+
+<div class="callout warn">
+  <p class="t">Honest limit: ECS tasks didn't run on the course machine</p>
+  <p>The cluster, task definitions, services, ALB and ECR all exist. But LocalStack runs ECS tasks as Docker containers, Docker has to pull the image from LocalStack's ECR, and on the course machine the Docker Desktop VM disk was full (<code>no space left on device</code>). A first attempt, before the images were pushed, failed with an <code>APIError … 404</code>. So the services were parked with <code>ecs_desired_count = 0</code> (the variable defaults to 1; set it in <code>terraform.tfvars</code> or with <code>-var</code>). That means ECS secret injection (<code>valueFrom …:password::</code>) and log streaming were <em>not</em> verified live. Mission 2 is to fix that on a machine with disk to spare.</p>
+</div>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: the smoke test</p>
+  <p><code>infra/scripts/smoke.sh</code> asks the AWS APIs and the database what actually exists, and exits with the number of failures. Real output with the apps running:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ infra/scripts/smoke.sh
+==&gt; LocalStack
+  ✔ health endpoint answers
+==&gt; Network
+  ✔ VPC vpc-3a320b9cec3cbeb4e exists
+  ✔ 4 subnets (2 public, 2 private)
+  ✔ DB SG: exactly one ingress rule, 5432 from app SG only
+==&gt; RDS
+  ✔ instance available
+  ✔ not publicly accessible
+  ✔ storage encrypted
+     engine 18 at localhost.localstack.cloud:4510
+     databases: customer,notification,postgres
+  ✔ master can log in, databases customer + notification exist
+  ✔ api role 'customer_svc' can log in to 'customer' with its secret
+     customer flyway version: 5
+  ✔ notification role 'notification_svc' can log in to 'notification' with its secret
+     notification flyway version: 1
+==&gt; S3
+  ✔ bucket fsp-localstack-customer-images versioning Enabled
+  ✔ bucket encrypted (AES256)
+  ✔ public access fully blocked
+==&gt; Secrets Manager / SSM
+  ✔ JWT secret is &gt;= 32 chars (HS256)
+  ✔ SSM /fsp-localstack/kafka/bootstrap-servers set
+  ✔ SSM /fsp-localstack/db/customer/jdbc-url set
+==&gt; IAM
+  ✔ api task role exists
+  ✔ notification task role exists
+==&gt; ECS / ECR / ALB
+  ✔ ECS cluster ACTIVE
+  ✔ ECR repo amigoscode/amigoscode-api
+  ✔ ALB default route returns 404
+     ECS running tasks: api=0 notification=0
+==&gt; Apps (optional: started by run-apps-local.sh)
+  ✔ app on :18080 is UP
+  ✔ app on :18081 is UP
+
+  ✔ all checks passed</code></pre></figure>
+  <p>23 checks, all green, and the honest <code>ECS running tasks: api=0</code> line.</p>
+</div>
+
+<h2 id="test-infra">Testing infrastructure: the same pyramid, one layer down</h2>
+<p>Back in <a href="03-testing-strategy.html">Chapter 3</a> we drew the testing pyramid: lots of fast, isolated tests at the bottom, fewer slow, realistic ones at the top. Infrastructure gets exactly the same treatment. Here's the mapping, so it doesn't feel like a new subject:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>App world (this course)</th><th>Infra world (this chapter)</th><th>Speed</th></tr></thead>
+<tbody>
+<tr><td>Static</td><td>compiler, ArchUnit</td><td><code>terraform fmt -check</code>, <code>terraform validate</code></td><td>milliseconds</td></tr>
+<tr><td>Unit</td><td>JUnit + Mockito</td><td><code>terraform test</code> with <code>mock_provider</code>, <code>command = plan</code></td><td>about a second, offline</td></tr>
+<tr><td>Integration</td><td>Testcontainers (real Postgres)</td><td><code>terraform test</code> with <code>command = apply</code> against LocalStack</td><td>minutes</td></tr>
+<tr><td>E2E / smoke</td><td>Playwright, <code>*IT</code> journeys</td><td><code>smoke.sh</code> + real apps on the infra</td><td>minutes</td></tr>
+</tbody></table></div>
+
+<div class="bars">
+  <div class="row"><span>fmt + validate</span><div class="track"><div class="fill" style="width:95%">instant · every save</div></div></div>
+  <div class="row"><span>Unit (mocked)</span><div class="track"><div class="fill" style="width:80%">12 runs · offline · CI</div></div></div>
+  <div class="row"><span>Integration</span><div class="track"><div class="fill acc" style="width:40%">~3 min · LocalStack</div></div></div>
+  <div class="row"><span>Smoke + apps</span><div class="track"><div class="fill acc" style="width:22%">whole stack · before you trust it</div></div></div>
+</div>
+
+<h3>Unit tests with a mocked provider</h3>
+<p><code>terraform test</code> runs <code>*.tftest.hcl</code> files. Each <code>run</code> block does a <code>plan</code> or an <code>apply</code> and checks <code>assert</code> conditions. <code>mock_provider "aws" {}</code> is Mockito for providers: resources get fake computed values, data sources return what you tell them, and nothing leaves your laptop. With <code>command = plan</code> you're asserting on what you <em>declared</em>, which is exactly where security regressions creep in ("I'll just make it public for a minute to debug…").</p>
+<figure class="code"><figcaption>infra/terraform/modules/rds/tests/unit.tftest.hcl (excerpt)</figcaption>
+<pre><code class="language-hcl">mock_provider "aws" {}
+
+variables {
+  name               = "unit"
+  engine_version     = "18"
+  subnet_ids         = ["subnet-a", "subnet-b"]
+  security_group_ids = ["sg-db"]
+}
+
+run "database_is_private_and_encrypted" {
+  command = plan
+
+  assert {
+    condition     = aws_db_instance.this.publicly_accessible == false
+    error_message = "The database must not be publicly accessible."
+  }
+
+  assert {
+    condition     = aws_db_instance.this.storage_encrypted == true
+    error_message = "Storage must be encrypted at rest."
+  }
+
+  assert {
+    condition     = aws_db_instance.this.manage_master_user_password == true
+    error_message = "The master password must be managed by RDS in Secrets Manager."
+  }
+
+  assert {
+    condition     = aws_db_instance.this.password == null
+    error_message = "No plain-text master password may be set in Terraform."
+  }
+  # ... "only the DB security group may be attached" trimmed ...
+}
+
+run "parameter_group_matches_major_version" {
+  command = plan
+
+  assert {
+    condition     = aws_db_parameter_group.this.family == "postgres18"
+    error_message = "Parameter group family must follow engine_version."
+  }
+}
+
+run "needs_two_subnets" {
+  command = plan
+
+  variables {
+    subnet_ids = ["subnet-a"]
+  }
+
+  expect_failures = [var.subnet_ids]
+</code></pre></figure>
+<p>That last run is a test that passes only when Terraform <em>rejects</em> the input. <code>expect_failures</code> tests your validation rules, the way <code>assertThatThrownBy</code> tests a guard clause.</p>
+
+<p>The network test has a subtlety you'll hit the moment you assert on a reference. In a plan, computed IDs are <em>unknown</em>, so "the DB rule references the app SG's id" can't be evaluated. The fix is to pin those IDs:</p>
+<figure class="code"><figcaption>infra/terraform/modules/network/tests/unit.tftest.hcl (excerpt)</figcaption>
+<pre><code class="language-hcl">mock_provider "aws" {
+  mock_data "aws_availability_zones" {
+    defaults = {
+      names = ["eu-west-1a", "eu-west-1b", "eu-west-1c"]
+    }
+  }
+}
+
+# Give the security groups predictable IDs so we can assert on references.
+override_resource {
+  target          = aws_security_group.app
+  override_during = plan # default is apply: in a plan the id would be "unknown"
+  values          = { id = "sg-app" }
+}
+
+run "database_only_reachable_from_app_tier" {
+  command = plan
+
+  assert {
+    condition     = aws_vpc_security_group_ingress_rule.db_from_app.referenced_security_group_id == "sg-app"
+    error_message = "DB ingress must reference the app security group."
+  }
+
+  assert {
+    condition     = aws_vpc_security_group_ingress_rule.db_from_app.cidr_ipv4 == null
+    error_message = "DB ingress must not be opened to a CIDR range."
+  }
+  # ... exactly port 5432 trimmed ...
+}
+
+run "no_nat_gateway_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_nat_gateway.this) == 0
+    error_message = "NAT gateway costs money and must be opt-in."
+  }
+</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: <code>override_during</code> goes on the override block</p>
+  <p>Putting <code>override_during = plan</code> on the <code>mock_provider</code> doesn't affect file-level <code>override_resource</code> blocks. It has to sit on each override itself. Terraform's error message tells you so, which is nice. It's also why <code>required_version</code> is <code>&gt;= 1.11</code>: mocks with <code>override_during</code> need it.</p>
+</div>
+
+<h3>The IAM test: a real provider, no account</h3>
+<p>Here's a neat trick. <code>aws_iam_policy_document</code> is computed locally by the provider, so the IAM test uses the <strong>real</strong> AWS provider with fake keys in plan mode and asserts on the actual rendered JSON:</p>
+<figure class="code"><figcaption>infra/terraform/modules/iam/tests/unit.tftest.hcl (excerpt)</figcaption>
+<pre><code class="language-hcl">run "api_policy_is_least_privilege" {
+  command = plan
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(output.api_policy_json).Statement : [
+        for a in flatten([s.Action]) : !strcontains(a, "*")
+      ]
+    ]))
+    error_message = "No wildcard actions allowed."
+  }
+
+  assert {
+    condition = contains(
+      flatten([for s in jsondecode(output.api_policy_json).Statement : flatten([s.Resource])]),
+      "arn:aws:s3:::unit-bucket/profile-images/*"
+    )
+    error_message = "S3 access must be limited to the profile-images/ prefix."
+  }
+
+  assert {
+    condition = !contains(
+      flatten([for s in jsondecode(output.api_policy_json).Statement : flatten([s.Resource])]),
+      "arn:aws:secretsmanager:eu-west-1:000000000000:secret:db-notification"
+    )
+    error_message = "The api must not be able to read the notification-service DB secret."
+  }
+</code></pre></figure>
+<p>Contrast with the S3 test, which mocks the provider and has the mock return <code>json = "{}"</code> for the policy document: that test checks the four public-access-block flags, versioning, AES256 and the <code>force_destroy</code> default, not the policy. Pick the real thing when it's free and local; mock when it isn't. Same judgment call as Testcontainers vs Mockito.</p>
+
+<div class="callout vim"><p class="t">In nvim: run the infra tests</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>rds/tests/unit</code> to open the test; terraform-ls recognises <code>.tftest.hcl</code> files, so you get completion inside <code>run</code> and <code>assert</code> blocks</li>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> for a floating terminal, then <code>terraform -chdir=infra/terraform/modules/rds test -filter=tests/unit.tftest.hcl</code></li>
+  <li>Break it on purpose: in <code>modules/rds/main.tf</code>, <kbd>*</kbd> on <code>publicly_accessible</code>, then <code>ciw</code> on <code>false</code> to make it <code>true</code>, rerun, read the failure, <kbd>u</kbd> to undo</li>
+  <li><kbd>]</kbd><kbd>d</kbd> / <kbd>[</kbd><kbd>d</kbd> walk through terraform-ls and tflint diagnostics; <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> lists them all</li>
+</ul></div>
+
+<h3>The integration test: really create network + RDS</h3>
+<p>Unit tests check what you declared. They can't tell you whether LocalStack (or AWS) actually accepts it and returns what you expect. The integration test applies two modules for real and asserts on what came back:</p>
+<figure class="code"><figcaption>infra/terraform/modules/rds/tests/integration.tftest.hcl (provider block trimmed)</figcaption>
+<pre><code class="language-hcl"># run 1: create a network with the sibling module (a "setup" step)
+run "network" {
+  command = apply
+
+  module {
+    source = "../network"
+  }
+
+  variables {
+    name     = "tftest"
+    vpc_cidr = "10.99.0.0/16"
+  }
+}
+
+# run 2: the module under test, wired to run 1's outputs
+run "rds_comes_up" {
+  command = apply
+
+  variables {
+    name                = "tftest"
+    engine_version      = "18"
+    subnet_ids          = run.network.private_subnet_ids
+    security_group_ids  = [run.network.db_security_group_id]
+    require_ssl         = false
+    skip_final_snapshot = true
+  }
+
+  assert {
+    condition     = startswith(output.engine_version_actual, "18")
+    error_message = "Expected PostgreSQL 18, got ${output.engine_version_actual}."
+  }
+
+  assert {
+    condition     = can(regex("^arn:aws:secretsmanager:", output.master_user_secret_arn))
+    error_message = "RDS should have created a Secrets Manager secret for the master password."
+  }
+
+  assert {
+    condition     = output.port &gt; 0
+    error_message = "The instance must report a port."
+  }
+</code></pre></figure>
+<p>A <code>run</code> with a <code>module {}</code> block acts as a fixture, and <code>run.network.private_subnet_ids</code> feeds its outputs to the module under test. When the file finishes, <code>terraform test</code> destroys everything it created, in reverse order. It's <code>@BeforeEach</code> and <code>@AfterEach</code> with a cloud attached.</p>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: static checks, unit tests, integration test</p>
+  <p><code>infra/scripts/test.sh</code> needs no LocalStack and no AWS account, so it belongs in CI on every pull request. Real output:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ infra/scripts/test.sh
+==&gt; terraform fmt -check
+  ✔ formatting
+==&gt; terraform validate envs/localstack
+Success! The configuration is valid.
+==&gt; terraform validate envs/aws
+Success! The configuration is valid.
+==&gt; terraform test modules/network (unit, mocked)
+Success! 5 passed, 0 failed.
+==&gt; terraform test modules/rds (unit, mocked)
+Success! 4 passed, 0 failed.
+==&gt; terraform test modules/s3 (unit, mocked)
+Success! 2 passed, 0 failed.
+==&gt; terraform test modules/iam (unit, mocked)
+Success! 1 passed, 0 failed.
+  ✔ all Terraform checks passed</code></pre></figure>
+  <p>Twelve unit runs. Note that <code>envs/aws</code> validates without credentials (<code>init -backend=false</code>), so a typo in the prod overlay fails CI, not a release night. The integration test needs LocalStack running (<code>SKIP_APPLY=1 infra/scripts/up.sh</code> is enough) and takes about three minutes, mostly RDS create and delete:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ cd infra/terraform/modules/rds &amp;&amp; terraform test -filter=tests/integration.tftest.hcl
+tests/integration.tftest.hcl... in progress
+  run "network"... pass
+  run "rds_comes_up"... pass
+tests/integration.tftest.hcl... tearing down
+tests/integration.tftest.hcl... pass
+
+Success! 2 passed, 0 failed.</code></pre></figure>
+</div>
+
+<div class="callout human">
+  <p class="t">Why you want all four layers</p>
+  <p>Look at where each real bug in this chapter was caught. The <code>count</code> error: <code>plan</code>. The port 5432 problem and the missing locale: the first apply against a real Postgres. The PUBLIC CONNECT hole: a manual check against the live database, now a candidate for the smoke test. The destroy failure (next section): only after the apps had written data. None of them would have been caught by the unit tests alone. The unit tests' job is different: making sure nobody ever quietly makes the database public again.</p>
+</div>
+
+<p><strong>Next steps you can add</strong> to the static layer: <code>tflint</code> (already installed by the LazyVim extra; catches provider-specific mistakes like invalid instance types), and a security scanner such as <code>checkov</code> or <code>trivy config</code> that flags things like an unencrypted bucket or an SG open to the world, across hundreds of built-in rules. They overlap with our hand-written asserts on purpose: scanners know general best practice, our tests know <em>our</em> rules (e.g. "the api may not read the notification secret").</p>
+
+<h2 id="drift">Drift, destroy, and the bugs that teach the most</h2>
+<p>Run <code>terraform plan</code> a second time right after a clean apply. On real AWS you'd expect "No changes". On LocalStack you get <code>8 to change</code>:</p>
+<figure class="code"><figcaption>Second plan on LocalStack (condensed)</figcaption>
+<pre><code class="language-bash">~ referenced_security_group_id = "000000000000/sg-b588ec6bad6e8646a" -&gt; "sg-b588ec6bad6e8646a"   (x6 SG rules)
+~ port                         = 4566 -&gt; 80                                                        (ALB listener)
+~ max_allocated_storage        = 0 -&gt; 100                                                          (RDS)</code></pre></figure>
+<p>These are emulator artefacts. LocalStack returns account-prefixed SG references, reports the listener on its edge port, and doesn't store storage autoscaling. You could make the diff disappear with <code>lifecycle { ignore_changes = [referenced_security_group_id] }</code>. Please don't.</p>
+<div class="callout warn">
+  <p class="t">Don't hide emulator quirks with <code>ignore_changes</code></p>
+  <p><code>ignore_changes</code> doesn't know it's running on LocalStack. Add it, and on real AWS a genuine change to which group may reach your database would be silently ignored too. You'd be weakening production to make a laptop quieter. Instead: know the quirk list, document it (the README does), and keep the code honest for the real target. The general lesson: <strong>passing on an emulator is necessary, not sufficient</strong>.</p>
+</div>
+
+<div class="callout warn">
+  <p class="t">Gotcha: <code>destroy</code> failed once the apps had written data</p>
+  <p>The first <code>down.sh</code> after running the apps died with:</p>
+  <p><code>could not delete role customer_svc: pq: role "customer_svc" cannot be dropped because some objects depend on it (2BP01)</code></p>
+  <p>Flyway, running as <code>customer_svc</code>, had created tables in <code>customer</code>, so the role owned objects. On destroy the postgresql provider runs <code>REASSIGN OWNED</code>/<code>DROP OWNED</code> only in the database it's connected to (<code>postgres</code>), and the role is destroyed <em>before</em> the RDS instance because it depends on it. The fix is the <code>skip_drop_role</code> line you saw earlier: for a role in the initial database, Terraform simply forgets the role on destroy, and the role dies with the instance a moment later. <code>notification_svc</code> doesn't need it: its database is dropped before the role.</p>
+  <p>Lesson: <strong>test <code>destroy</code> too, and test it after the app has written data</strong>. An empty database destroys fine and proves nothing.</p>
+</div>
+
+<div class="callout warn">
+  <p class="t">My own bug: <code>down.sh</code> deleted the state after a failed destroy</p>
+  <p>The first version of <code>down.sh</code> ran <code>terraform destroy || true</code> and then <code>rm terraform.tfstate</code>. When destroy hit the error above, the <code>|| true</code> swallowed it, and the script deleted the only record of what still existed. Instant orphans. On LocalStack that's harmless (restart and it's all gone). On real AWS that's a bill. The fixed script lets destroy fail loudly and only deletes state after the LocalStack container, and with <code>PERSISTENCE=0</code> every resource, is gone:</p>
+</div>
+<figure class="code"><figcaption>infra/scripts/down.sh (excerpt)</figcaption>
+<pre><code class="language-bash">if curl -sf "$AWS_ENDPOINT_URL/_localstack/health" &gt;/dev/null; then
+  log "terraform destroy"
+  # Do NOT swallow a failure here: if destroy fails, the state file is the only
+  # record of what still exists. Fix the error and run down.sh again.
+  terraform -chdir="$TF_DIR" destroy -input=false -auto-approve
+else
+  log "LocalStack is not running - nothing to destroy"
+fi
+
+if [[ "${KEEP_CONTAINERS:-0}" != "1" ]]; then
+  log "Stopping containers"
+  docker compose -f "$COMPOSE_FILE" down
+  # LocalStack runs with PERSISTENCE=0: once the container is gone, every
+  # resource is gone, and a leftover state file would describe a world that
+  # no longer exists. Only now is it safe to delete it.
+  rm -f "$TF_DIR"/terraform.tfstate "$TF_DIR"/terraform.tfstate.backup
+fi</code></pre></figure>
+<p>The flip side is gotcha number eight from the notes: restart LocalStack without running <code>down.sh</code> and your state file lists 85 resources that no longer exist. That's state-as-belief in action. <code>terraform plan -refresh-only</code> will show you the gap; with an emulator, the simplest honest fix is to destroy the state along with the world, which is exactly what the script does.</p>
+
+<div class="quiz" data-answer="b">
+  <p class="q">A second plan on LocalStack wants to change six SG rules from <code>"000000000000/sg-…"</code> to <code>"sg-…"</code>. What's the right move?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Add <code>ignore_changes = [referenced_security_group_id]</code> so plans are clean.</button>
+    <button data-k="b" type="button">Recognise it as an emulator artefact, document it, and leave the code as it should be for real AWS.</button>
+    <button data-k="c" type="button">Switch the rules from <code>for_each</code> to <code>count</code>.</button>
+  </div>
+  <p class="explain"><code>ignore_changes</code> would also ignore real changes on AWS, on the rule that guards your database. Emulator quirks get documented, not papered over. The code's job is to be correct for the real target.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim: review infra changes like code</p><ul>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>g</kbd> opens lazygit; the <code>infra/</code> changes show up file by file, and <kbd>Enter</kbd> on one shows its diff</li>
+  <li>Back in a <code>.tf</code> buffer, <kbd>]</kbd><kbd>h</kbd> / <kbd>[</kbd><kbd>h</kbd> jump between changed hunks and <kbd>Space</kbd><kbd>g</kbd><kbd>h</kbd><kbd>p</kbd> previews one, handy for pairing each hunk with the line in your plan that it causes</li>
+  <li><kbd>Space</kbd><kbd>g</kbd><kbd>b</kbd> on a line like <code>skip_drop_role</code> shows who added it and in which commit (once it's committed): exactly the history click-ops never gives you</li>
+  <li>Make sure <code>.terraform.lock.hcl</code> is in the diff and <code>terraform.tfstate</code> and <code>*.tfplan</code> files are not (<code>infra/.gitignore</code> ignores both, and also keeps lock files out of the reusable modules)</li>
+</ul></div>
+
+<div class="checkpoint">
+  <p class="t">Checkpoint: tear it all down</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">$ infra/scripts/run-apps-local.sh stop
+$ infra/scripts/down.sh
+==&gt; terraform destroy
+Destroy complete! Resources: 85 destroyed.
+==&gt; Stopping containers
+ Container fsp-kafka Removed
+ Container fsp-localstack Removed
+ Network fsp-localstack_default Removed</code></pre></figure>
+  <p>85 created, 85 destroyed, after the apps had written data. That's the full lifecycle, proven: <code>up.sh</code> → <code>run-apps-local.sh</code> → <code>smoke.sh</code> → <code>down.sh</code>.</p>
+</div>
+
+<h2 id="real-aws">Real AWS: what changes, and what it costs</h2>
+<p><code>envs/aws</code> exists and validates, but this course never applies it (it creates billable resources). If you do, here's what's different from the lab:</p>
+<ul>
+  <li><strong>Credentials:</strong> no <code>test</code>/<code>test</code>. SSO or <code>AWS_PROFILE</code> on your machine, an OIDC-assumed role in CI. Keys never go in <code>.tf</code> files.</li>
+  <li><strong>State:</strong> uncomment the S3 backend in <code>envs/aws/versions.tf</code>. <code>use_lockfile = true</code> gives native S3 locking (Terraform 1.10+, no DynamoDB table needed). Versioned, encrypted, tightly restricted bucket, because the state contains secrets.</li>
+  <li><strong>The postgresql provider must reach a private DB:</strong> run Terraform inside the VPC or through an SSM port-forward with <code>postgres_host_override = "localhost"</code>. <code>sslmode = "require"</code> and <code>rds.force_ssl = 1</code> are already set for AWS.</li>
+  <li><strong>Private subnets need egress:</strong> Fargate tasks there must reach ECR, Secrets Manager and CloudWatch, via the NAT gateway (<code>enable_nat_gateway = true</code>) or VPC interface endpoints (plus a free S3 gateway endpoint). That's left as an exercise in <code>envs/aws/main.tf</code>.</li>
+  <li><strong>HTTPS:</strong> an ACM certificate, a 443 listener, 80 → 443 redirect, a Route 53 alias. And the frontend moves to a private bucket behind CloudFront with Origin Access Control.</li>
+  <li><strong>Globally unique bucket names:</strong> add the account ID or a random suffix.</li>
+  <li><strong>IAM is enforced:</strong> our least-privilege policies finally do their job, so test early.</li>
+  <li><strong><code>lab_mode = false</code>:</strong> deletion protection, a final snapshot, 7-day secret recovery. <code>terraform destroy</code> will (correctly) refuse to delete the database until you turn protection off. That's a feature.</li>
+  <li><strong>MSK</strong> takes 20–40 minutes to create, and the apps currently use PLAINTEXT. For production use TLS plus SASL/IAM, which is an app config change (<code>aws-msk-iam-auth</code> on the classpath).</li>
+  <li><strong>App config:</strong> the notification service's CORS list only has localhost origins; behind one domain you need no CORS, otherwise set <code>APP_CORS_ALLOWED_ORIGINS_0=https://…</code>. The backend's S3 client uses the default credential chain, so the ECS task role just works.</li>
+</ul>
+
+<p>Rough monthly cost for this stack in eu-west-1, on-demand. Treat it as an order of magnitude and check current pricing:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Item</th><th>Config</th><th>≈ USD / month</th></tr></thead>
+<tbody>
+<tr><td>RDS PostgreSQL</td><td>db.t4g.micro, 20 GB gp3, single-AZ / Multi-AZ</td><td>~15 / ~30</td></tr>
+<tr><td>MSK provisioned</td><td>2 × kafka.t3.small + 2 × 20 GB</td><td>~75–80</td></tr>
+<tr><td>ALB</td><td>1 ALB, low traffic</td><td>~20</td></tr>
+<tr><td>ECS Fargate (ARM)</td><td>2 tasks × 0.5 vCPU / 1 GB, 24×7</td><td>~30</td></tr>
+<tr><td>NAT gateway</td><td>1, light traffic (+$0.045/GB)</td><td>~35</td></tr>
+<tr><td>Secrets Manager</td><td>3–4 secrets</td><td>~1.5</td></tr>
+<tr><td>S3, SSM standard, ECR, CloudWatch</td><td>low volume</td><td>a few</td></tr>
+<tr><td><strong>Total</strong></td><td></td><td><strong>≈ 200–250</strong></td></tr>
+</tbody></table></div>
+<p>MSK is the biggest line. MSK Serverless or a self-hosted Kafka changes the total a lot, and VPC endpoints instead of NAT cost about $7–8 per endpoint per AZ per month, which isn't automatically cheaper. On LocalStack: $0 per resource and seconds to create.</p>
+
+<h2 id="patterns">The design patterns in this chapter</h2>
+<ul>
+  <li><strong>Module composition.</strong> Small single-purpose modules with typed inputs and outputs, wired by a <code>stack</code>. Like building a service from small collaborators instead of one god class. Each module is testable on its own, with mocks.</li>
+  <li><strong>Environment overlays.</strong> Thin root modules that hold only provider config and the knobs that differ (<code>lab_mode</code>, <code>enable_msk</code>, <code>db_locale</code>…). Same code for LocalStack and AWS, and differences you can review.</li>
+  <li><strong>Dependency injection for providers.</strong> Reusable modules declare the providers they need; root modules configure them. That's why one <code>rds</code> module runs against LocalStack, AWS and a mock.</li>
+  <li><strong>Least privilege, in depth.</strong> Security group chain, exact-ARN IAM policies, per-service database roles with PUBLIC CONNECT revoked. Each layer tested.</li>
+  <li><strong>Secrets out of code, and out of state where possible.</strong> RDS manages the master password; ECS injects secrets at start; config lives in SSM. And honesty about what's still in state, so you protect it.</li>
+  <li><strong>Immutable infrastructure.</strong> Replace, don't patch: new image tag, new task definition revision, rolling deploy with a circuit breaker. <code>create_before_destroy</code> is the same idea at resource level.</li>
+  <li><strong>Safe defaults, explicit conveniences.</strong> <code>force_destroy = false</code>, no NAT, deletion protection on, unless a variable says otherwise, and a test guards each default.</li>
+</ul>
+<p><a href="19-design-patterns.html">Chapter 19</a> puts these next to every other pattern in the codebase.</p>
+
+<h2 id="missions">Missions</h2>
+<p>(The tutorial site has Vim keys too: <kbd>]</kbd><kbd>]</kbd> / <kbd>[</kbd><kbd>[</kbd> jump between sections if you want to go back to the code while you work.)</p>
+
+<div class="mission">
+  <p class="t">Mission 1: a CloudWatch alarm on RDS CPU, test first</p>
+  <p>Add an <code>aws_cloudwatch_metric_alarm</code> to <code>modules/rds</code> that fires when average <code>CPUUtilization</code> stays above a threshold (default 80%) for two 5-minute periods. Make the threshold a validated variable (1–100) and accept an optional list of alarm actions (SNS topic ARNs). Write the unit test <em>first</em>, watch it fail, then make it pass. Bonus: apply it to LocalStack.</p>
+  <details><summary>Hint</summary>
+  <p>The alarm's dimension is <code>DBInstanceIdentifier = aws_db_instance.this.identifier</code>. The identifier is built from <code>var.name</code>, so it's known at plan time even with a mocked provider: you can assert it equals <code>"unit-postgres"</code>. For the validation, add a run with <code>expect_failures = [var.cpu_alarm_threshold]</code>. To apply on LocalStack you'll need to add <code>cloudwatch = var.localstack_endpoint</code> to the provider's <code>endpoints</code> block, since only <code>logs</code> is there today.</p>
+  </details>
+  <details><summary>Solution</summary>
+<pre><code class="language-hcl"># modules/rds/variables.tf
+variable "cpu_alarm_threshold" {
+  description = "Average CPU % that triggers the alarm."
+  type        = number
+  default     = 80
+
+  validation {
+    condition     = var.cpu_alarm_threshold &gt; 0 &amp;&amp; var.cpu_alarm_threshold &lt;= 100
+    error_message = "cpu_alarm_threshold must be between 1 and 100."
+  }
+}
+
+variable "alarm_actions" {
+  description = "SNS topic ARNs to notify (empty = alarm only shows in the console)."
+  type        = list(string)
+  default     = []
+}
+
+# modules/rds/main.tf
+resource "aws_cloudwatch_metric_alarm" "cpu" {
+  alarm_name          = "${var.name}-postgres-cpu-high"
+  alarm_description   = "RDS CPU above ${var.cpu_alarm_threshold}% for 10 minutes"
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUUtilization"
+  statistic           = "Average"
+  period              = 300
+  evaluation_periods  = 2
+  threshold           = var.cpu_alarm_threshold
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.this.identifier
+  }
+
+  alarm_actions = var.alarm_actions
+  ok_actions    = var.alarm_actions
+  tags          = var.tags
+}
+
+# modules/rds/tests/unit.tftest.hcl (add)
+run "cpu_alarm_watches_this_instance" {
+  command = plan
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.cpu.dimensions["DBInstanceIdentifier"] == "unit-postgres"
+    error_message = "The alarm must watch this module's instance."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.cpu.metric_name == "CPUUtilization" &amp;&amp;
+      aws_cloudwatch_metric_alarm.cpu.threshold == 80 &amp;&amp;
+      aws_cloudwatch_metric_alarm.cpu.evaluation_periods == 2
+    )
+    error_message = "Expected CPUUtilization &gt; 80% for 2 periods by default."
+  }
+}
+
+run "rejects_silly_threshold" {
+  command = plan
+
+  variables {
+    cpu_alarm_threshold = 150
+  }
+
+  expect_failures = [var.cpu_alarm_threshold]
+</code></pre>
+  <p>This is a suggested solution, not code in the repo. Run <code>terraform test -filter=tests/unit.tftest.hcl</code> in <code>modules/rds</code>: you should now see 6 passed instead of 4. On LocalStack the alarm is created but nothing generates real CPU metrics, so it will sit in <code>INSUFFICIENT_DATA</code> or <code>OK</code>. That's fine: the test proves the wiring, and real AWS proves the behaviour.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: make the ECS services actually run, and prove secret injection</p>
+  <p>On a machine with room in its Docker disk, get the two Fargate services running on LocalStack and prove that ECS injected <code>SPRING_DATASOURCE_PASSWORD</code> and <code>JWT_SECRET</code> from Secrets Manager. Nobody has verified this part yet; you'd be the first. Then add the proof to <code>smoke.sh</code>.</p>
+  <details><summary>Hint</summary>
+  <p>Order matters: free disk (<code>docker system df</code>, then prune what you don't need), push both images to ECR with Jib <em>before</em> the services try to start (the empty-ECR attempt failed with a 404), then make sure <code>ecs_desired_count</code> is 1 and apply. Watch with <code>aws ecs describe-services --cluster fsp-localstack-cluster --services api --query 'services[0].[runningCount,events[0].message]'</code> and <code>aws logs tail /ecs/fsp-localstack/api --follow</code>.</p>
+  <p>Expect one real snag: the tfvars point the apps at <code>localhost:19092</code> for Kafka. Inside a task container, <code>localhost</code> is the container itself. The compose Kafka also advertises <code>fsp-kafka:9092</code> for containers on its network, so you'll need the task containers to join that Docker network (look up LocalStack's configuration for the network it starts sibling containers on) and a <code>kafka_bootstrap_servers</code> that works from there. Check how <code>localhost.localstack.cloud</code> resolves inside the task too, since that's the RDS host.</p>
+  </details>
+  <details><summary>Solution</summary>
+  <p>A sketch, since this wasn't run on the course machine:</p>
+<pre><code class="language-bash"># 1. images into LocalStack ECR (repeat for notification-service)
+(cd backend &amp;&amp; mvn -DskipTests package jib:build \
+  -Djib.to.image=000000000000.dkr.ecr.eu-west-1.localhost.localstack.cloud:4566/amigoscode/amigoscode-api \
+  -Djib.allowInsecureRegistries=true)
+
+# 2. run the services (desired count back to the default of 1)
+terraform -chdir=infra/terraform/envs/localstack apply -var ecs_desired_count=1
+
+# 3. the task definition references the secrets (this part is checkable today)
+aws ecs describe-task-definition --task-definition fsp-localstack-api \
+  --query 'taskDefinition.containerDefinitions[0].secrets'
+
+# 4. the app proves injection: if Flyway migrated and /actuator/health is UP,
+#    SPRING_DATASOURCE_PASSWORD was right (there is no other way it got the password)
+aws logs tail /ecs/fsp-localstack/api --since 10m | grep -E "Successfully applied|Started Main"
+
+# 5. smoke.sh addition
+check "ECS api has a running task" test "$(aws ecs describe-services --cluster "$NAME-cluster" \
+  --services api --query 'services[0].runningCount' --output text)" -ge 1</code></pre>
+  <p>Step 4 is the elegant part: you don't need to dump env vars (please don't log secrets) to prove injection. The app can only connect to RDS with the right password, and that password only exists in Secrets Manager. A successful migration in the task's own log <em>is</em> the proof. For JWT, log in through the ALB and read <code>/api/v1/notifications</code> with the token: the notification service can only verify it if both tasks got the same <code>JWT_SECRET</code>.</p>
+  <p>Stretch goal, real AWS only, and mind your wallet: flip <code>enable_msk = true</code> (it already is in <code>envs/aws</code>), read the plan, and check the cost table above before you type <code>yes</code>. MSK alone is ~$75–80 a month and 20–40 minutes to create. Destroy the same day.</p>
+  </details>
+</div>
+
+<p>That's the whole system, from VPC to Kafka consumer, described in code, tested at four levels, and destroyable with one command. Next up in <a href="16-observability.html">Chapter 16</a>: now that it runs somewhere, we want to <em>see</em> it run, with metrics, logs and traces in Grafana.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

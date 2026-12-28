@@ -16,13 +16,74 @@ aws:
     buckets:
       customer: fs-amigoscode-customer-test
 
+# HMAC-SHA secret used to sign JWTs. The notification-service validates tokens
+# with the SAME secret, so override both via the JWT_SECRET env var in real deployments.
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+
+app:
+  kafka:
+    topic:
+      customer-events: customer.events
+  outbox:
+    relay:
+      enabled: true          # set false to stop the scheduled relay/cleanup (e.g. in tests)
+      initial-backoff: 500ms # a failed row is retried after ~0.5s, then 1s, 2s, 4s ...
+      max-backoff: 60s       # ... capped here. No max-attempts: rows are retried until Kafka takes them
+    poll-interval: 500ms     # fixed delay between relay runs
+    batch-size: 100
+    send-timeout: 10s
+    retention: 7d            # published rows older than this are purged
+    cleanup-cron: "0 0 3 * * *"
+
 management:
   endpoints:
     web:
       exposure:
         include: "health,info"
+  # ---- Observability (Chapter 16) -------------------------------------------------
+  # Everything is exported via OTLP to an OpenTelemetry Collector (grafana/otel-lgtm).
+  # Export is OFF unless OBSERVABILITY_ENABLED=true, so tests and a plain
+  # `mvn spring-boot:run` never try to reach a collector that isn't there.
+  opentelemetry:
+    otlp:
+      # base URL; Boot appends /v1/traces and /v1/logs for the HTTP transport
+      endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}
+    resource-attributes:
+      service.namespace: full-stack-professional
+      deployment.environment.name: ${DEPLOYMENT_ENVIRONMENT:local}
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:1.0}   # 100% is fine on a laptop, not in prod
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  logging:
+    export:
+      otlp:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+  otlp:
+    metrics:
+      export:
+        enabled: ${OBSERVABILITY_ENABLED:false}
+        url: ${OTEL_EXPORTER_OTLP_ENDPOINT:http://localhost:4318}/v1/metrics
+        step: 10s                  # push every 10s (default 1m) -> snappier dashboards
+        base-time-unit: seconds    # Prometheus convention: *_seconds, not *_milliseconds
+  metrics:
+    distribution:
+      # publish histogram buckets so PromQL histogram_quantile() can compute p95/p99
+      percentiles-histogram:
+        http.server.requests: true
+  observations:
+    enable:
+      # the outbox relay runs every 500ms: one trace per run would drown Tempo in noise
+      tasks.scheduled: false
+      # ~10 tiny spans per request for the security filter chain; off keeps waterfalls readable
+      spring.security: false
 
 spring:
+  application:
+    name: amigoscode-api   # becomes the OpenTelemetry service.name (Loki/Tempo/Prometheus label)
   datasource:
     url: jdbc:postgresql://localhost:5332/customer
     username: amigoscode
@@ -32,9 +93,28 @@ spring:
       ddl-auto: validate
     properties:
       hibernate:
-        dialect: org.hibernate.dialect.PostgreSQLDialect
         format_sql: true
-    show-sql: true
+    show-sql: false
+    open-in-view: false
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    template:
+      # Micrometer observation around every send: a PRODUCER span + traceparent header on the record
+      observation-enabled: true
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # The outbox already stores the CustomerEvent as JSON text, so the relay sends
+      # that String as-is: exactly the JSON in the DB, no __TypeId__ headers.
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        # only relevant if someone switches to JacksonJsonSerializer: keep the
+        # contract "plain JSON, no type headers"
+        spring.json.add.type.headers: false
+        # fail fast instead of blocking the relay thread for 60s if Kafka is down
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
   main:
     web-application-type: servlet
   servlet:

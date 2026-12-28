@@ -1,0 +1,20 @@
+# kind cluster for the course: 1 control-plane + 2 workers (three Docker containers).
+#   kind create cluster --name fsp --config k8s/kind-config.yaml
+# (scripts/up.sh does this for you, with a separate kubeconfig if KUBECONFIG is set)
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # pinned node image = Kubernetes v1.37.0 (the default of kind v0.33)
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    # localhost:8800 on the laptop -> NodePort 30080 -> the Envoy Gateway proxy.
+    # 8800 instead of 80: no root needed and 80 is often taken.
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8800
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

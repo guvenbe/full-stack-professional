@@ -1,81 +1,36 @@
 import axios from 'axios';
 
-const getAuthConfig = () => ({
+const API_BASE_URL = () => import.meta.env.VITE_API_BASE_URL;
+
+export const getAuthConfig = () => ({
     headers: {
         Authorization: `Bearer ${localStorage.getItem("access_token")}`
     }
 })
 
-export const getCustomers = async () => {
-    try {
-        return await axios.get(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers`,
-            getAuthConfig()
-        )
-    } catch (e) {
-        throw e;
-    }
-}
+export const getCustomers = () =>
+    axios.get(`${API_BASE_URL()}/api/v1/customers`, getAuthConfig())
 
-export const saveCustomer = async (customer) => {
-    try {
-        return await axios.post(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers`,
-            customer
-        )
-    } catch (e) {
-        throw e;
-    }
-}
+export const saveCustomer = (customer) =>
+    axios.post(`${API_BASE_URL()}/api/v1/customers`, customer)
 
-export const updateCustomer = async (id, update) => {
-    try {
-        return await axios.put(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers/${id}`,
-            update,
-            getAuthConfig()
-        )
-    } catch (e) {
-        throw e;
-    }
-}
+export const updateCustomer = (id, update) =>
+    axios.put(`${API_BASE_URL()}/api/v1/customers/${id}`, update, getAuthConfig())
 
-export const deleteCustomer = async (id) => {
-    try {
-        return await axios.delete(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers/${id}`,
-            getAuthConfig()
-        )
-    } catch (e) {
-        throw e;
-    }
-}
+export const deleteCustomer = (id) =>
+    axios.delete(`${API_BASE_URL()}/api/v1/customers/${id}`, getAuthConfig())
 
-export const login = async (usernameAndPassword) => {
-    try {
-        return await axios.post(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/auth/login`,
-            usernameAndPassword
-        )
-    } catch (e) {
-        throw e;
-    }
-}
+export const login = (usernameAndPassword) =>
+    axios.post(`${API_BASE_URL()}/api/v1/auth/login`, usernameAndPassword)
 
-export const uploadCustomerProfilePicture = async (id, formData) => {
-    try {
-        return axios.post(
-            `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers/${id}/profile-image`,
-            formData,
-            {
-                ...getAuthConfig(),
-                'Content-Type' : 'multipart/form-data'
-            }
-        );
-    } catch (e) {
-        throw e;
-    }
-}
+// Don't set Content-Type yourself: for FormData axios/the browser adds
+// "multipart/form-data; boundary=..." - a hand-written header loses the boundary.
+export const uploadCustomerProfilePicture = (id, formData) =>
+    axios.post(
+        `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`,
+        formData,
+        getAuthConfig()
+    )
 
 export const customerProfilePictureUrl = (id) =>
-    `${import.meta.env.VITE_API_BASE_URL}/api/v1/customers/${id}/profile-image`;
+    `${API_BASE_URL()}/api/v1/customers/${id}/profile-image`;

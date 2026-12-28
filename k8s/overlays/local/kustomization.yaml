@@ -1,0 +1,28 @@
+# Local kind cluster: base + the light components.
+#   kubectl apply -k k8s/overlays/local
+# Want the AI assistant and the Rust pipeline too? Use overlays/local-full
+# (needs ~1.5-2 GB more memory in Docker).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Needed HERE too: base's `namespace:` only applies to base's own resources. Without it
+# everything the components add (Angular, HPA, PDB, ...) lands in "default".
+namespace: amigoscode
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/angular
+  - ../../components/autoscaling
+
+# scripts/up.sh builds and `kind load`s every image with the tag "local"
+images:
+  - name: amigoscode/amigoscode-api
+    newTag: local
+  - name: amigoscode/notification-service
+    newTag: local
+  - name: amigoscode/amigoscode-react
+    newTag: local
+  - name: amigoscode/amigoscode-angular
+    newTag: local

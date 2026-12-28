@@ -1,0 +1,1098 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 8: The notification service · Full Stack Professional 2026</title>
+<meta name="claude:search" content="Building a second Spring Boot 4.2 microservice that consumes customer events from Kafka: robust deserialization, an idempotent consumer (inbox table), a Strategy registry of notification templates, retries with exponential backoff and a dead letter topic, a read-only REST API, and OAuth2 resource server security that trusts the backend's HS256 JWTs.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="kicker">Chapter 8</p>
+    <h1>The notification service: listen, dedupe, retry</h1>
+    <p class="lede">We build a second Spring Boot app that hears every customer event, turns it into exactly one notification even when Kafka delivers twice, retries when sending fails, and parks hopeless messages in a dead letter topic instead of getting stuck.</p>
+    <div class="meta"><span>~75 min</span><span>Spring Boot 4.2</span><span>Spring Kafka 4.2</span><span>OAuth2 resource server</span><span>8 patterns</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="Events flow from the Kafka topic into the listener. In one database transaction the service records the event id in processed_event and saves a notification, then sends it. Duplicates are skipped. Records that keep failing go to the dead letter topic.">
+      <defs>
+        <marker id="n8h1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="n8h2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="12" y="40" width="130" height="80" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="12" y="220" width="130" height="70" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="200" y="40" width="300" height="250" rx="14" fill="rgb(255 255 255 / .35)"/>
+        <rect x="222" y="110" width="256" height="104" rx="8" stroke="#ff7a1a" stroke-width="2.4" stroke-dasharray="6 4"/>
+        <rect x="236" y="124" width="228" height="32" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="236" y="168" width="228" height="32" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <rect x="236" y="234" width="228" height="38" rx="6" fill="rgb(255 255 255 / .35)"/>
+        <path d="M142 80H196" stroke="#ff7a1a" stroke-width="2.6" marker-end="url(#n8h2)"/>
+        <path d="M350 214V230" marker-end="url(#n8h1)"/>
+        <path d="M222 260C180 260 180 255 146 255" stroke-dasharray="5 4" marker-end="url(#n8h1)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,sans-serif" font-size="16" font-weight="600">
+        <text x="77" y="76" text-anchor="middle">Kafka</text>
+        <text x="77" y="252" text-anchor="middle">DLT</text>
+        <text x="350" y="72" text-anchor="middle">notification-service</text>
+      </g>
+      <g fill="currentColor" font-family="Inter,sans-serif" font-size="12">
+        <text x="77" y="98" text-anchor="middle">customer.events</text>
+        <text x="77" y="272" text-anchor="middle">poison pills</text>
+        <text x="350" y="94" text-anchor="middle">@KafkaListener · :8081</text>
+        <text x="350" y="145" text-anchor="middle">INSERT processed_event (PK)</text>
+        <text x="350" y="189" text-anchor="middle">INSERT notification</text>
+        <text x="350" y="258" text-anchor="middle">NotificationSender.send()</text>
+        <text x="470" y="106" text-anchor="end">one transaction</text>
+        <text x="150" y="70">event</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">Why a separate service at all?</h2>
+<p>In <a href="07-kafka-outbox.html">Chapter 7</a> the API learned to announce "customer 42 registered" on Kafka without caring who's listening. Now we build the listener. It's a brand new Spring Boot application, <code>notification-service/</code> at the repo root, with its own database, its own port (8081), its own build and its own Docker image.</p>
+<p>Why not just add a <code>NotificationService</code> class to the existing backend? That would honestly be fine for an app this size. But the course is about learning how real systems are put together, and there are real reasons teams split things:</p>
+<ul>
+  <li><strong>Bounded contexts.</strong> "Customer" means something specific to the account system (password hash, version column, profile image). The notification side only cares about a name, an email and what happened. Separate services let each side model the world its own way and stop one giant <code>Customer</code> class from serving five masters.</li>
+  <li><strong>Autonomy.</strong> The notification team can deploy at 3 pm on a Friday (please don't) without redeploying sign-up. If the notification service crashes, people can still log in and edit their profile. Events pile up in Kafka and get processed when it's back.</li>
+  <li><strong>Independent scaling and failure.</strong> A burst of emails doesn't steal threads from the API. A slow email provider doesn't slow down HTTP requests.</li>
+  <li><strong>Database per service.</strong> Each service owns its tables. Nobody reaches into somebody else's schema. Here they share one Postgres <em>server</em> for convenience, but with two separate databases, <code>customer</code> and <code>notification</code>, created by <code>docker/postgres/init.sql</code>.</li>
+</ul>
+<p>Now the honest part, because microservice blog posts love to skip it. Here's what you pay:</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Cost</th><th>What it looks like in this repo</th></tr></thead>
+  <tbody>
+    <tr><td>Eventual consistency</td><td>The welcome notification appears a second or so after sign-up, not in the same transaction. The UI has to live with that.</td></tr>
+    <tr><td>Duplicate delivery</td><td>At-least-once from the outbox means we have to build deduplication. A method call never delivers twice.</td></tr>
+    <tr><td>A contract to keep in sync</td><td>The event JSON is defined twice (once per service). Renaming a field is now a coordinated, multi-step change.</td></tr>
+    <tr><td>Shared security</td><td>The second service has to trust the first one's tokens. That's a whole section below.</td></tr>
+    <tr><td>Operations</td><td>Two images, two pipelines, two health checks, a broker to run, logs in two places, and tests that need Kafka.</td></tr>
+  </tbody>
+</table>
+</div>
+<div class="callout human">
+  <p class="t">How I think about it</p>
+  <p>Split when a part of the system has a different reason to change, a different pace, or a different failure tolerance than the rest. Notifications tick all three boxes: they change often (copywriting!), they must never break sign-up, and they can afford to be a few seconds late. "We have microservices" is not a reason. "Emails were taking down login" is.</p>
+</div>
+
+<h2 id="shape">The shape of the service</h2>
+<p>Before any code, here's the map. One package per responsibility, and the arrows show which way the calls go.</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 430" role="img" aria-label="Inside the notification service. The kafka package holds CustomerEventListener and KafkaConfig with the DefaultErrorHandler and dead letter recoverer. The listener calls NotificationService on the command side, which uses ProcessedEventRepository from the inbox package, NotificationFactory backed by the NotificationTemplate strategies, NotificationRepository and the NotificationSender port implemented by LoggingNotificationSender. On the query side, NotificationController calls NotificationQueryService, which reads NotificationRepository and returns NotificationResponse DTOs. SecurityConfig protects the REST API with a JWT decoder.">
+  <defs>
+    <marker id="n8m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="n8m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="30" width="200" height="150" rx="12"/>
+  <text class="ttl" x="36" y="56">kafka</text>
+  <rect class="box hl" x="36" y="70" width="168" height="40" rx="8"/><text class="lbl" x="48" y="95">CustomerEventListener</text>
+  <rect class="box" x="36" y="122" width="168" height="44" rx="8"/><text class="lbl" x="48" y="140">KafkaConfig</text><text class="sm" x="48" y="157">error handler · DLT</text>
+
+  <rect class="box" x="280" y="30" width="340" height="250" rx="12"/>
+  <text class="ttl" x="296" y="56">notification (command side)</text>
+  <rect class="box hl" x="296" y="70" width="190" height="40" rx="8"/><text class="lbl" x="308" y="95">NotificationService</text>
+  <rect class="box" x="296" y="130" width="190" height="40" rx="8"/><text class="lbl" x="308" y="155">NotificationFactory</text>
+  <rect class="box" x="296" y="190" width="190" height="40" rx="8"/><text class="lbl" x="308" y="215">NotificationRepository</text>
+  <rect class="box" x="500" y="130" width="108" height="100" rx="8"/><text class="lbl" x="510" y="150">templates</text><text class="sm" x="510" y="170">Welcome</text><text class="sm" x="510" y="188">ProfileUpdated</text><text class="sm" x="510" y="206">Goodbye</text>
+  <rect class="box" x="500" y="70" width="108" height="40" rx="8"/><text class="lbl" x="510" y="88">Sender</text><text class="sm" x="510" y="103">port → Logging</text>
+  <path class="ln" d="M486 150H496" marker-end="url(#n8m1)"/>
+  <path class="ln" d="M486 90H496" marker-end="url(#n8m1)"/>
+  <path class="ln" d="M391 110V126" marker-end="url(#n8m1)"/>
+  <path class="ln" d="M300 110C285 140 285 190 300 205" marker-end="url(#n8m1)"/>
+
+  <rect class="box" x="680" y="30" width="200" height="100" rx="12"/>
+  <text class="ttl" x="696" y="56">inbox</text>
+  <text class="lbl" x="696" y="82">ProcessedEvent</text>
+  <text class="lbl" x="696" y="104">ProcessedEventRepository</text>
+  <path class="ln acc" d="M486 80C560 40 640 60 676 70" marker-end="url(#n8m2)"/>
+
+  <path class="ln acc" d="M204 90H292" marker-end="url(#n8m2)"/>
+  <text class="sm" x="210" y="82">handle(event)</text>
+
+  <rect class="box" x="20" y="300" width="600" height="110" rx="12"/>
+  <text class="ttl" x="36" y="326">REST (query side)</text>
+  <rect class="box" x="36" y="340" width="180" height="40" rx="8"/><text class="lbl" x="48" y="365">NotificationController</text>
+  <rect class="box" x="250" y="340" width="190" height="40" rx="8"/><text class="lbl" x="262" y="358">NotificationQueryService</text><text class="sm" x="262" y="374">readOnly = true</text>
+  <rect class="box" x="470" y="340" width="138" height="40" rx="8"/><text class="lbl" x="480" y="365">NotificationResponse</text>
+  <path class="ln" d="M216 360H246" marker-end="url(#n8m1)"/>
+  <path class="ln" d="M440 360H466" marker-end="url(#n8m1)"/>
+  <path class="ln dash" d="M345 340V236" marker-end="url(#n8m1)"/>
+
+  <rect class="box sky" x="680" y="300" width="200" height="110" rx="12"/>
+  <text class="ttl" x="696" y="326">security</text>
+  <text class="lbl" x="696" y="352">SecurityConfig</text>
+  <text class="sm" x="696" y="372">JwtDecoder (HS256)</text>
+  <text class="sm" x="696" y="390">CORS for :3000 :5173 :4200</text>
+  <path class="ln dash" d="M676 360H624"/>
+</svg>
+<figcaption>The orange path is what happens per Kafka record. The REST side never writes; it reads the same tables through a separate, read-only service.</figcaption>
+</figure>
+
+<h2 id="build">Build it: project, schema, contract, consumer</h2>
+<ol class="steps">
+<li><h4>A Boot 4.2 project with modular starters</h4>
+<p>Boot 4 split the old "starter that pulls in everything" approach into smaller, per-technology starters, each with a matching <code>-test</code> starter. You add exactly what you use:</p>
+<figure class="code"><figcaption>notification-service/pom.xml (excerpt: dependencies)</figcaption>
+<pre><code class="language-xml">&lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;4.2.0&lt;/version&gt;
+&lt;/parent&gt;
+
+&lt;!-- Boot 4 modular starters --&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-webmvc&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-kafka&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-flyway&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.flywaydb&lt;/groupId&gt;&lt;artifactId&gt;flyway-database-postgresql&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-oauth2-resource-server&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;&lt;/dependency&gt;
+&lt;dependency&gt;&lt;groupId&gt;org.postgresql&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;runtime&lt;/scope&gt;&lt;/dependency&gt;
+
+&lt;!-- Test: one -test starter per technology, plus Testcontainers and Awaitility --&gt;
+&lt;!-- spring-boot-starter-{webmvc,kafka,data-jpa,flyway,security,actuator}-test,
+     spring-boot-testcontainers, testcontainers-{junit-jupiter,postgresql,kafka},
+     awaitility, and jjwt (test scope only: we mint tokens like the backend does) --&gt;</code></pre></figure>
+<p>Notice <code>flyway-database-postgresql</code>: since Flyway 10 each database's support lives in its own module. Forget it and Flyway refuses to talk to Postgres. And jjwt is <em>test scope only</em>. This service never creates tokens; it only verifies them, and Spring Security does that without jjwt. The tests use jjwt to mint tokens exactly like the backend does, which is how we prove the two services agree (<a href="09-testing-events.html">Chapter 9</a>).</p>
+<p>The main class adds one small thing worth copying into every project: a <code>Clock</code> bean, so "now" can be pinned in tests.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/NotificationServiceApplication.java</figcaption>
+<pre><code class="language-java">@SpringBootApplication
+@ConfigurationPropertiesScan
+public class NotificationServiceApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(NotificationServiceApplication.class, args);
+    }
+
+    /**
+     * A Clock bean makes "now" injectable, so tests can pin time.
+     */
+    @Bean
+    Clock clock() {
+        return Clock.systemUTC();
+    }
+}</code></pre></figure>
+</li>
+
+<li><h4>The schema: Flyway owns it</h4>
+<p>Two tables. <code>processed_event</code> is the inbox (more on it in a minute), <code>notification</code> is the actual data. Hibernate is set to <code>ddl-auto: validate</code>, so it checks the entities against this schema at startup but never changes it.</p>
+<figure class="code"><figcaption>notification-service/src/main/resources/db/migration/V1__Create_notification_tables.sql</figcaption>
+<pre><code class="language-sql">-- Inbox / idempotent consumer: one row per processed Kafka event.
+CREATE TABLE processed_event
+(
+    event_id     UUID PRIMARY KEY,
+    event_type   VARCHAR(50)              NOT NULL,
+    processed_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE TABLE notification
+(
+    id              BIGSERIAL PRIMARY KEY,
+    event_id        UUID                     NOT NULL,
+    customer_id     BIGINT                   NOT NULL,
+    recipient_email TEXT                     NOT NULL,
+    recipient_name  TEXT,
+    type            VARCHAR(50)              NOT NULL,
+    subject         TEXT                     NOT NULL,
+    message         TEXT                     NOT NULL,
+    sent_at         TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT notification_event_id_unique UNIQUE (event_id)
+);
+
+CREATE INDEX notification_customer_id_sent_at_idx ON notification (customer_id, sent_at DESC);
+CREATE INDEX notification_sent_at_idx ON notification (sent_at DESC);</code></pre></figure>
+<p>The two indexes match the two REST queries exactly: "newest first" and "newest first for one customer". <code>event_id</code> is the primary key of the inbox <em>and</em> unique in <code>notification</code>: belt and braces against duplicates.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: Flyway and Postgres 19</p>
+  <p>Flyway 12.11 logs <code>WARN Using PostgreSQL 19.0 which is newer than the version Flyway has been verified with</code>. It's harmless; the migration applies and every test passes. Postgres 19 is simply newer than Flyway's verification matrix.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> and type <code>V1__Create</code> to open the migration; with the <code>lang.sql</code> extra you get SQL highlighting and completion</li>
+  <li><kbd>Space</kbd><kbd>D</kbd> opens the DB UI. Press <kbd>A</kbd> to add a connection: <code>postgresql://amigoscode:password@localhost:5332/notification</code></li>
+  <li>Expand the connection, pick <em>New query</em>, type <code>select * from flyway_schema_history;</code> and press <kbd>Space</kbd><kbd>S</kbd> in normal mode to run it</li>
+  <li><kbd>Space</kbd><kbd>D</kbd> again hides the drawer when you're done</li>
+</ul></div>
+</li>
+
+<li><h4>Our own copy of the event contract</h4>
+<p>There's no shared library between the services. The notification service declares the event the way <em>it</em> wants to read it:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/event/CustomerEvent.java</figcaption>
+<pre><code class="language-java">/**
+ * Our own copy of the event contract (no shared library between services).
+ * &lt;pre&gt;
+ * {"eventId":"5f0c...","type":"CUSTOMER_REGISTERED","customerId":1,
+ *  "name":"Jamila","email":"jamila@amigoscode.com","occurredAt":"2026-12-13T10:15:30Z"}
+ * &lt;/pre&gt;
+ * The compact constructor rejects incomplete events. Jackson calls this constructor while
+ * deserializing, so an incomplete event fails inside the ErrorHandlingDeserializer and is
+ * treated exactly like unparseable JSON: it goes straight to the dead letter topic.
+ */
+public record CustomerEvent(
+        UUID eventId,
+        CustomerEventType type,
+        Long customerId,
+        String name,
+        String email,
+        Instant occurredAt
+) {
+    public CustomerEvent {
+        Objects.requireNonNull(eventId, "eventId must not be null");
+        Objects.requireNonNull(type, "type must not be null");
+        Objects.requireNonNull(customerId, "customerId must not be null");
+        Objects.requireNonNull(email, "email must not be null");
+    }
+}</code></pre></figure>
+<p>Spot the differences from the backend's record: <code>customerId</code> is a <code>Long</code> here (an <code>Integer</code> over there; JSON doesn't care), the package is different, and there's validation. Because Jackson calls the compact constructor while reading JSON, an event without an <code>eventId</code> blows up <em>during deserialization</em>, and we'll handle that exactly like garbage bytes. Validation at the edge, before anything touches the database. The enum mirrors the backend's three values.</p>
+<div class="callout theory">
+  <p class="t">Theory: why not a shared "events" jar?</p>
+  <p>It's tempting: one module with <code>CustomerEvent</code>, both services depend on it. But then a change to that jar forces both services to upgrade in lockstep, and you've built a distributed monolith. Copying the contract (a "consumer-owned" model) keeps deployments independent. The price is that you need tests guarding the JSON on both sides, which is exactly what <code>CustomerEventJsonTest</code> and the integration tests do.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>S</kbd> and type <code>CustomerEvent</code>: workspace symbols lists <em>both</em> records, the backend's and this one, so you can open each</li>
+  <li><kbd>Space</kbd><kbd>|</kbd> splits vertically; open the backend copy on the right, then <kbd>Ctrl</kbd>+<kbd>h</kbd> / <kbd>Ctrl</kbd>+<kbd>l</kbd> to hop between them and spot the <code>Long</code> vs <code>Integer</code> difference</li>
+  <li><kbd>g</kbd><kbd>d</kbd> on <code>CustomerEventType</code> jumps to the enum, <kbd>Ctrl</kbd>+<kbd>o</kbd> comes back</li>
+</ul></div>
+</li>
+
+<li><h4>Configure the consumer so bad bytes can't jam it</h4>
+<p>Here's the consumer configuration. Every line is there for a reason, and two of them prevent a nasty failure mode.</p>
+<figure class="code"><figcaption>notification-service/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">spring:
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: notification-service
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # ErrorHandlingDeserializer wraps the real deserializer: if JSON parsing fails it
+      # returns null + a header with the exception instead of throwing inside poll(),
+      # which would otherwise fail the same record forever (poison pill loop).
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        # The producer sends plain JSON without __TypeId__ headers -&gt; tell the deserializer the target type
+        spring.json.use.type.headers: false
+        spring.json.value.default.type: com.amigoscode.notification.event.CustomerEvent
+        spring.json.trusted.packages: com.amigoscode.notification.event
+    producer:
+      # used by the dead letter publisher
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+
+app:
+  kafka:
+    topic:
+      customer-events: customer.events
+      partitions: 3
+    retry:
+      initial-interval: 1s
+      multiplier: 2.0
+      max-interval: 10s
+      max-retries: 3</code></pre></figure>
+<p>Let's talk about the <strong>poison pill</strong>. Deserialization happens inside the Kafka client's <code>poll()</code>. If a record can't be parsed and the deserializer throws there, the consumer never gets a record object to hand to an error handler. It just fails, doesn't advance, polls again, gets the same bytes, fails again. Forever. One bad message blocks its entire partition, and every customer on that partition stops getting notifications.</p>
+<p><code>ErrorHandlingDeserializer</code> is the fix. It wraps the real deserializer (<code>JacksonJsonDeserializer</code>), catches the failure, and returns <code>null</code> plus a header carrying the exception and the original bytes. Spring's container sees that header and passes a <code>DeserializationException</code> to the error handler, which can then send the record to the dead letter topic and move on.</p>
+<p>The other three JSON properties implement the "no type headers" contract from <a href="07-kafka-outbox.html">Chapter 7</a>: don't look for <code>__TypeId__</code>, always deserialize to our <code>CustomerEvent</code>, and only trust classes in our event package.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: Jackson 3 class names</p>
+  <p>Spring Kafka 4 and Boot 4 use Jackson 3 (package <code>tools.jackson</code>). The classes are <code>JacksonJsonDeserializer</code> and <code>JacksonJsonSerializer</code>. The old <code>JsonDeserializer</code> still exists but is the deprecated Jackson 2 variant. The good news: the <code>spring.json.*</code> property keys didn't change.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>notification-service/src/main/resources/application.yml</code> (type <code>notif yml</code>, fuzzy matching does the rest)</li>
+  <li><kbd>/</kbd> <code>ErrorHandlingDeserializer</code> then <kbd>Enter</kbd>, and <kbd>n</kbd> to find where the real <code>JacksonJsonDeserializer</code> is plugged in as its delegate</li>
+  <li>The <code>lang.yaml</code> extra runs yamlls: a mis-indented key shows up as a diagnostic, <kbd>]</kbd><kbd>d</kbd> jumps to it and <kbd>Space</kbd><kbd>c</kbd><kbd>d</kbd> explains it</li>
+</ul></div>
+</li>
+
+<li><h4>The listener: one record, one transaction</h4>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/CustomerEventListener.java (imports trimmed)</figcaption>
+<pre><code class="language-java">@Component
+public class CustomerEventListener {
+
+    private static final Logger log = LoggerFactory.getLogger(CustomerEventListener.class);
+
+    private final NotificationService notificationService;
+
+    public CustomerEventListener(NotificationService notificationService) {
+        this.notificationService = notificationService;
+    }
+
+    /**
+     * The value arrives already deserialized into a {@link CustomerEvent}
+     * (ErrorHandlingDeserializer -&gt; JacksonJsonDeserializer, configured in application.yml).
+     * Unparseable records never reach this method: the container hands them to the
+     * DefaultErrorHandler, which dead-letters them.
+     * &lt;p&gt;
+     * {@code @Transactional}: the DB transaction spans the whole handling of one record. If this
+     * method throws, the transaction rolls back first, then the exception propagates to the
+     * container -&gt; offset not committed -&gt; retry -&gt; DLT.
+     */
+    @Transactional
+    @KafkaListener(
+            id = "customer-events-listener",
+            topics = "${app.kafka.topic.customer-events}",
+            groupId = "notification-service"
+    )
+    public void onCustomerEvent(@Payload CustomerEvent event,
+                                @Header(KafkaHeaders.RECEIVED_KEY) String key) {
+        log.info("Received {} for customer {} (key={}, eventId={})",
+                event.type(), event.customerId(), key, event.eventId());
+        notificationService.handle(event);
+    }
+}</code></pre></figure>
+<p>Read the order of events in that Javadoc carefully, because it's the heart of this service's correctness: the method throws, <em>the database transaction rolls back first</em>, and only then does the exception reach the Kafka container, which doesn't commit the offset. So a failure never leaves half-written rows behind <em>and</em> never loses the record. The listener itself is tiny on purpose: it's an adapter from "Kafka record" to "domain call".</p>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd> <code>CustomerEventListener</code>, then put the cursor on <code>handle</code> in <code>notificationService.handle(event)</code> and press <kbd>g</kbd><kbd>d</kbd> to land in <code>NotificationService</code></li>
+  <li><kbd>K</kbd> on <code>@KafkaListener</code> shows its Javadoc in a float, handy for the <code>id</code> and <code>groupId</code> attributes</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>onCustomerEvent</code> finds no callers in our code: only the container calls it. That's the adapter idea, made visible</li>
+</ul></div>
+</li>
+</ol>
+
+<h2 id="idempotent">The idempotent consumer (inbox)</h2>
+<p><a href="07-kafka-outbox.html">Chapter 7</a> promised at-least-once delivery. Here's where we pay for it. The same event can arrive twice: the relay crashed after sending, or our consumer processed a record but crashed before committing the offset, or a rebalance moved a partition mid-batch. If we naively insert a notification per record, Jamila gets two welcome emails.</p>
+<p>The fix is the <strong>Idempotent Consumer</strong> pattern, here in its "inbox" form: remember every <code>eventId</code> you've processed, <em>in the same transaction</em> as the effect. If the id is already there, skip.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationService.java (Javadoc shortened)</figcaption>
+<pre><code class="language-java">@Service
+public class NotificationService {
+
+    private static final Logger log = LoggerFactory.getLogger(NotificationService.class);
+
+    private final ProcessedEventRepository processedEvents;
+    private final NotificationRepository notifications;
+    private final NotificationFactory factory;
+    private final NotificationSender sender;
+    private final Clock clock;
+
+    // constructor omitted
+
+    /**
+     * Pattern: Idempotent Consumer (Inbox). Everything happens in ONE database transaction:
+     * pre-check, INSERT processed_event, INSERT notification, send.
+     * Trade-off: sending happens before COMMIT. If the commit itself failed after a successful
+     * send, the retry would send again (at-least-once sending). For a real email provider you
+     * would pass the eventId as an idempotency key.
+     */
+    @Transactional
+    public Optional&lt;Notification&gt; handle(CustomerEvent event) {
+        if (processedEvents.existsById(event.eventId())) {
+            log.info("Skipping duplicate event {} ({})", event.eventId(), event.type());
+            return Optional.empty();
+        }
+        processedEvents.saveAndFlush(new ProcessedEvent(event.eventId(), event.type(), Instant.now(clock)));
+        Notification saved = notifications.save(factory.create(event));
+        sender.send(saved);
+        log.info("Processed event {} -&gt; {}", event.eventId(), saved);
+        return Optional.of(saved);
+    }
+}</code></pre></figure>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 470" role="img" aria-label="Sequence diagram of the idempotent consumer. Kafka delivers event E to the listener, which opens a transaction and calls handle. NotificationService checks processed_event for E: not found. It inserts processed_event E and the notification, calls the sender, and the transaction commits; then the container commits the offset. Later Kafka delivers E again. The existence check finds E, the service logs skipping duplicate and returns empty; nothing is inserted or sent; the offset is committed.">
+  <defs>
+    <marker id="n8s1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="n8s2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="20" y="20" width="130" height="40" rx="8"/><text class="ttl" x="85" y="46" text-anchor="middle">Kafka</text>
+  <rect class="box" x="210" y="20" width="160" height="40" rx="8"/><text class="ttl" x="290" y="46" text-anchor="middle">Listener (tx)</text>
+  <rect class="box hl" x="430" y="20" width="180" height="40" rx="8"/><text class="ttl" x="520" y="46" text-anchor="middle">NotificationService</text>
+  <rect class="box" x="670" y="20" width="100" height="40" rx="8"/><text class="ttl" x="720" y="46" text-anchor="middle">Postgres</text>
+  <rect class="box" x="790" y="20" width="96" height="40" rx="8"/><text class="ttl" x="838" y="46" text-anchor="middle">Sender</text>
+  <path class="ln dash" d="M85 60V450"/><path class="ln dash" d="M290 60V450"/><path class="ln dash" d="M520 60V450"/><path class="ln dash" d="M720 60V450"/><path class="ln dash" d="M838 60V450"/>
+
+  <text class="lbl acc" x="20" y="84">first delivery</text>
+  <path class="ln" d="M85 100H286" marker-end="url(#n8s1)"/><text class="lbl" x="95" y="94">event E (offset 7)</text>
+  <path class="ln" d="M290 120H516" marker-end="url(#n8s1)"/><text class="lbl" x="300" y="114">BEGIN · handle(E)</text>
+  <path class="ln" d="M520 140H716" marker-end="url(#n8s1)"/><text class="lbl" x="530" y="134">existsById(E)? no</text>
+  <path class="ln acc" d="M520 164H716" marker-end="url(#n8s2)"/><text class="lbl" x="530" y="158">INSERT processed_event E</text>
+  <path class="ln acc" d="M520 188H716" marker-end="url(#n8s2)"/><text class="lbl" x="530" y="182">INSERT notification</text>
+  <path class="ln" d="M520 212C700 212 760 212 834 212" marker-end="url(#n8s1)"/><text class="lbl" x="740" y="206">send()</text>
+  <path class="ln" d="M290 236H716" marker-end="url(#n8s1)"/><text class="lbl acc" x="420" y="230">COMMIT</text>
+  <path class="ln dash" d="M290 258H89" marker-end="url(#n8s1)"/><text class="lbl" x="110" y="252">commit offset 8</text>
+
+  <text class="lbl acc" x="20" y="300">redelivery of the same event</text>
+  <path class="ln" d="M85 316H286" marker-end="url(#n8s1)"/><text class="lbl" x="95" y="310">event E again</text>
+  <path class="ln" d="M290 336H516" marker-end="url(#n8s1)"/><text class="lbl" x="300" y="330">BEGIN · handle(E)</text>
+  <path class="ln" d="M520 356H716" marker-end="url(#n8s1)"/><text class="lbl" x="530" y="350">existsById(E)? yes</text>
+  <text class="lbl" x="530" y="380">"Skipping duplicate event"</text>
+  <path class="ln dash" d="M516 398H294" marker-end="url(#n8s1)"/><text class="lbl" x="330" y="392">Optional.empty()</text>
+  <path class="ln dash" d="M290 428H89" marker-end="url(#n8s1)"/><text class="lbl" x="110" y="422">commit offset</text>
+  <text class="sm" x="560" y="430">no insert, no send</text>
+</svg>
+<figcaption>The second delivery finds the event id and does nothing. Because the inbox row is written in the same transaction as the notification, "recorded as processed" and "notification exists" can never disagree.</figcaption>
+</figure>
+
+<p>Two questions you should be asking:</p>
+<p><strong>"What if two copies arrive at the same time?"</strong> Both could pass the <code>existsById</code> check before either commits. That's why the check is only the fast path. The real guard is the <strong>primary key</strong> on <code>processed_event.event_id</code>: the second <code>INSERT</code> waits for the first transaction, then fails with a constraint violation once it commits, its transaction rolls back, and the retry finds the row and skips. (In practice both copies have the same key, so they're on the same partition and processed one after the other by the same consumer, but it's nice that correctness doesn't depend on that.) <code>saveAndFlush</code> forces the insert to the database right there, so a duplicate fails <em>before</em> we create and send a notification.</p>
+<p><strong>"Why <code>Persistable</code> on the entity?"</strong> This one bit us:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/inbox/ProcessedEvent.java (excerpt)</figcaption>
+<pre><code class="language-java">/**
+ * Implements {@link Persistable} so that {@code save()} always issues an INSERT for a new
+ * object. With an assigned id, Spring Data would otherwise call {@code merge()}, which does
+ * a SELECT first and would silently UPDATE an existing row instead of failing on a duplicate.
+ */
+@Entity
+@Table(name = "processed_event")
+public class ProcessedEvent implements Persistable&lt;UUID&gt; {
+
+    @Id
+    @Column(name = "event_id")
+    private UUID eventId;
+
+    // eventType, processedAt omitted
+
+    @Transient
+    private boolean isNew = true;
+
+    protected ProcessedEvent() {
+        // for JPA
+        this.isNew = false;
+    }
+
+    @Override
+    public UUID getId() { return eventId; }
+
+    @Override
+    public boolean isNew() { return isNew; }
+}</code></pre></figure>
+<div class="callout warn">
+  <p class="t">Gotcha: assigned ids and <code>save()</code></p>
+  <p>Spring Data decides between <code>persist</code> (INSERT) and <code>merge</code> by asking "is this entity new?". By default, "new" means "id is null". Our id is the <code>eventId</code>, assigned by us, so it's never null, and Spring Data calls <code>merge()</code>. Merge selects the row and, if it exists, <em>updates</em> it. The duplicate wouldn't fail; it would quietly overwrite. Implementing <code>Persistable</code> with an <code>isNew</code> flag (true for objects we construct, false for ones JPA loads) forces a real INSERT, so the primary key does its job.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>ProcessedEvent.java</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> lists the document symbols; pick <code>isNew</code> to jump straight to the override</li>
+  <li><kbd>g</kbd><kbd>r</kbd> on <code>ProcessedEvent</code> shows every place it's created or saved, including <code>NotificationService.handle</code></li>
+  <li>To feel the bug, <kbd>g</kbd><kbd>c</kbd><kbd>c</kbd> on the <code>implements Persistable</code> line comments it out, <kbd>Space</kbd><kbd>x</kbd><kbd>x</kbd> shows what breaks, <kbd>u</kbd> undoes it</li>
+</ul></div>
+<div class="quiz" data-answer="b">
+  <p class="q">Sending fails with an exception after both INSERTs. What's in the database afterwards, and what does Kafka do?</p>
+  <div class="opts">
+    <button data-k="a" type="button">The processed_event row stays, so the retry is skipped as a duplicate</button>
+    <button data-k="b" type="button">Neither row stays; the offset isn't committed, so the record is redelivered</button>
+    <button data-k="c" type="button">Both rows stay, and the offset is committed</button>
+  </div>
+  <p class="explain">The exception propagates out of the <code>@Transactional</code> listener, so both inserts roll back. The container sees the failure and the error handler seeks back to redeliver. If the inbox row had survived, the retry would skip the event and the notification would never be sent: that's exactly what <a href="09-testing-events.html">Chapter 9</a>'s rollback test proves doesn't happen.</p>
+</div>
+
+<h2 id="strategy">Templates: a Strategy registry and a Factory</h2>
+<p>Three event types, three kinds of message. The obvious code is a <code>switch</code> in the service. It works until someone adds a fourth type and forgets one of the three places that switch on it. We use a <strong>Strategy</strong> per event type instead:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/template/NotificationTemplate.java</figcaption>
+<pre><code class="language-java">/**
+ * Pattern: Strategy. One implementation per event type knows how to word its message.
+ * The {@code NotificationFactory} keeps a registry (EnumMap) of these strategies.
+ * Adding a new kind of notification = adding one new @Component, no if/else to edit.
+ */
+public interface NotificationTemplate {
+
+    /** The event type this template handles. */
+    CustomerEventType eventType();
+
+    NotificationType notificationType();
+
+    String subject(CustomerEvent event);
+
+    String message(CustomerEvent event);
+
+    static String displayName(CustomerEvent event) {
+        return event.name() == null || event.name().isBlank() ? "there" : event.name();
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/template/WelcomeTemplate.java (imports trimmed)</figcaption>
+<pre><code class="language-java">@Component
+public class WelcomeTemplate implements NotificationTemplate {
+
+    @Override
+    public CustomerEventType eventType() { return CustomerEventType.CUSTOMER_REGISTERED; }
+
+    @Override
+    public NotificationType notificationType() { return NotificationType.WELCOME; }
+
+    @Override
+    public String subject(CustomerEvent event) {
+        return "Welcome to Amigoscode, %s!".formatted(displayName(event));
+    }
+
+    @Override
+    public String message(CustomerEvent event) {
+        return "Hi %s, thanks for registering with Amigoscode. Your account is ready to use."
+                .formatted(displayName(event));
+    }
+}</code></pre></figure>
+<p><code>ProfileUpdatedTemplate</code> (for <code>CUSTOMER_UPDATED</code>) and <code>GoodbyeTemplate</code> (for <code>CUSTOMER_DELETED</code>) look the same with different words. Now the factory, which is where it gets clever:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationFactory.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Pattern: Factory (creates {@link Notification}s from events) backed by a
+ * Strategy registry: {@code Map&lt;CustomerEventType, NotificationTemplate&gt;}.
+ * Spring injects every {@link NotificationTemplate} bean; we index them by event type
+ * and fail fast at startup if an event type has no template (or two).
+ */
+@Component
+public class NotificationFactory {
+
+    private final Map&lt;CustomerEventType, NotificationTemplate&gt; templates;
+    private final Clock clock;
+
+    public NotificationFactory(List&lt;NotificationTemplate&gt; templates, Clock clock) {
+        this.clock = clock;
+        this.templates = new EnumMap&lt;&gt;(CustomerEventType.class);
+        for (NotificationTemplate template : templates) {
+            NotificationTemplate previous = this.templates.put(template.eventType(), template);
+            if (previous != null) {
+                throw new IllegalStateException("Two templates registered for " + template.eventType());
+            }
+        }
+        List&lt;CustomerEventType&gt; missing = Arrays.stream(CustomerEventType.values())
+                .filter(type -&gt; !this.templates.containsKey(type))
+                .toList();
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException("No NotificationTemplate for event types " + missing);
+        }
+    }
+
+    public Notification create(CustomerEvent event) {
+        NotificationTemplate template = templates.get(event.type());
+        return new Notification(
+                event.eventId(),
+                event.customerId(),
+                event.email(),
+                event.name(),
+                template.notificationType(),
+                template.subject(event),
+                template.message(event),
+                Instant.now(clock)
+        );
+    }
+}</code></pre></figure>
+<p>Spring injects <em>every</em> <code>NotificationTemplate</code> bean as a <code>List</code>. The constructor indexes them in an <code>EnumMap</code> (a compact array under the hood, one slot per enum constant) and then checks completeness: a missing template or two templates for the same type stops the application at <strong>startup</strong>, not at 2 am when the first such event arrives. Adding a fourth notification type means adding one enum constant and one <code>@Component</code>. No <code>switch</code> to hunt for.</p>
+<p>This is two patterns holding hands: <strong>Strategy</strong> (interchangeable algorithms for wording a message, chosen at runtime by event type) and <strong>Factory</strong> (one place that knows how to build a <code>Notification</code> from an event, including the timestamp from the injected <code>Clock</code>).</p>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>g</kbd><kbd>I</kbd> on <code>NotificationTemplate</code> lists the implementations: <code>WelcomeTemplate</code>, <code>ProfileUpdatedTemplate</code>, <code>GoodbyeTemplate</code></li>
+  <li>Open two of them and flip with <kbd>Space</kbd><kbd>,</kbd> (buffer picker) or <kbd>Shift</kbd>+<kbd>h</kbd> / <kbd>Shift</kbd>+<kbd>l</kbd> to see how little differs</li>
+  <li>In <code>NotificationFactory</code>, <kbd>%</kbd> on the constructor's opening brace jumps to its end, a quick way to see how short the registry really is</li>
+</ul></div>
+<h2 id="sender">Sending through a port</h2>
+<p>We don't actually send email in this course. But we want the code to be ready for it, and we want tests to control whether sending succeeds:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationSender.java</figcaption>
+<pre><code class="language-java">/**
+ * Pattern: Strategy / Adapter (port). Abstraction over "actually delivering" a notification (email, SMS, push...).
+ * Swap the implementation without touching the Kafka or persistence code.
+ */
+public interface NotificationSender {
+
+    void send(Notification notification);
+}</code></pre></figure>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/LoggingNotificationSender.java (imports trimmed)</figcaption>
+<pre><code class="language-java">@Component
+public class LoggingNotificationSender implements NotificationSender {
+
+    private static final Logger log = LoggerFactory.getLogger(LoggingNotificationSender.class);
+
+    @Override
+    public void send(Notification notification) {
+        log.info("Sending {} notification to {} &lt;{}&gt;: subject='{}' message='{}'",
+                notification.getType(),
+                notification.getRecipientName(),
+                notification.getRecipientEmail(),
+                notification.getSubject(),
+                notification.getMessage());
+    }
+}</code></pre></figure>
+<p>In hexagonal-architecture terms, <code>NotificationSender</code> is a <strong>port</strong> (what the domain needs) and <code>LoggingNotificationSender</code> is an <strong>adapter</strong> (how it's done today). An <code>SesNotificationSender</code> or <code>SmtpNotificationSender</code> would slot in without touching the listener, the service or the database code. And in <a href="09-testing-events.html">Chapter 9</a>, a <code>@MockitoBean</code> replaces it with one that fails on demand, which is how we test the rollback path.</p>
+
+<h2 id="errors">When things go wrong: retries and the dead letter topic</h2>
+<p>Failures come in two flavours, and treating them the same is a classic mistake:</p>
+<ul>
+  <li><strong>Transient</strong>: the email provider timed out, the database was briefly unavailable. Trying again in a second will probably work. <em>Retry.</em></li>
+  <li><strong>Permanent</strong>: the bytes aren't JSON, a required field is missing. Retrying a thousand times gives the same result a thousand times, while every record behind it on that partition waits. <em>Don't retry; park it.</em></li>
+</ul>
+<p>"Park it" means the <strong>Dead Letter Channel</strong> pattern: publish the failed record to a separate topic, <code>customer.events.DLT</code>, commit the offset, and carry on. A human (or a tool) can inspect the DLT later, fix the cause, and replay.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 300" role="img" aria-label="Retry timeline for a record whose processing keeps failing. Attempt 1 fails; wait 1 second; attempt 2 fails; wait 2 seconds; attempt 3 fails; wait 4 seconds; attempt 4 fails. Retries are exhausted, so the DeadLetterPublishingRecoverer publishes the record to customer.events.DLT on the same partition and the offset is committed. A second lane shows a poison pill: a DeserializationException is not retryable and goes straight to the DLT.">
+  <defs>
+    <marker id="n8r1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="n8r2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <text class="ttl" x="20" y="34">Transient failure that never recovers (production settings)</text>
+  <rect class="box" x="20" y="56" width="96" height="44" rx="8"/><text class="lbl" x="68" y="83" text-anchor="middle">attempt 1</text>
+  <rect class="box" x="186" y="56" width="96" height="44" rx="8"/><text class="lbl" x="234" y="83" text-anchor="middle">retry 1</text>
+  <rect class="box" x="352" y="56" width="96" height="44" rx="8"/><text class="lbl" x="400" y="83" text-anchor="middle">retry 2</text>
+  <rect class="box" x="518" y="56" width="96" height="44" rx="8"/><text class="lbl" x="566" y="83" text-anchor="middle">retry 3</text>
+  <rect class="box hl" x="700" y="56" width="180" height="44" rx="8"/><text class="lbl acc" x="790" y="83" text-anchor="middle">customer.events.DLT</text>
+  <path class="ln" d="M116 78H182" marker-end="url(#n8r1)"/><text class="sm" x="149" y="72" text-anchor="middle">wait 1s</text>
+  <path class="ln" d="M282 78H348" marker-end="url(#n8r1)"/><text class="sm" x="315" y="72" text-anchor="middle">wait 2s</text>
+  <path class="ln" d="M448 78H514" marker-end="url(#n8r1)"/><text class="sm" x="481" y="72" text-anchor="middle">wait 4s</text>
+  <path class="ln acc" d="M614 78H696" marker-end="url(#n8r2)"/><text class="sm" x="655" y="72" text-anchor="middle">give up</text>
+  <text class="sm" x="20" y="124">Between attempts the offset is NOT committed; the error handler seeks back. Each attempt's DB transaction rolls back.</text>
+  <text class="sm" x="20" y="142">After publishing to the DLT (same partition number), the offset IS committed and the next record is processed.</text>
+
+  <text class="ttl" x="20" y="196">Poison pill (bytes that aren't valid JSON, or a missing required field)</text>
+  <rect class="box" x="20" y="218" width="200" height="44" rx="8"/><text class="lbl" x="120" y="238" text-anchor="middle">DeserializationException</text><text class="sm" x="120" y="254" text-anchor="middle">from ErrorHandlingDeserializer</text>
+  <path class="ln acc" d="M220 240H696" marker-end="url(#n8r2)"/><text class="lbl acc" x="458" y="232" text-anchor="middle">not retryable: straight to the DLT, original bytes kept</text>
+  <rect class="box hl" x="700" y="218" width="180" height="44" rx="8"/><text class="lbl acc" x="790" y="245" text-anchor="middle">customer.events.DLT</text>
+</svg>
+<figcaption>Exponential backoff gives a struggling dependency room to recover. Non-retryable failures skip the waiting entirely, so a poison pill costs milliseconds, not a blocked partition.</figcaption>
+</figure>
+
+<p>All of that is configured in one class. It's the densest code in the service, so take it slowly:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/kafka/KafkaConfig.java (imports and class Javadoc trimmed)</figcaption>
+<pre><code class="language-java">@Configuration
+public class KafkaConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(KafkaConfig.class);
+
+    @Bean
+    NewTopic customerEventsTopic(KafkaAppProperties props) {
+        return TopicBuilder.name(props.topic().customerEvents())
+                .partitions(props.topic().partitions())
+                .replicas(1)
+                .build();
+    }
+
+    /**
+     * Same partition count as the source topic: by default the recoverer publishes to the
+     * same partition number the failed record came from.
+     */
+    @Bean
+    NewTopic customerEventsDltTopic(KafkaAppProperties props) {
+        return TopicBuilder.name(props.topic().customerEventsDlt())
+                .partitions(props.topic().partitions())
+                .replicas(1)
+                .build();
+    }
+
+    /**
+     * Template used only for dead-lettering. A failed record's value is either
+     * byte[] (a poison pill: the original raw bytes, forwarded untouched) or
+     * a CustomerEvent (parsed fine but processing failed: written back as JSON),
+     * so the value serializer delegates by type.
+     * &lt;p&gt;
+     * We start from the config of Boot's auto-configured ProducerFactory, NOT from
+     * {@code KafkaProperties.buildProducerProperties()}: only the former contains the bootstrap
+     * servers resolved from {@code KafkaConnectionDetails} (e.g. a Testcontainers
+     * {@code @ServiceConnection}); the latter would still say localhost:9092.
+     */
+    @Bean
+    KafkaTemplate&lt;String, Object&gt; deadLetterKafkaTemplate(ProducerFactory&lt;?, ?&gt; bootProducerFactory) {
+        Map&lt;String, Object&gt; config = new HashMap&lt;&gt;(bootProducerFactory.getConfigurationProperties());
+        config.remove(ProducerConfig.TRANSACTIONAL_ID_CONFIG);
+
+        JacksonJsonSerializer&lt;Object&gt; json = new JacksonJsonSerializer&lt;&gt;();
+        json.setAddTypeInfo(false); // same contract as the producer: no type headers
+
+        Map&lt;Class&lt;?&gt;, Serializer&lt;?&gt;&gt; byType = new LinkedHashMap&lt;&gt;();
+        byType.put(byte[].class, new ByteArraySerializer());
+        byType.put(Object.class, json);
+
+        var producerFactory = new DefaultKafkaProducerFactory&lt;String, Object&gt;(
+                config, new StringSerializer(), new DelegatingByTypeSerializer(byType, true));
+        return new KafkaTemplate&lt;&gt;(producerFactory);
+    }
+
+    @Bean
+    DeadLetterPublishingRecoverer deadLetterPublishingRecoverer(
+            KafkaTemplate&lt;String, Object&gt; deadLetterKafkaTemplate, KafkaAppProperties props) {
+        // explicit destination: &lt;topic&gt;.DLT, same partition as the original record
+        return new DeadLetterPublishingRecoverer(deadLetterKafkaTemplate,
+                (record, exception) -&gt; {
+                    log.error("Sending record key={} offset={} to {} because: {}",
+                            record.key(), record.offset(), props.topic().customerEventsDlt(),
+                            NestedExceptionUtils.getMostSpecificCause(exception).getMessage());
+                    return new TopicPartition(props.topic().customerEventsDlt(), record.partition());
+                });
+    }
+
+    @Bean
+    DefaultErrorHandler kafkaErrorHandler(DeadLetterPublishingRecoverer recoverer, KafkaAppProperties props) {
+        KafkaAppProperties.Retry retry = props.retry();
+        var backOff = new ExponentialBackOffWithMaxRetries(retry.maxRetries());
+        backOff.setInitialInterval(retry.initialInterval().toMillis());
+        backOff.setMultiplier(retry.multiplier());
+        backOff.setMaxInterval(retry.maxInterval().toMillis());
+
+        var errorHandler = new DefaultErrorHandler(recoverer, backOff);
+        // Retrying cannot fix these - go straight to the DLT.
+        // (DeserializationException, MessageConversionException, ... are already non-retryable by default.)
+        errorHandler.addNotRetryableExceptions(IllegalArgumentException.class, NullPointerException.class);
+        errorHandler.setRetryListeners((record, ex, deliveryAttempt) -&gt;
+                log.warn("Delivery attempt {} failed for key={} offset={}: {}",
+                        deliveryAttempt, record.key(), record.offset(),
+                        NestedExceptionUtils.getMostSpecificCause(ex).getMessage()));
+        return errorHandler;
+    }
+}</code></pre></figure>
+<p>Walk through it bottom-up:</p>
+<ul>
+  <li><strong><code>DefaultErrorHandler</code></strong> is Spring Kafka's standard error handler. When the listener throws, it seeks the consumer back so the record is redelivered, waiting according to the <code>BackOff</code>. Boot's auto-configured container factory picks up a single <code>CommonErrorHandler</code> bean automatically, so we don't need a custom factory.</li>
+  <li><strong><code>ExponentialBackOffWithMaxRetries(3)</code></strong> with 1 s, ×2, capped at 10 s: waits 1 s, 2 s, 4 s. That's 3 retries, 4 attempts in total. Tests shrink this to 100 ms and 2 retries so they don't crawl.</li>
+  <li><strong>Not retryable</strong>: deserialization and conversion errors already are by default; we add <code>IllegalArgumentException</code> and <code>NullPointerException</code>, which signal bad data rather than a flaky dependency.</li>
+  <li><strong><code>DeadLetterPublishingRecoverer</code></strong> runs when retries are exhausted (or immediately for non-retryable errors). It copies the record to the DLT and adds headers describing the failure: original topic, partition, offset, exception class and message. We name the destination explicitly and keep the same partition number, which is why the DLT topic is created with the same partition count.</li>
+  <li><strong>The dead-letter template</strong> needs two value serializers. A poison pill reaches the recoverer as raw <code>byte[]</code>; a record that failed during processing arrives as a parsed <code>CustomerEvent</code>. <code>DelegatingByTypeSerializer</code> sends bytes through untouched and objects through JSON (again without type headers).</li>
+</ul>
+<div class="callout warn">
+  <p class="t">Gotcha: the DLT producer that talked to localhost</p>
+  <p>The first version built the dead-letter template from <code>KafkaProperties.buildProducerProperties()</code>. Looks reasonable. But that map only contains what's in <code>application.yml</code>. Bootstrap servers that come from a <code>KafkaConnectionDetails</code> bean, which is what Testcontainers' <code>@ServiceConnection</code> provides, aren't in it. So in tests the DLT producer tried <code>localhost:9092</code>, the recoverer failed, the poison pill was retried forever, it blocked its partition, and every later test that happened to use that partition timed out. A truly confusing afternoon. The fix: copy <code>getConfigurationProperties()</code> from Boot's own <code>ProducerFactory</code>, which has the resolved connection details.</p>
+</div>
+<div class="callout warn">
+  <p class="t">Gotcha: dead-lettering bytes as JSON</p>
+  <p>With only a JSON serializer, a poison pill's <code>byte[]</code> would be serialised as a base64 string inside quotes. Whoever reads the DLT would see <code>"e3RoaXMgaXMgbm90IGpzb24="</code> instead of the actual garbage that was sent. That's why the template delegates by type.</p>
+</div>
+
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li>In <code>KafkaConfig.java</code>, <kbd>Space</kbd><kbd>s</kbd><kbd>s</kbd> then <code>deadLetter</code> narrows to <code>deadLetterKafkaTemplate</code> and <code>deadLetterPublishingRecoverer</code></li>
+  <li><kbd>K</kbd> on <code>ExponentialBackOffWithMaxRetries</code> and <code>DelegatingByTypeSerializer</code> shows their docs without leaving the file; <kbd>g</kbd><kbd>d</kbd> opens the library source</li>
+  <li><kbd>Space</kbd><kbd>s</kbd><kbd>w</kbd> on <code>KafkaAppProperties</code> greps the project for it, so you can see where <code>app.kafka.retry.*</code> is bound</li>
+</ul></div>
+<h2 id="no-eos">Why we don't use Kafka transactions here</h2>
+<p>You might have heard that Kafka supports exactly-once semantics (EOS) with transactions, and Spring has a <code>KafkaTransactionManager</code>. So why aren't we using it? Because it solves a different problem.</p>
+<p>A Kafka transaction makes <strong>"consume from Kafka, produce to Kafka, commit the consumer offset"</strong> atomic. It's perfect for stream processing: read from topic A, write to topic B, and either both happen or neither does. But our side effect isn't a Kafka write. It's a <strong>Postgres insert</strong> (and an email). A Kafka transaction can't include a Postgres transaction. You can chain the two transaction managers so they commit one after the other, but there's still a gap between the two commits; it's best-effort ordering, not atomicity.</p>
+<p>So we'd pay for transactional producers, <code>read_committed</code> consumers, and synchronising two transaction managers, and <em>still</em> need idempotency for the gap. Instead, we use the simplest thing that's actually correct: a plain database transaction plus the inbox table. At-least-once delivery plus deduplication equals effectively-once processing.</p>
+<div class="callout theory">
+  <p class="t">Theory: where exactly-once still leaks</p>
+  <p>Look closely at <code>handle()</code>: we call <code>sender.send()</code> before the transaction commits. If the send succeeds and then the commit fails, the retry sends again. No database trick can make an external side effect atomic with a commit. Real email or SMS providers solve this from their side with an <em>idempotency key</em>: pass the <code>eventId</code>, and they'll drop a second request with the same key. Sending is at-least-once; storing is effectively-once. Be honest about which is which in your designs.</p>
+</div>
+
+<h2 id="rest">The REST API: read-only, paged, DTOs</h2>
+<p>The React and Angular Activity pages read notifications from here. The query side is deliberately separate from the command side:</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationQueryService.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * Query side (read-only). readOnly = true lets Hibernate skip dirty checking/flushes
+ * and lets the JDBC driver/DB optimise the transaction.
+ */
+@Service
+@Transactional(readOnly = true)
+public class NotificationQueryService {
+
+    static final int MAX_PAGE_SIZE = 100;
+
+    private final NotificationRepository repository;
+
+    public NotificationQueryService(NotificationRepository repository) {
+        this.repository = repository;
+    }
+
+    public List&lt;NotificationResponse&gt; findAll(int page, int size) {
+        int safePage = Math.max(page, 0);
+        int safeSize = Math.clamp(size, 1, MAX_PAGE_SIZE);
+        return repository.findAllByOrderBySentAtDescIdDesc(PageRequest.of(safePage, safeSize))
+                .stream()
+                .map(NotificationResponse::from)
+                .toList();
+    }
+
+    public List&lt;NotificationResponse&gt; findByCustomerId(Long customerId) {
+        return repository.findByCustomerIdOrderBySentAtDescIdDesc(customerId)
+                .stream()
+                .map(NotificationResponse::from)
+                .toList();
+    }
+}</code></pre></figure>
+<p>A few details I like here. <code>Math.clamp</code> (Java 21+) keeps the page size between 1 and 100, so nobody can ask for <code>size=1000000</code> and pull your whole table. The repository methods are Spring Data <strong>derived queries</strong>: the method name <code>findAllByOrderBySentAtDescIdDesc</code> <em>is</em> the query. The secondary sort on <code>id</code> makes paging stable when two notifications have the same timestamp. And entities never leave this class: <code>NotificationResponse</code> is a record <strong>DTO</strong>, so the JSON shape is an explicit choice, not whatever Hibernate happens to have loaded.</p>
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/notification/NotificationController.java (imports trimmed)</figcaption>
+<pre><code class="language-java">@RestController
+@RequestMapping("/api/v1/notifications")
+public class NotificationController {
+
+    private final NotificationQueryService queryService;
+
+    public NotificationController(NotificationQueryService queryService) {
+        this.queryService = queryService;
+    }
+
+    /**
+     * Newest first. Optional paging: {@code ?page=0&amp;size=20} (size capped at 100).
+     */
+    @GetMapping
+    public List&lt;NotificationResponse&gt; getNotifications(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size) {
+        return queryService.findAll(page, size);
+    }
+
+    @GetMapping("/customers/{customerId}")
+    public List&lt;NotificationResponse&gt; getNotificationsForCustomer(@PathVariable Long customerId) {
+        return queryService.findByCustomerId(customerId);
+    }
+}</code></pre></figure>
+<p>Separating <code>NotificationService</code> (writes) from <code>NotificationQueryService</code> (reads) is <strong>CQRS-lite</strong>: same database, same tables, but different classes with different transaction settings and different reasons to change. Full CQRS would have separate read models, maybe even a separate store; we don't need that, and it's good to know the light version exists.</p>
+
+<h2 id="security">Security: trusting someone else's tokens</h2>
+<p>The browser already has a JWT from the backend's login. We don't want a second login for notifications. So the notification service has to answer one question for every request: <em>"Was this token really issued by the backend, and is it still valid?"</em></p>
+<p>In OAuth2 vocabulary, the backend is acting as the <strong>authorization server</strong> (it issues tokens) and the notification service is a <strong>resource server</strong> (it only verifies them). Spring Security has first-class support for being a resource server, so we don't write a single filter by hand.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 340" role="img" aria-label="Trust relationship. The browser logs in at amigoscode-api, which signs a JWT with HMAC SHA-256 using the shared secret. The browser sends that token as a Bearer header to the notification-service. The notification-service verifies the signature with the same shared secret via NimbusJwtDecoder, checks expiry and issuer, and maps the scopes claim to authorities. Both services receive the secret from the JWT_SECRET environment variable.">
+  <defs>
+    <marker id="n8t1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="n8t2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box sky" x="360" y="20" width="180" height="70" rx="12"/>
+  <text class="ttl" x="450" y="50" text-anchor="middle">Browser</text>
+  <text class="sm" x="450" y="70" text-anchor="middle">React · Angular</text>
+
+  <rect class="box" x="20" y="150" width="260" height="120" rx="12"/>
+  <text class="ttl" x="36" y="176">amigoscode-api</text>
+  <text class="sm" x="36" y="194">authorization server (issues)</text>
+  <text class="lbl" x="36" y="222">jjwt: signWith(key, HS256)</text>
+  <text class="lbl" x="36" y="244">iss = https://amigoscode.com</text>
+  <text class="lbl" x="36" y="262">claim "scopes": ["ROLE_USER"]</text>
+
+  <rect class="box hl" x="620" y="150" width="260" height="120" rx="12"/>
+  <text class="ttl" x="636" y="176">notification-service</text>
+  <text class="sm" x="636" y="194">resource server (verifies)</text>
+  <text class="lbl" x="636" y="222">NimbusJwtDecoder HS256 only</text>
+  <text class="lbl" x="636" y="244">checks exp, nbf, iss</text>
+  <text class="lbl" x="636" y="262">"scopes" → authorities</text>
+
+  <rect class="box" x="330" y="286" width="240" height="44" rx="10"/>
+  <text class="lbl acc" x="450" y="306" text-anchor="middle">shared secret (JWT_SECRET)</text>
+  <text class="sm" x="450" y="322" text-anchor="middle">same bytes in both services</text>
+
+  <path class="ln" d="M360 60C200 60 150 90 150 146" marker-end="url(#n8t1)"/>
+  <text class="lbl" x="160" y="76">① POST /api/v1/auth/login</text>
+  <path class="ln dash" d="M200 146C220 110 300 90 356 80" marker-end="url(#n8t1)"/>
+  <text class="sm" x="210" y="128">② JWT in Authorization header</text>
+  <path class="ln acc" d="M540 60C700 60 750 90 750 146" marker-end="url(#n8t2)"/>
+  <text class="lbl acc" x="560" y="76">③ GET /api/v1/notifications</text>
+  <text class="sm" x="600" y="94">Authorization: Bearer eyJ…</text>
+  <path class="ln dash" d="M330 308H150V274" marker-end="url(#n8t1)"/>
+  <path class="ln dash" d="M570 308H750V274" marker-end="url(#n8t1)"/>
+  <text class="sm" x="160" y="300">signs with</text>
+  <text class="sm" x="680" y="300">verifies with</text>
+</svg>
+<figcaption>No call between the services: trust comes from the shared secret. Anyone who has the secret can mint tokens, so it must be treated like a database password and injected via the environment, never committed for production.</figcaption>
+</figure>
+
+<figure class="code"><figcaption>notification-service/src/main/java/com/amigoscode/notification/security/SecurityConfig.java (imports trimmed)</figcaption>
+<pre><code class="language-java">/**
+ * This service does not issue tokens. It is an OAuth2 Resource Server that trusts the
+ * HMAC-signed JWTs issued by the backend (amigoscode-api), using the shared secret.
+ */
+@Configuration
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        http
+                .csrf(AbstractHttpConfigurer::disable) // stateless API, no cookies
+                .cors(withDefaults())                   // uses the CorsConfigurationSource bean below
+                .sessionManagement(s -&gt; s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .authorizeHttpRequests(auth -&gt; auth
+                        .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
+                        .requestMatchers("/actuator/health", "/actuator/health/**", "/actuator/info").permitAll()
+                        .anyRequest().authenticated())
+                .oauth2ResourceServer(oauth2 -&gt; oauth2
+                        .jwt(jwt -&gt; jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())));
+        return http.build();
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder(JwtProperties props) {
+        MacAlgorithm algorithm = MacAlgorithm.from(props.macAlgorithm());
+        if (algorithm == null) {
+            throw new IllegalArgumentException("Unsupported jwt.mac-algorithm: " + props.macAlgorithm());
+        }
+        var key = new SecretKeySpec(props.secret().getBytes(StandardCharsets.UTF_8), algorithm.getName());
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(key)
+                .macAlgorithm(algorithm)
+                .build();
+
+        OAuth2TokenValidator&lt;Jwt&gt; validator = props.issuer() == null || props.issuer().isBlank()
+                ? JwtValidators.createDefault()                       // exp/nbf only
+                : JwtValidators.createDefaultWithIssuer(props.issuer());
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(validator));
+        return decoder;
+    }
+
+    /**
+     * The backend puts roles in a "scopes" claim (not the standard "scope"/"scp"),
+     * so map that claim to authorities as-is.
+     */
+    private JwtAuthenticationConverter jwtAuthenticationConverter() {
+        var authorities = new JwtGrantedAuthoritiesConverter();
+        authorities.setAuthoritiesClaimName("scopes");
+        authorities.setAuthorityPrefix("");
+        var converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(authorities);
+        return converter;
+    }
+
+    @Bean
+    CorsConfigurationSource corsConfigurationSource(CorsProperties props) {
+        var config = new CorsConfiguration();
+        config.setAllowedOrigins(props.allowedOrigins());
+        config.setAllowedMethods(List.of("GET", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setExposedHeaders(List.of("Authorization"));
+        var source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", config);
+        return source;
+    }
+}</code></pre></figure>
+<figure class="code"><figcaption>notification-service/src/main/resources/application.yml (excerpt)</figcaption>
+<pre><code class="language-yaml">app:
+  cors:
+    allowed-origins:
+      - http://localhost:3000
+      - http://localhost:5173
+      - http://localhost:4200
+
+jwt:
+  secret: ${JWT_SECRET:foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789}
+  # the backend signs explicitly with Jwts.SIG.HS256 -&gt; must match the token's "alg" header
+  mac-algorithm: ${JWT_MAC_ALGORITHM:HS256}
+  issuer: ${JWT_ISSUER:https://amigoscode.com}</code></pre></figure>
+<p>What the decoder checks on every request: the signature (HMAC-SHA256 with the shared secret), that the token's <code>alg</code> header is exactly the configured algorithm, expiry and not-before, and the issuer. Unknown algorithm names fail at <em>startup</em>, not on the first request. CORS allows only our three frontends, only <code>GET</code>, and only under <code>/api/**</code>. Preflight <code>OPTIONS</code> requests are permitted without a token, because browsers never attach credentials to them.</p>
+<div class="callout warn">
+  <p class="t">Gotcha: the HS512 trap</p>
+  <p>The default secret is <strong>67 bytes</strong> long (<code>foobar_123456789_</code> is 17 characters, three of those plus a final 16). If the backend called jjwt's <code>signWith(key)</code> without naming an algorithm, jjwt 0.12+ picks the strongest HMAC the key allows: 64 bytes or more means <strong>HS512</strong>. Spring's <code>NimbusJwtDecoder</code> configured for HS256 accepts <em>only</em> HS256, so every token would be rejected with a 401 and a rather unhelpful message. The backend now pins <code>Jwts.SIG.HS256</code>, and <a href="09-testing-events.html">Chapter 9</a>'s <code>JwtCompatibilityTest</code> demonstrates the trap so nobody "simplifies" it away. (The backend's code comment says "68-byte key". It's 67. Counting is hard.)</p>
+</div>
+<div class="callout warn">
+  <p class="t">Two more small surprises</p>
+  <p>The backend puts roles in a claim called <code>scopes</code>; Spring's default converter reads <code>scope</code> or <code>scp</code>, hence the custom <code>JwtGrantedAuthoritiesConverter</code>. And Spring Security 7's 401 response now carries <code>WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource"</code> (RFC 9728). If you assert on that header in tests, use <code>startsWith("Bearer")</code>.</p>
+</div>
+<div class="callout theory">
+  <p class="t">Theory: symmetric vs asymmetric signing</p>
+  <p>HS256 is <em>symmetric</em>: the same secret signs and verifies. That means every service that can verify tokens can also forge them. Fine for two services owned by one team; worrying for ten services owned by five teams. The grown-up version is <em>asymmetric</em> signing (RS256 or ES256): the issuer signs with a private key and publishes the public keys at a JWKS endpoint. Resource servers fetch the public keys and can verify, but never sign. Spring supports it with one line: <code>NimbusJwtDecoder.withJwkSetUri(…)</code>, or just <code>spring.security.oauth2.resourceserver.jwt.jwk-set-uri</code>. That's Mission 2.</p>
+</div>
+
+<div class="quiz" data-answer="a">
+  <p class="q">A token signed by the backend arrives with header <code>{"alg":"HS512"}</code>, signed with the correct shared secret. What does our decoder do?</p>
+  <div class="opts">
+    <button data-k="a" type="button">Rejects it: the decoder only accepts the configured algorithm, HS256</button>
+    <button data-k="b" type="button">Accepts it: the secret is right, so the signature verifies</button>
+    <button data-k="c" type="button">Accepts it, but logs a warning about the algorithm</button>
+  </div>
+  <p class="explain">Pinning the algorithm on the verifying side is a security feature (it prevents algorithm-confusion attacks), so a mismatch is a hard rejection and a 401. That's exactly why the backend has to pin HS256 when it signs.</p>
+</div>
+
+<h2 id="patterns">Every pattern in this service</h2>
+<p>We've met them one at a time. Here they are on one page, with where to find each. <a href="19-design-patterns.html">Chapter 19</a> goes deeper on all of them.</p>
+<div class="scroll">
+<table class="stack">
+  <thead><tr><th>Pattern</th><th>Where</th><th>In one sentence</th></tr></thead>
+  <tbody>
+    <tr><td><b>Idempotent Consumer / Inbox</b></td><td><code>inbox/ProcessedEvent</code>, <code>NotificationService.handle</code></td><td>Remember processed event ids in the same transaction as the effect, so duplicates are harmless.</td></tr>
+    <tr><td><b>Strategy (registry)</b></td><td><code>template/NotificationTemplate</code> + three implementations</td><td>One class per event type decides the wording; an <code>EnumMap</code> picks it at runtime.</td></tr>
+    <tr><td><b>Factory</b></td><td><code>NotificationFactory</code></td><td>One place builds a <code>Notification</code> from an event and a <code>Clock</code>, and fails fast on missing templates.</td></tr>
+    <tr><td><b>Adapter (port)</b></td><td><code>NotificationSender</code>, <code>LoggingNotificationSender</code></td><td>Delivery is behind an interface, so SMTP, SES or a test double can swap in.</td></tr>
+    <tr><td><b>Dead Letter Channel</b></td><td><code>KafkaConfig</code></td><td>Records that can't be processed go to <code>customer.events.DLT</code> instead of blocking the partition.</td></tr>
+    <tr><td><b>Retry with exponential backoff</b></td><td><code>KafkaConfig</code>, <code>app.kafka.retry.*</code></td><td>Transient failures get 1 s, 2 s, 4 s to recover; permanent ones skip the wait.</td></tr>
+    <tr><td><b>DTO</b></td><td><code>NotificationResponse</code></td><td>The API's JSON is an explicit record, never the JPA entity.</td></tr>
+    <tr><td><b>Repository</b></td><td><code>NotificationRepository</code>, <code>ProcessedEventRepository</code></td><td>Spring Data interfaces with queries derived from method names.</td></tr>
+    <tr><td><b>CQRS-lite</b></td><td><code>NotificationService</code> vs <code>NotificationQueryService</code></td><td>Writes and reads live in different classes with different transaction settings.</td></tr>
+    <tr><td><b>Database per service</b></td><td><code>docker/postgres/init.sql</code></td><td>The service owns the <code>notification</code> database; nobody else reads its tables.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2 id="checkpoint">Run it and poke it</h2>
+<div class="checkpoint">
+  <p class="t">Checkpoint: one event in, one notification out</p>
+  <p>Start the infrastructure (if <a href="07-kafka-outbox.html">Chapter 7</a>'s is still running, you're set), run the service, and send an event by hand with the console producer. The <code>1|</code> prefix is the record key, split off by <code>key.separator</code>.</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">docker compose up -d --wait db kafka kafka-ui
+cd notification-service &amp;&amp; mvn spring-boot:run      # http://localhost:8081
+
+# in another terminal: send a registration event for customer 1
+echo '1|{"eventId":"'$(uuidgen | tr A-Z a-z)'","type":"CUSTOMER_REGISTERED","customerId":1,"name":"Jamila","email":"jamila@amigoscode.com","occurredAt":"2026-12-13T10:15:30Z"}' \
+ | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server kafka:29092 \
+   --topic customer.events --reader-property parse.key=true --reader-property key.separator='|'</code></pre></figure>
+  <p>In the service log you should see the listener, the sender and the service, in that order (trimmed):</p>
+  <figure class="code"><figcaption>Expected log (shape)</figcaption>
+<pre><code class="language-bash">Received CUSTOMER_REGISTERED for customer 1 (key=1, eventId=…)
+Sending WELCOME notification to Jamila &lt;jamila@amigoscode.com&gt;: subject='Welcome to Amigoscode, Jamila!' message='Hi Jamila, thanks for registering with Amigoscode. Your account is ready to use.'
+Processed event … -&gt; Notification{id=1, eventId=…, customerId=1, type=WELCOME, to=jamila@amigoscode.com}</code></pre></figure>
+  <p>Now the API. Without a token you get a 401; with a token from the backend's login (the API from <a href="07-kafka-outbox.html">Chapter 7</a>, running on :8080, with the customer you registered there) you get the list:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">curl -i localhost:8081/api/v1/notifications           # HTTP/1.1 401
+
+TOKEN=$(curl -s -D - -o /dev/null -X POST localhost:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"jamila@amigoscode.com","password":"password"}' \
+  | awk -F': ' 'tolower($1)=="authorization"{print $2}' | tr -d '\r')
+curl -s -H "Authorization: Bearer $TOKEN" localhost:8081/api/v1/notifications</code></pre></figure>
+  <p>Finally, feed it garbage and watch it land on the DLT instead of jamming the partition:</p>
+  <figure class="code"><figcaption>Terminal</figcaption>
+<pre><code class="language-bash">echo '1|not json' | docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server kafka:29092 --topic customer.events \
+  --reader-property parse.key=true --reader-property key.separator='|'
+
+docker exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:29092 \
+  --topic customer.events.DLT --from-beginning --formatter-property print.key=true</code></pre></figure>
+  <p>The DLT consumer prints <code>1	not json</code>, and the service log shows <code>Sending record key=1 offset=… to customer.events.DLT because: Unrecognized token 'not'…</code>. Send another valid event afterwards: it's processed normally. In Kafka UI, open the DLT message's headers to see <code>kafka_dlt-exception-fqcn</code> and friends.</p>
+</div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Ctrl</kbd>+<kbd>/</kbd> opens the floating terminal for <code>docker compose up -d --wait db kafka kafka-ui</code>; <kbd>Ctrl</kbd>+<kbd>/</kbd> again hides it</li>
+  <li>For the long-running service use a split: <kbd>Space</kbd><kbd>-</kbd>, then <code>:term</code> and run <code>cd notification-service &amp;&amp; mvn spring-boot:run</code>. The log stays visible while you work above it</li>
+  <li><kbd>Esc</kbd><kbd>Esc</kbd> leaves terminal-insert mode, then <kbd>/</kbd> <code>Sending record</code> searches the log for the DLT line; <kbd>Ctrl</kbd>+<kbd>k</kbd> goes back to the window above</li>
+</ul></div>
+<div class="callout warn">
+  <p class="t">Gotcha: port 8081 or a container called postgres already taken</p>
+  <p>On the machine this was built on, another project already used host port 8081, and a stale container named <code>postgres</code> blocked <code>container_name: postgres</code>. If <code>docker compose up</code> complains, stop the other thing or change the mapping. Also: the <code>eclipse-temurin:25</code> image has no curl or wget, so the compose healthcheck for this service uses bash's <code>/dev/tcp</code> instead.</p>
+</div>
+
+<h2 id="missions">Missions</h2>
+<div class="mission">
+  <p class="t">Mission 1: a fourth event type, deployed in the right order</p>
+  <p>Add <code>CUSTOMER_PROFILE_IMAGE_UPLOADED</code>: the backend emits it from <code>uploadCustomerProfileImage</code>, and the notification service sends a "nice photo!" notification. Before you write code, answer: which service must be deployed first, and what happens to the event if you get it wrong?</p>
+  <details><summary>Hint</summary><p>What does <code>JacksonJsonDeserializer</code> do with an enum constant it doesn't know? Follow that exception through <code>ErrorHandlingDeserializer</code>. On the backend side, look at whether <code>uploadCustomerProfileImage</code> is <code>@Transactional</code> today, and remember the outbox insert is <code>MANDATORY</code>.</p></details>
+  <details><summary>Solution</summary>
+  <p><strong>Deploy the consumer first.</strong> An unknown enum value fails deserialization, which is a <code>DeserializationException</code>: not retryable, straight to the DLT. If the backend ships first, every upload event is dead-lettered until the consumer catches up (recoverable by replaying the DLT, but annoying). Consumer first means it's ready before the first event exists.</p>
+  <p>Notification service: add the enum constant to <code>CustomerEventType</code>, add <code>PROFILE_IMAGE_UPDATED</code> to <code>NotificationType</code>, and add a template. If you forget the template, <code>NotificationFactory</code> refuses to start, which is the fail-fast check paying off. Note that <code>notification.type</code> is a <code>VARCHAR(50)</code> holding the enum name, so no migration is needed.</p>
+<pre><code class="language-java">@Component
+public class ProfileImageTemplate implements NotificationTemplate {
+
+    @Override
+    public CustomerEventType eventType() { return CustomerEventType.CUSTOMER_PROFILE_IMAGE_UPLOADED; }
+
+    @Override
+    public NotificationType notificationType() { return NotificationType.PROFILE_IMAGE_UPDATED; }
+
+    @Override
+    public String subject(CustomerEvent event) {
+        return "Nice photo!";
+    }
+
+    @Override
+    public String message(CustomerEvent event) {
+        return "Hi %s, your new profile picture is live.".formatted(displayName(event));
+    }
+}</code></pre>
+  <p>Backend: add the constant to its <code>CustomerEventType</code>, make <code>uploadCustomerProfileImage</code> <code>@Transactional</code> (otherwise <code>OutboxRepository.insert</code> throws because of <code>MANDATORY</code>, which is the safety net working), and append the event after <code>updateCustomerProfileImageId</code>. Think about the S3 upload: it happens before the transaction commits and can't be rolled back. Uploading first and writing the row second means a failure leaves an orphaned image in S3 at worst, never a row pointing at a missing image. Then extend <code>NotificationFactoryTest</code>'s <code>@CsvSource</code> with the new row.</p>
+  </details>
+</div>
+
+<div class="mission">
+  <p class="t">Mission 2: upgrade to asymmetric tokens (RS256 + JWKS)</p>
+  <p>Remove the shared secret from the notification service entirely. The backend signs with an RSA private key and publishes its public key at <code>GET /.well-known/jwks.json</code>; the notification service verifies using that endpoint. Afterwards, the notification service should be unable to mint a valid token even if it wanted to.</p>
+  <details><summary>Hint</summary><p>Backend: generate an RSA key pair at startup (or load it from config), sign with <code>Jwts.SIG.RS256</code> and the private key, and expose the public key as a JWK set (Nimbus, already on the classpath via Spring Security's OAuth2 modules, has <code>RSAKey</code> and <code>JWKSet</code>). Remember to <code>permitAll</code> the JWKS path. Notification service: replace the custom <code>JwtDecoder</code> bean with <code>NimbusJwtDecoder.withJwkSetUri(...)</code>, keep the issuer validator. Update <code>BackendJwt</code> in the tests.</p></details>
+  <details><summary>Solution (notification-service side)</summary>
+<pre><code class="language-java">@Bean
+JwtDecoder jwtDecoder(@Value("${jwt.jwk-set-uri}") String jwkSetUri, JwtProperties props) {
+    NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(jwkSetUri)
+            .jwsAlgorithm(SignatureAlgorithm.RS256)
+            .build();
+    decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(props.issuer()));
+    return decoder;
+}
+// application.yml:  jwt.jwk-set-uri: ${JWT_JWK_SET_URI:http://localhost:8080/.well-known/jwks.json}</code></pre>
+  <p>One possible approach, not code from the repo. Nimbus caches the key set and refetches it when it sees an unknown <code>kid</code>, which makes key rotation painless: publish the new key alongside the old one, switch signing, remove the old key after the longest token lifetime. Bonus: rewrite <code>JwtCompatibilityTest</code> to sign with a test RSA key and serve its JWK set from a tiny <code>MockWebServer</code> or a stubbed <code>JWKSource</code>.</p>
+  </details>
+</div>
+
+<p>We've written a lot of code that only proves itself under failure: duplicates, poison pills, rollbacks, wrong algorithms. Untested failure handling is just hope. In <a href="09-testing-events.html">Chapter 9</a> we prove every one of those paths against real Kafka and real Postgres.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

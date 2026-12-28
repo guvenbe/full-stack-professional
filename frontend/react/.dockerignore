@@ -3,3 +3,7 @@ Dockerfile
 .env
 .dockerignore
 .DS_Store
+dist
+coverage
+playwright-report
+test-results
