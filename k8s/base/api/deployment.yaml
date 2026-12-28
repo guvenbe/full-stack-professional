@@ -1,0 +1,144 @@
+# amigoscode-api (backend/): stateless, so a Deployment with 2 replicas.
+# Image built by Jib (scripts/up.sh): eclipse-temurin:25 base, no shell tools.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amigoscode-api
+  labels:
+    app.kubernetes.io/name: amigoscode-api
+    app.kubernetes.io/component: api
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: amigoscode-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # start one new pod at a time ...
+      maxUnavailable: 0  # ... and never drop below the desired count while doing it
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: amigoscode-api
+        app.kubernetes.io/component: api
+        amigoscode.dev/db-client: "true"   # allowed through the Postgres NetworkPolicy
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      # spread the replicas over the nodes (best effort, never blocks scheduling)
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: amigoscode-api
+      securityContext:
+        # Jib images run as root unless told otherwise; the app only needs /tmp,
+        # so run as uid 1000 ("ubuntu" in eclipse-temurin) with a read-only root fs.
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: amigoscode/amigoscode-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/customer
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                configMapKeyRef:
+                  name: amigoscode-config
+                  key: SPRING_DATASOURCE_USERNAME
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: amigoscode-secrets
+                  key: SPRING_DATASOURCE_PASSWORD
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: amigoscode-secrets
+                  key: JWT_SECRET
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                configMapKeyRef:
+                  name: amigoscode-config
+                  key: KAFKA_BOOTSTRAP_SERVERS
+            - name: DEPLOYMENT_ENVIRONMENT
+              valueFrom:
+                configMapKeyRef:
+                  name: amigoscode-config
+                  key: DEPLOYMENT_ENVIRONMENT
+            - name: OBSERVABILITY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: amigoscode-config
+                  key: OBSERVABILITY_ENABLED
+            # The api is useless without its database: count the DB in the readiness group,
+            # so a pod that loses Postgres leaves the Service instead of answering 500s.
+            # (Never do this for liveness: a DB outage would restart every pod for nothing.)
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: readinessState,db
+            # The JVM sizes its heap from the container memory limit. SerialGC and a small
+            # code cache keep a laptop cluster small; ExitOnOutOfMemoryError lets Kubernetes restart us.
+            - name: JAVA_TOOL_OPTIONS
+              value: >-
+                -XX:MaxRAMPercentage=60 -XX:+UseSerialGC -Xss512k
+                -XX:ReservedCodeCacheSize=64m -XX:+ExitOnOutOfMemoryError
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # /actuator/health/liveness and /readiness: Spring Boot 4.2 exposes these probe groups
+          # out of the box (checked: even without KUBERNETES_SERVICE_HOST). Older Boot versions
+          # only did so on Kubernetes or with management.endpoint.health.probes.enabled=true.
+          startupProbe:          # slow JVM start: up to 5 minutes before liveness takes over
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:        # "send me traffic?" -> failing removes the pod from the Service
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:         # "am I stuck?" -> failing restarts the container
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # give the gateway a moment to stop routing to us before Spring starts its
+            # graceful shutdown (native sleep action: no shell needed in the image)
+            preStop:
+              sleep:
+                seconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

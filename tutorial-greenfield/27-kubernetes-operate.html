@@ -1,0 +1,1299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 27: Operating it on kind · Full Stack Greenfield</title>
+<meta name="claude:search" content="Hands-on Kubernetes on a real kind cluster, every output from one live run: day-2 operations, a first-10-minutes kubectl cheat sheet, up.sh step by step (kind create, Envoy Gateway, metrics-server, Jib and nginx images, kind load, apply), pods crash-looping until Postgres is ready (Kubernetes has no depends_on), the namespace bug the validators missed, the smoke test through the Gateway, scaling up, down and to zero with EndpointSlices and a 503, notification-service at 5 replicas against 3 Kafka partitions, the HPA scaling 2 to 5 and back under load with metrics-server and a tuned behavior window, self-healing (delete a pod, kill 1, readiness without restarts), rolling update, rollout history and undo, a bad image stalling safely, drain, cordon, uncordon and the PodDisruptionBudget, a local-path volume pinning kafka-0 to its node, NetworkPolicy blocked and allowed, Postgres data surviving a pod delete, logs, exec, port-forward, events, kubectl debug and explain, OOMKilled exit 137 versus SIGTERM 143, a troubleshooting flowchart, the local-full overlay with the assistant and the Rust pipeline, the CI kind-smoke job, what changes in production (EKS, GKE, AKS, load balancers, storage classes, External Secrets, Argo CD, Flux), and clean-up.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part F · Kubernetes</p>
+    <p class="kicker">Chapter 27</p>
+    <h1>Operating it on kind: deploy, scale, heal, roll back</h1>
+    <p class="lede">Chapter 26 explained the objects. Now we drive a real three-node cluster: start it, deploy the system, watch it crash and recover on its own, scale it by hand and by load, break it on purpose in a dozen ways, and debug it. Every output in this chapter comes from one live session on the course machine.</p>
+    <div class="meta"><span>~3 h</span><span>Kubernetes v1.37</span><span>kind v0.33</span><span>Envoy Gateway v1.10.1</span><span>metrics-server v0.9.2</span><span>real cluster</span><span>~4 GB Docker memory</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The day-2 loop around kubectl: deploy, scale, heal, roll back, and back to deploy. Kubectl sits in the middle; heal is highlighted because the cluster does it by itself.">
+      <defs>
+        <marker id="g27h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="185" y="20" width="150" height="60" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="360" y="135" width="150" height="60" rx="12" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <rect x="185" y="250" width="150" height="60" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="10" y="135" width="150" height="60" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="205" y="140" width="110" height="50" rx="25" fill="rgb(255 255 255 / .2)"/>
+        <path d="M335 60C390 70 425 100 432 130" marker-end="url(#g27h-a)"/>
+        <path d="M432 195C425 230 390 262 339 272" marker-end="url(#g27h-a)"/>
+        <path d="M185 272C130 262 95 230 88 199" marker-end="url(#g27h-a)"/>
+        <path d="M88 135C95 100 130 70 181 60" marker-end="url(#g27h-a)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,Inter,sans-serif" text-anchor="middle">
+        <text x="260" y="50" font-size="16" font-weight="600">deploy</text>
+        <text x="260" y="68" font-size="11">kubectl apply -k</text>
+        <text x="435" y="165" font-size="16" font-weight="600">heal</text>
+        <text x="435" y="183" font-size="11">the cluster does it</text>
+        <text x="260" y="280" font-size="16" font-weight="600">roll back</text>
+        <text x="260" y="298" font-size="11">kubectl rollout undo</text>
+        <text x="85" y="165" font-size="16" font-weight="600">scale</text>
+        <text x="85" y="183" font-size="11">kubectl scale / HPA</text>
+        <text x="260" y="170" font-size="14" font-weight="600">kubectl</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: day 2</h2>
+<p>People who run software talk about <strong>day 0, day 1 and day 2</strong>. Day 0 is design: what we did in <a href="26-kubernetes-basics.html">Chapter 26</a>, deciding which objects we need and writing the YAML. Day 1 is the first deployment. Day 2 is <em>every day after that</em>: scaling up for a busy afternoon, scaling down at night, replacing a crashed pod, shipping a new version, rolling it back when it's broken, patching a node, and working out why something is red at 3 am. Day 2 never ends, and it's where you'll spend most of your time with Kubernetes.</p>
+<p>An analogy: building a house is day 0 and day 1. Living in it is day 2: the boiler breaks, guests arrive, a pipe leaks, you redecorate one room without moving out. A good house makes those things easy. A good Kubernetes setup does the same for software, and this chapter is a tour of the house with all the taps turned on.</p>
+<p>So there's no new YAML in this chapter. The <em>design</em> here is the set of operations you need to be able to do, safely and quickly, and the habits that make them safe:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Operation</th><th>The question it answers</th><th>The tool</th><th>Section</th></tr></thead>
+<tbody>
+<tr><td>Deploy</td><td>Is the system running, end to end?</td><td><code>up.sh</code>, <code>kubectl apply -k</code>, <code>smoke.sh</code></td><td><a href="#up">Start</a>, <a href="#smoke">smoke test</a></td></tr>
+<tr><td>Scale</td><td>Do we have the right number of copies for the load?</td><td><code>kubectl scale</code>, the HPA</td><td><a href="#scaling">Scaling</a>, <a href="#hpa">HPA</a></td></tr>
+<tr><td>Heal</td><td>What happens when something dies?</td><td>nothing: the controllers and probes</td><td><a href="#self-heal">Self-healing</a></td></tr>
+<tr><td>Change</td><td>Can we ship a new version, and undo it?</td><td><code>kubectl rollout</code></td><td><a href="#rollout">Rollouts</a></td></tr>
+<tr><td>Maintain</td><td>Can we take a node away without an outage?</td><td><code>kubectl drain</code>, PDB</td><td><a href="#drain">Drain</a></td></tr>
+<tr><td>Protect</td><td>Who may talk to whom? Does data survive?</td><td>NetworkPolicy, PVCs</td><td><a href="#netpol">NetworkPolicy</a>, <a href="#pvc">volumes</a></td></tr>
+<tr><td>Debug</td><td>Why is it red?</td><td><code>logs</code>, <code>describe</code>, <code>events</code>, <code>exec</code>, <code>debug</code></td><td><a href="#debugging">Debugging</a>, <a href="#flowchart">flowchart</a></td></tr>
+</tbody></table></div>
+<p>Here's the cluster we'll operate, as it really was right after <code>up.sh</code> finished. Pod placement is from <code>kubectl get pods -o wide</code> in the live run; the scheduler chose it, not us.</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 470" role="img" aria-label="The kind cluster fsp right after up.sh. On the laptop, 127.0.0.1 port 8800 is mapped to NodePort 30080 on the control-plane node. The control-plane node runs the API server, etcd, the scheduler, the controller manager and CoreDNS, and has a NoSchedule taint so no app pods run there. Worker fsp-worker runs one api pod, kafka-0 with its local volume data-kafka-0, and the Envoy Gateway controller. Worker fsp-worker2 runs the second api pod, notification-service, react, angular, postgres-0 with its local volume data-postgres-0, and the Envoy proxy that receives the traffic. Traffic goes from the NodePort to the Envoy proxy on fsp-worker2 and from there to the pods.">
+  <defs>
+    <marker id="g27d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g27d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="20" width="200" height="60" rx="10"/>
+  <text class="ttl" x="120" y="46" text-anchor="middle">your laptop</text>
+  <text class="sm" x="120" y="66" text-anchor="middle">127.0.0.1:8800</text>
+  <rect class="box" x="20" y="110" width="200" height="330" rx="14"/>
+  <text class="ttl" x="40" y="136">fsp-control-plane</text>
+  <text class="sm" x="40" y="154">taint: control-plane:NoSchedule</text>
+  <rect class="box" x="36" y="168" width="168" height="28" rx="6"/><text class="sm" x="120" y="187" text-anchor="middle">API server · etcd</text>
+  <rect class="box" x="36" y="204" width="168" height="28" rx="6"/><text class="sm" x="120" y="223" text-anchor="middle">scheduler · controllers</text>
+  <rect class="box" x="36" y="240" width="168" height="28" rx="6"/><text class="sm" x="120" y="259" text-anchor="middle">CoreDNS</text>
+  <rect class="box hl" x="36" y="300" width="168" height="44" rx="6"/><text class="lbl" x="120" y="320" text-anchor="middle">NodePort 30080</text><text class="sm" x="120" y="336" text-anchor="middle">(kind extraPortMappings)</text>
+  <text class="sm" x="120" y="372" text-anchor="middle">no app pods here</text>
+  <path class="ln acc" d="M120 80V296" marker-end="url(#g27d1-b)"/>
+  <rect class="box" x="250" y="110" width="300" height="330" rx="14"/>
+  <text class="ttl" x="270" y="136">fsp-worker</text>
+  <rect class="box sky" x="266" y="152" width="268" height="40" rx="8"/><text class="lbl" x="400" y="177" text-anchor="middle">amigoscode-api (pod 1 of 2)</text>
+  <rect class="box sky" x="266" y="202" width="268" height="40" rx="8"/><text class="lbl" x="400" y="227" text-anchor="middle">kafka-0</text>
+  <rect class="box" x="296" y="250" width="208" height="30" rx="6" style="stroke-dasharray:5 4"/><text class="sm" x="400" y="270" text-anchor="middle">volume data-kafka-0 (this node's disk)</text>
+  <rect class="box" x="266" y="292" width="268" height="40" rx="8"/><text class="lbl" x="400" y="317" text-anchor="middle">envoy-gateway (controller)</text>
+  <rect class="box" x="580" y="110" width="300" height="330" rx="14"/>
+  <text class="ttl" x="600" y="136">fsp-worker2</text>
+  <rect class="box hl" x="596" y="152" width="268" height="40" rx="8"/><text class="lbl" x="730" y="177" text-anchor="middle">Envoy proxy (the Gateway)</text>
+  <rect class="box sky" x="596" y="200" width="268" height="34" rx="8"/><text class="lbl" x="730" y="222" text-anchor="middle">amigoscode-api (pod 2 of 2)</text>
+  <rect class="box sky" x="596" y="240" width="268" height="34" rx="8"/><text class="lbl" x="730" y="262" text-anchor="middle">notification-service</text>
+  <rect class="box sky" x="596" y="280" width="130" height="34" rx="8"/><text class="lbl" x="661" y="302" text-anchor="middle">react</text>
+  <rect class="box sky" x="734" y="280" width="130" height="34" rx="8"/><text class="lbl" x="799" y="302" text-anchor="middle">angular</text>
+  <rect class="box sky" x="596" y="320" width="268" height="34" rx="8"/><text class="lbl" x="730" y="342" text-anchor="middle">postgres-0</text>
+  <rect class="box" x="626" y="362" width="208" height="30" rx="6" style="stroke-dasharray:5 4"/><text class="sm" x="730" y="382" text-anchor="middle">volume data-postgres-0</text>
+  <path class="ln acc" d="M204 322C400 322 420 90 590 168" marker-end="url(#g27d1-b)"/>
+  <text class="sm" x="380" y="96">kube-proxy forwards the NodePort to the Envoy pod</text>
+  <path class="ln dash" d="M596 172C560 172 560 172 538 172" marker-end="url(#g27d1-a)"/>
+  <text class="sm" x="266" y="420">Envoy sends each request to a Ready pod behind a Service, on any node</text>
+</svg>
+<figcaption>The real placement after <code>up.sh</code> (from the live run's <code>get pods -o wide</code>; metrics-server and the other kube-system pods are left out). Two things to remember for later: the two api pods are on different nodes thanks to the topology spread, and each StatefulSet volume lives on <em>one node's disk</em>. That second fact will surprise us when we <a href="#drain">drain a node</a>.</figcaption>
+</figure>
+<div class="callout theory"><p class="t">How this chapter was made, and what "real run" means here</p><p>Everything labelled <strong>real run</strong> was produced on 27 December 2026 between 21:11 and 21:52, on an Apple Silicon Mac with Docker Desktop's VM set to 15.8 GB, on a kind cluster named <code>fsp</code> with its own kubeconfig. I trimmed long lines and repeated lines and say so in each caption, and I shortened generated pod names in the prose (<code>amigoscode-api-…-6gghs</code>). A few outputs were captured again later in the same evening while the cluster was still running; those captions say "captured later". Where something was <em>not</em> run (the CI job, the production section, some exercise solutions), I say so plainly.</p></div>
+<div class="callout senior"><p class="t">Senior's note: day 2 is a skill, not a phase</p><p>Juniors often think the job is done when the deployment goes green. Seniors know the deployment going green is the <em>start</em> of the job. The things that separate a calm on-call week from a terrible one are all day-2 habits: you know what normal looks like (how many restarts, how much memory, how long a rollout takes), you've practised the scary operations on a cluster where nothing matters, and you read events before you guess. That's exactly what we'll do here, on a cluster where nothing matters.</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Learn the ten <code>kubectl</code> commands you'll use every day, and set up the shell so they're short.</li>
+  <li>Start the cluster with <code>up.sh</code>, one step at a time, and watch the pods come up (and crash, and recover).</li>
+  <li>Prove the system works end to end with the smoke test through the Gateway.</li>
+  <li>Scale by hand (up, down, to zero) and by load with the HPA.</li>
+  <li>Break things on purpose: delete pods, kill processes, stop the database, ship a bad image, drain nodes, run out of memory. Watch Kubernetes heal what it can, and learn to read what it can't.</li>
+  <li>Test the NetworkPolicy and the volumes for real, run the full overlay with the assistant and the Rust pipeline, and see what changes in production.</li>
+</ul>
+<p><strong>Done</strong> means: <code>k8s/scripts/smoke.sh</code> prints <code>SMOKE TEST PASSED</code> against your own cluster, you've done at least the scaling, self-healing and rollout steps yourself, and you can walk the <a href="#flowchart">troubleshooting flowchart</a> for any red pod. At the end, <code>down.sh</code> deletes everything.</p>
+<div class="callout warn"><p class="t">Before you start: give Docker enough memory (measured, not guessed)</p><p>kind's nodes are containers inside Docker's VM, so the whole cluster has to fit in that VM's memory. In <a href="26-kubernetes-basics.html#plan">Chapter 26</a> you saw what happens when it doesn't: the first attempt, on an 8 GB VM that was already busy, made the API server stop answering (<code>TLS handshake timeout</code>). For this run the VM was raised to 15.8 GB, and the cost of the <code>local</code> overlay was measured: <strong>the VM's used memory went from 1.4 GB to 5.2 GB, about 3.8 GB for the cluster</strong>. <code>local-full</code> added about 1.5 GB more (VM at 6.6 GB). <code>k8s/README.md</code> turns that into a budget: <strong>4 GB free for <code>local</code>, 6 GB for <code>local-full</code></strong>. Check first:</p>
+<pre><code class="language-text">$ docker info --format 'MemTotal={{.MemTotal}} NCPU={{.NCPU}}'
+MemTotal=17009541120 NCPU=10
+$ docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}' fsp-control-plane fsp-worker fsp-worker2
+NAME                MEM USAGE / LIMIT
+fsp-control-plane   1.593GiB / 15.84GiB
+fsp-worker          1.216GiB / 15.84GiB
+fsp-worker2         1.552GiB / 15.84GiB</code></pre>
+<p>(Captured later, with <code>local</code> running after an evening of experiments: about 4.4 GiB for the three nodes, a bit above the 3.8 GB measured right after start-up. Memory grows as caches and logs fill; that's why the budget has headroom.) Docker Desktop: Settings, Resources, Memory. If you can't spare 4 GB, read this chapter without a cluster; every output is here.</p></div>
+<p>You need Docker, kind, kubectl, JDK 25 and Maven (Jib builds the Spring images), curl and jq, the same list as <code>k8s/README.md</code>. If you already have other clusters, keep this one separate, exactly as the live run did:</p>
+<figure class="code"><figcaption>Terminal, repo root: a separate kubeconfig for this cluster (from k8s/README.md)</figcaption>
+<pre><code class="language-bash">export CLUSTER_NAME=fsp KUBECONFIG=$PWD/fsp.kubeconfig
+k() { kubectl --context kind-fsp -n amigoscode "$@"; }   # a shell FUNCTION, not a variable (see below)</code></pre></figure>
+<p>With <code>KUBECONFIG</code> set, kind writes the new cluster's credentials into that file and never touches <code>~/.kube/config</code>. From now on, <code>k get pods</code> in this chapter means <code>kubectl --context kind-fsp -n amigoscode get pods</code>. The <code>--context</code> pins every command to <em>this</em> cluster, whatever else is in your kubeconfig. That habit has saved many people from running a delete against production.</p>
+
+<h2 id="first-10">Your first 10 minutes with kubectl</h2>
+<p><code>kubectl</code> is a client for the API server, nothing more. Almost every command is <strong>a verb plus a noun</strong>: <code>get pods</code>, <code>describe pod postgres-0</code>, <code>delete pod …</code>, <code>scale deployment/amigoscode-api</code>. Learn the verbs below and you can drive any cluster. Analogy: a TV remote. Ten buttons do 95% of the work; the rest you look up when you need them.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Command</th><th>What it does</th><th>Use it when</th></tr></thead>
+<tbody>
+<tr><td><code>k get pods -o wide</code></td><td>Lists pods with status, restarts, IP and node. Add <code>-w</code> to <strong>watch</strong> changes live, <code>-l key=value</code> to filter by label.</td><td>Always first. "What's running, where, and is it happy?"</td></tr>
+<tr><td><code>k describe pod &lt;name&gt;</code></td><td>Everything about one object, with its <strong>Events</strong> at the bottom: scheduling, pulls, probe failures, kills.</td><td>A pod is Pending, crash-looping, or not Ready.</td></tr>
+<tr><td><code>k logs &lt;pod&gt;</code></td><td>The container's stdout. <code>--previous</code> shows the <em>last crashed</em> container's log; <code>-f</code> follows; <code>-l</code> with <code>--prefix</code> reads all pods of an app.</td><td>The app itself says what's wrong.</td></tr>
+<tr><td><code>k get events --sort-by=.lastTimestamp</code></td><td>The namespace's recent history, newest last.</td><td>"What just happened?"</td></tr>
+<tr><td><code>k apply -k k8s/overlays/local</code></td><td>Sends the desired state. Safe to repeat: unchanged objects stay unchanged.</td><td>Deploying, or putting things back after experiments.</td></tr>
+<tr><td><code>k scale deploy/&lt;name&gt; --replicas=N</code></td><td>Changes the replica count right now.</td><td>Manual scaling (not with an HPA attached, as we'll see).</td></tr>
+<tr><td><code>k rollout status|history|undo|restart</code></td><td>Watches, lists, reverts or restarts a Deployment's rollouts.</td><td>Shipping and un-shipping versions.</td></tr>
+<tr><td><code>k exec -it &lt;pod&gt; -- sh</code></td><td>Runs a command inside a running container.</td><td>Looking around inside (if the image has a shell).</td></tr>
+<tr><td><code>k port-forward svc/&lt;name&gt; 18080:8080</code></td><td>Tunnels a local port to a Service or pod.</td><td>Calling something that isn't exposed through the Gateway.</td></tr>
+<tr><td><code>k top pods</code> / <code>kubectl top nodes</code></td><td>Current CPU and memory, from metrics-server.</td><td>"Is it busy? Is it near its limit?"</td></tr>
+<tr><td><code>kubectl explain &lt;kind.field&gt;</code></td><td>The documentation of any field, from your cluster's own schema.</td><td>"What does this field mean, and what's its default?"</td></tr>
+<tr><td><code>k debug &lt;pod&gt; --image=busybox:1.38.0 …</code></td><td>Adds a temporary debugging container next to yours.</td><td>The image has no shell or tools (our JVM images).</td></tr>
+</tbody></table></div>
+<p>Kinds have short names, and the cluster will tell you which (real run, trimmed to ours):</p>
+<figure class="code"><figcaption>Real run (captured later): kubectl api-resources, filtered to the kinds we use</figcaption>
+<pre><code class="language-text">NAME                       SHORTNAMES   APIVERSION              NAMESPACED   KIND
+persistentvolumeclaims     pvc          v1                      true         PersistentVolumeClaim
+pods                       po           v1                      true         Pod
+services                   svc          v1                      true         Service
+deployments                deploy       apps/v1                 true         Deployment
+statefulsets               sts          apps/v1                 true         StatefulSet
+horizontalpodautoscalers   hpa          autoscaling/v2          true         HorizontalPodAutoscaler
+endpointslices                          discovery.k8s.io/v1     true         EndpointSlice
+networkpolicies            netpol       networking.k8s.io/v1    true         NetworkPolicy
+poddisruptionbudgets       pdb          policy/v1               true         PodDisruptionBudget</code></pre></figure>
+<p>Three reading habits for <code>get pods</code> output, because you'll stare at it a lot: <strong>READY</strong> <code>1/1</code> means the readiness probe passes (traffic may come); <code>0/1</code> with <code>Running</code> means "started, but not ready yet". <strong>RESTARTS</strong> counts how many times the kubelet restarted a container <em>inside the same pod</em>; a new pod starts at 0 again. <strong>STATUS</strong> is a summary, and the interesting ones are <code>Pending</code> (no node yet), <code>ContainerCreating</code>, <code>ImagePullBackOff</code>, <code>CrashLoopBackOff</code>, <code>OOMKilled</code>, <code>Terminating</code>. We'll meet every one of them for real in this chapter.</p>
+<div class="callout shortcut"><p class="t">Shortcut: make <code>k</code> a shell function, and watch out for zsh</p><p>macOS's default shell is zsh, and zsh doesn't split a variable into words. So the tempting <code>K="kubectl --context kind-fsp"; $K get pods</code> fails. I fell into it myself while writing this chapter (real run, zsh):</p>
+<pre><code class="language-text">$ K="kubectl --context kind-fsp"; $K -n amigoscode get endpointslices
+(eval):2: command not found: kubectl --context kind-fsp</code></pre>
+<p>zsh looked for a program literally called <code>kubectl --context kind-fsp</code>. A function works in every shell: <code>k() { kubectl --context kind-fsp -n amigoscode "$@"; }</code>. The <code>"$@"</code> passes your arguments through untouched. Put it in <code>~/.zshrc</code>, add <code>source &lt;(kubectl completion zsh)</code> for Tab completion of kinds and names, and you're set. Our scripts in <code>k8s/scripts/</code> define the same kind of <code>k()</code> function in <code>env.sh</code> and run under bash (<code>#!/usr/bin/env bash</code>), so they aren't affected. A second zsh trap appears in the <a href="#local-full">full overlay</a> step.</p></div>
+
+<h2 id="up">Start the cluster: <code>up.sh</code>, step by step</h2>
+<p><code>k8s/scripts/up.sh</code> takes you from nothing to the whole app in one command. It does five things, and it's worth knowing each one, because each can fail on its own:</p>
+<figure class="code"><figcaption>k8s/scripts/up.sh (the header comment)</figcaption>
+<pre><code class="language-bash"># One command from nothing to the whole app on a local kind cluster:
+#   1. create the kind cluster (1 control-plane + 2 workers)
+#   2. install Envoy Gateway (Gateway API) and metrics-server, pinned versions
+#   3. build the images (Jib for Spring, docker build for the frontends/Rust)
+#   4. `kind load` them into the nodes (no registry needed)
+#   5. kubectl apply -k the overlay and wait until everything is Ready</code></pre></figure>
+<p>The whole run took <strong>3 minutes 24 seconds</strong> (the images had been built once before, so the Maven and npm caches were warm). Here it is, step by step.</p>
+<ol class="steps">
+<li><h4>Create the cluster</h4>
+<figure class="code"><figcaption>k8s/scripts/up.sh (step 1)</figcaption>
+<pre><code class="language-bash">if kind get clusters 2&gt;/dev/null | grep -qx "$CLUSTER_NAME"; then
+  log "kind cluster '$CLUSTER_NAME' already exists"
+  kind export kubeconfig --name "$CLUSTER_NAME" ${KIND_KUBECONFIG_ARGS[@]+"${KIND_KUBECONFIG_ARGS[@]}"} &gt;/dev/null
+else
+  log "creating kind cluster '$CLUSTER_NAME'"
+  kind create cluster --name "$CLUSTER_NAME" --config "$K8S_DIR/kind-config.yaml" \
+    ${KIND_KUBECONFIG_ARGS[@]+"${KIND_KUBECONFIG_ARGS[@]}"} --wait 120s
+fi
+k get nodes -o wide</code></pre></figure>
+<figure class="code"><figcaption>Real run: CLUSTER_NAME=fsp KUBECONFIG=… k8s/scripts/up.sh, step 1 (emoji and the hint lines trimmed; node columns trimmed)</figcaption>
+<pre><code class="language-text">==&gt; creating kind cluster 'fsp'
+Creating cluster "fsp" ...
+ ✓ Ensuring node image (kindest/node:v1.37.0)
+ ✓ Preparing nodes
+ ✓ Writing configuration
+ ✓ Starting control-plane
+ ✓ Installing CNI
+ ✓ Installing StorageClass
+ ✓ Joining worker nodes
+ ✓ Waiting ≤ 2m0s for control-plane = Ready
+ • Ready after 10s
+Set kubectl context to "kind-fsp"
+NAME                STATUS     ROLES           AGE   VERSION   INTERNAL-IP
+fsp-control-plane   Ready      control-plane   21s   v1.37.0   172.27.0.7
+fsp-worker          NotReady   &lt;none&gt;          11s   v1.37.0   172.27.0.6
+fsp-worker2         NotReady   &lt;none&gt;          11s   v1.37.0   172.27.0.5</code></pre></figure>
+<p><strong>What just happened.</strong> kind started three Docker containers, each one a complete Kubernetes "machine" (the pinned <code>kindest/node:v1.37.0</code> image), ran <code>kubeadm</code> inside the first to create the control plane, installed the network plugin (kindnet: the "roads" from <a href="26-kubernetes-basics.html#architecture">Chapter 26</a>) and the <code>standard</code> StorageClass, and joined the other two as workers. The workers say <code>NotReady</code> for a few seconds: a node is only Ready once its network plugin is running. That's normal. The <code>if</code> makes the script safe to run twice: an existing cluster is reused.</p>
+<p><strong>Why "Ready after 10s" matters.</strong> On the starved 8 GB VM in Chapter 26 the same line said <code>Ready after 2m10s</code>. Slow start-up is the first sign of a VM that's short of memory; if you see minutes here, stop and check <code>docker stats</code> before going on.</p></li>
+
+<li><h4>Install the add-ons: Envoy Gateway and metrics-server</h4>
+<figure class="code"><figcaption>k8s/scripts/up.sh (step 2)</figcaption>
+<pre><code class="language-bash">log "Envoy Gateway $ENVOY_GATEWAY_VERSION (Gateway API CRDs + controller)"
+# server-side apply: the CRDs are too big for the client-side "last-applied" annotation
+k apply --server-side --force-conflicts \
+  -f "https://github.com/envoyproxy/gateway/releases/download/$ENVOY_GATEWAY_VERSION/install.yaml" &gt;/dev/null
+k -n envoy-gateway-system rollout status deployment/envoy-gateway --timeout=180s
+k apply -f "$K8S_DIR/platform/envoy-gateway-kind.yaml"
+
+log "metrics-server $METRICS_SERVER_VERSION"
+k apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml" &gt;/dev/null
+# kind's kubelets serve self-signed certificates: tell metrics-server to accept them
+if ! k -n kube-system get deployment metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q kubelet-insecure-tls; then
+  k -n kube-system patch deployment metrics-server --type=json \
+    -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+fi</code></pre></figure>
+<figure class="code"><figcaption>Real run: up.sh, step 2</figcaption>
+<pre><code class="language-text">==&gt; Envoy Gateway v1.10.1 (Gateway API CRDs + controller)
+Waiting for deployment "envoy-gateway" rollout to finish: 0 of 1 updated replicas are available...
+deployment "envoy-gateway" successfully rolled out
+gatewayclass.gateway.networking.k8s.io/eg created
+envoyproxy.gateway.envoyproxy.io/kind-nodeport created
+
+==&gt; metrics-server v0.9.2
+deployment.apps/metrics-server patched</code></pre></figure>
+<p><strong>What just happened.</strong> A bare cluster can't do two things we need. It has no implementation of Gateway API (the objects exist as a standard, but somebody has to turn a Gateway into a real proxy), and it has no CPU and memory numbers (<code>kubectl top</code> and the HPA need them). So the script installs <strong>Envoy Gateway</strong>, the controller that watches our Gateway and HTTPRoutes and runs an Envoy proxy for them, then our cluster-level settings from <code>k8s/platform/</code> (the GatewayClass <code>eg</code> and the NodePort 30080 setup you read in <a href="26-kubernetes-basics.html#m-gateway">Chapter 26</a>), and <strong>metrics-server</strong>, which asks every kubelet for usage numbers every 15 seconds.</p>
+<p><strong>Why the patch.</strong> metrics-server talks to each kubelet over HTTPS and, by default, insists on a certificate it can verify. kind's kubelets use self-signed ones, so the script adds <code>--kubelet-insecure-tls</code>. Fine on a laptop; on a real cluster you'd give the kubelets proper certificates instead. The <code>if</code> keeps the patch from being added twice on a re-run. Both add-ons are pinned (<code>v1.10.1</code>, <code>v0.9.2</code> in <code>env.sh</code>), so the cluster you build next month is the same one.</p></li>
+
+<li><h4>Build the images</h4>
+<p><code>up.sh</code> calls <code>k8s/scripts/build-images.sh</code>, which builds the four images of the <code>local</code> overlay with the tag <code>local</code> (how each is built is in <a href="26-kubernetes-basics.html#m-images">Chapter 26</a>):</p>
+<figure class="code"><figcaption>Real run: up.sh, step 3 (Maven's sun.misc.Unsafe warnings trimmed)</figcaption>
+<pre><code class="language-text">==&gt; build amigoscode/amigoscode-api:local
+    built in 13s, 577 MB
+==&gt; build amigoscode/notification-service:local
+    built in 7s, 529 MB
+==&gt; build amigoscode/amigoscode-react:local
+    built in 3s, 62 MB
+==&gt; build amigoscode/amigoscode-angular:local
+    built in 0s, 63 MB</code></pre></figure>
+<p><strong>What just happened.</strong> Jib built the two Spring images straight into Docker (no Dockerfile), and <code>docker build</code> built the two nginx images. Angular took 0 seconds because every layer was cached from the earlier build. A first build on your machine will take minutes, mostly Maven and npm downloading the internet. <code>SKIP_BUILD=1 k8s/scripts/up.sh</code> skips this step when the images already exist.</p></li>
+
+<li><h4>Copy the images into the nodes: <code>kind load</code></h4>
+<figure class="code"><figcaption>k8s/scripts/up.sh (step 4)</figcaption>
+<pre><code class="language-bash">log "kind load (copies each image into every node's containerd)"
+for img in "${images[@]}"; do
+  start=$SECONDS
+  kind load docker-image "amigoscode/$img:$IMAGE_TAG" --name "$CLUSTER_NAME" &gt;/dev/null
+  echo "    amigoscode/$img:$IMAGE_TAG loaded in $((SECONDS - start))s"
+done</code></pre></figure>
+<figure class="code"><figcaption>Real run: up.sh, step 4 (kind's own progress lines, which go to stderr, shown once and trimmed)</figcaption>
+<pre><code class="language-text">==&gt; kind load (copies each image into every node's containerd)
+Image: "amigoscode/amigoscode-api:local" with ID "sha256:d06694f4…" not yet present on node "fsp-control-plane", loading...
+Image: "amigoscode/amigoscode-api:local" with ID "sha256:d06694f4…" not yet present on node "fsp-worker2", loading...
+Image: "amigoscode/amigoscode-api:local" with ID "sha256:d06694f4…" not yet present on node "fsp-worker", loading...
+    amigoscode/amigoscode-api:local loaded in 25s
+    amigoscode/notification-service:local loaded in 21s
+    amigoscode/amigoscode-react:local loaded in 3s
+    amigoscode/amigoscode-angular:local loaded in 3s</code></pre></figure>
+<p><strong>What just happened.</strong> Your images live in Docker on your laptop. The kind nodes don't use that Docker: each node runs its own <strong>containerd</strong> with its own image store (the "cranes" in Chapter 26). So <code>kind load</code> exports each image and imports it into all three nodes. That's why the 577 MB JVM image takes 25 seconds and the 62 MB nginx image 3. In a real cluster you'd <em>push</em> to a registry (ECR, Docker Hub) once and let each node pull what it needs.</p>
+<p><strong>Why <code>imagePullPolicy: IfNotPresent</code> matters now.</strong> Our pods say "use the image if it's already on the node". With <code>Always</code>, the kubelet would try to pull <code>amigoscode/amigoscode-api:local</code> from Docker Hub, where it doesn't exist, and fail. You'll see exactly that failure in the <a href="#bad-image">bad image</a> step.</p></li>
+
+<li><h4>Apply the overlay and wait</h4>
+<figure class="code"><figcaption>k8s/scripts/up.sh (step 5)</figcaption>
+<pre><code class="language-bash">log "kubectl apply -k ${OVERLAY#"$REPO_ROOT"/}"
+k apply -k "$OVERLAY"
+
+log "waiting for the stateful services"
+k -n "$NAMESPACE" rollout status statefulset/postgres --timeout=300s
+k -n "$NAMESPACE" rollout status statefulset/kafka --timeout=300s
+log "waiting for the deployments"
+for d in $(k -n "$NAMESPACE" get deployments -o name); do
+  k -n "$NAMESPACE" rollout status "$d" --timeout=600s
+done
+k -n "$NAMESPACE" wait gateway/amigoscode --for=condition=Programmed --timeout=180s
+k -n kube-system rollout status deployment/metrics-server --timeout=180s</code></pre></figure>
+<figure class="code"><figcaption>Real run: up.sh, step 5 (the 24 "created" lines trimmed to a few; final listing's IP column trimmed)</figcaption>
+<pre><code class="language-text">==&gt; kubectl apply -k k8s/overlays/local
+namespace/amigoscode created
+configmap/amigoscode-config-9c6ff624bb created
+secret/amigoscode-secrets-k2fb7c6dgd created
+...
+deployment.apps/amigoscode-api created
+deployment.apps/amigoscode-angular created
+statefulset.apps/kafka created
+statefulset.apps/postgres created
+poddisruptionbudget.policy/amigoscode-api created
+horizontalpodautoscaler.autoscaling/amigoscode-api created
+...
+networkpolicy.networking.k8s.io/postgres-allow-app-pods-only created
+
+==&gt; waiting for the stateful services
+statefulset rolling update complete 1 pods at revision postgres-6c46bc84c...
+partitioned roll out complete: 1 new pods have been updated...
+
+==&gt; waiting for the deployments
+Waiting for deployment "amigoscode-api" rollout to finish: 0 of 2 updated replicas are available...
+Waiting for deployment "amigoscode-api" rollout to finish: 1 of 2 updated replicas are available...
+deployment "amigoscode-api" successfully rolled out
+deployment "amigoscode-react" successfully rolled out
+deployment "notification-service" successfully rolled out
+gateway.gateway.networking.k8s.io/amigoscode condition met
+deployment "metrics-server" successfully rolled out
+
+==&gt; ready: http://localhost:8800  (Angular: http://localhost:8800/angular/)
+NAME                                    READY   STATUS    RESTARTS      AGE   NODE
+amigoscode-api-6964998877-6gghs         1/1     Running   3 (41s ago)   81s   fsp-worker
+amigoscode-api-6964998877-vmmgw         1/1     Running   3 (39s ago)   81s   fsp-worker2
+amigoscode-react-cc7887545-wbvwd        1/1     Running   0             81s   fsp-worker2
+kafka-0                                 1/1     Running   0             81s   fsp-worker
+notification-service-7889f4d76c-nqfmv   1/1     Running   3 (45s ago)   81s   fsp-worker2
+postgres-0                              1/1     Running   0             81s   fsp-worker2</code></pre></figure>
+<p><strong>What just happened.</strong> <code>kubectl apply -k</code> rendered the overlay and sent all 24 objects in one go. Then the script waits, because <code>apply</code> only writes down a wish (step 1 of the <a href="26-kubernetes-basics.html#apply-flow">apply story</a>); <code>rollout status</code> is what waits for the wish to come true. Stateful services first, then every Deployment, then the Gateway's <code>Programmed</code> condition (Envoy has its configuration), then metrics-server.</p>
+<p>Look closely at that final listing. Two things are wrong, and you might already have spotted them. The JVM pods each have <strong>3 restarts</strong> after 81 seconds. And the Angular Deployment was "created", yet <strong>there is no Angular pod</strong> in the list. The next two sections are about those two things, and they're the most instructive moments of the whole run.</p></li>
+</ol>
+
+<h2 id="pods-up">Watching the pods come up: Kubernetes has no <code>depends_on</code></h2>
+<p>While <code>up.sh</code> ran, a second terminal watched the pods. This is the timeline, trimmed to the interesting lines (one api pod shown; its twin and notification-service did the same):</p>
+<figure class="code"><figcaption>Real run: k get pods -o wide -w, with a timestamp per line (trimmed; IP columns removed)</figcaption>
+<pre><code class="language-text">21:12:58 amigoscode-api-…-6gghs   0/1  Running            0             1s   fsp-worker
+21:12:58 kafka-0                  0/1  Pending            0             1s   &lt;none&gt;
+21:12:58 postgres-0               0/1  Pending            0             1s   &lt;none&gt;
+21:13:00 amigoscode-react-…       1/1  Running            0             3s   fsp-worker2
+21:13:01 postgres-0               0/1  ContainerCreating  0             4s   fsp-worker2
+21:13:06 amigoscode-api-…-6gghs   0/1  Error              0             9s   fsp-worker
+21:13:06 amigoscode-api-…-6gghs   0/1  Running            1 (0s ago)    9s   fsp-worker
+21:13:17 amigoscode-api-…-6gghs   0/1  CrashLoopBackOff   1 (2s ago)    20s  fsp-worker
+21:13:28 amigoscode-api-…-6gghs   0/1  Running            2 (13s ago)   31s  fsp-worker
+21:13:40 postgres-0               1/1  Running            0             43s  fsp-worker2
+21:13:46 kafka-0                  1/1  Running            0             49s  fsp-worker
+21:14:00 amigoscode-api-…-6gghs   0/1  Running            3 (23s ago)   63s  fsp-worker
+21:14:12 notification-service-…   1/1  Running            3 (39s ago)   75s  fsp-worker2
+21:14:17 amigoscode-api-…-6gghs   1/1  Running            3 (40s ago)   80s  fsp-worker</code></pre></figure>
+<p>Read it like a story:</p>
+<ul>
+  <li><strong>21:12:58</strong>: every pod is created at the same moment. The api pod is already on a node and starting. Postgres and Kafka are <code>Pending</code>: their volumes don't exist yet. kind's local-path provisioner creates a folder on a node's disk for each PVC, and only then can the pod be scheduled to that node.</li>
+  <li><strong>21:13:00</strong>: React is Ready after 3 seconds. nginx serving static files has nothing to wait for.</li>
+  <li><strong>21:13:06</strong>: the api container exits with an error after 9 seconds. The kubelet restarts it at once (<code>RESTARTS 1</code>).</li>
+  <li><strong>21:13:17</strong>: it failed again, and now the kubelet waits before the next try: <code>CrashLoopBackOff</code>. That's not a separate error, it's the kubelet saying "this keeps crashing, so I'm backing off" (10 s, then 20 s, then 40 s, up to a 5-minute cap).</li>
+  <li><strong>21:13:40</strong>: Postgres is Ready, 43 seconds in. That included pulling <code>pgvector/pgvector:1.0.0-pg19</code> from Docker Hub, since it isn't one of our <code>kind load</code>ed images.</li>
+  <li><strong>21:14:17</strong>: the api's third restart finds the database, Flyway migrates, the readiness probe passes: <code>1/1</code>. Everything is Ready <strong>80 seconds</strong> after the apply.</li>
+</ul>
+<p>Why did the api crash? Kubernetes keeps the log of the previous container, so ask it:</p>
+<figure class="code"><figcaption>Real run: k logs &lt;api pod&gt; --previous, the last state, and the pod's events (trimmed)</figcaption>
+<pre><code class="language-text">Caused by: org.flywaydb.core.internal.exception.sqlExceptions.FlywaySqlUnableToConnectToDbException: Unable to obtain connection from database: The connection attempt failed.
+
+{"terminated":{"exitCode":1,"reason":"Error",...}}
+
+Warning  BackOff    Back-off restarting failed container api in pod amigoscode-api-…
+Warning  Unhealthy  Startup probe failed: Get "http://10.244.2.5:8080/actuator/health/liveness": dial tcp 10.244.2.5:8080: connect: connection refused</code></pre></figure>
+<p>There it is: Flyway runs at start-up, can't reach Postgres, and Spring Boot gives up with exit code 1. The startup probe failure is a side effect: the app wasn't listening because it was busy dying.</p>
+<p>This is the lesson Chapter 26 promised in <a href="26-kubernetes-basics.html#compose-to-k8s">the compose translation</a>: <strong>Kubernetes has no <code>depends_on</code></strong>. Compose started our api only after Postgres was healthy. Kubernetes starts everything at once, and the system converges through restarts. Analogy: a team where nobody waits for an invitation. Everyone turns up at 9:00; the people who need the meeting room keep knocking every few minutes until the cleaner has finished, and by 9:02 the meeting is running.</p>
+<div class="callout senior"><p class="t">Senior's note: should we add an init container that waits for Postgres?</p><p>You'll see it everywhere: an <code>initContainer</code> that loops on <code>pg_isready</code> until the database answers. It would turn those three restarts into one clean start, and the <code>get pods</code> output would look calmer. I didn't add it, on purpose. The restarts are noisy but harmless, and they prove something valuable: our apps survive starting before their dependencies. An init container only covers the <em>first</em> start; Postgres will also disappear while the api is running (you'll see that in the <a href="#readiness">readiness</a> step), and no init container helps then. If the restart count bothers you in dashboards, that's a fair reason to add one. Just don't let it hide a fragile app.</p></div>
+<div class="quiz" data-answer="b"><p class="q">You've just applied the overlay. Forty seconds later the api pods show <code>CrashLoopBackOff</code> and <code>RESTARTS 2</code>. Postgres is still <code>ContainerCreating</code>. What's the best first move?</p><div class="opts">
+<button data-k="a" type="button">Delete the api pods so they start fresh</button>
+<button data-k="b" type="button">Check <code>k logs &lt;pod&gt; --previous</code>; if it's "can't connect to the database" while Postgres is still starting, wait, because the back-off retries will succeed once it's Ready</button>
+<button data-k="c" type="button">Raise the api's memory limit; crash loops are usually memory</button>
+</div><p class="explain">CrashLoopBackOff only says "it keeps exiting". The previous container's log says <em>why</em>, and here it's the expected start-order noise: the live run reached <code>1/1</code> after 3 restarts, 80 s after the apply, without anyone touching it. Deleting the pods just resets the clock (new pods, same missing database). Memory problems look different: the last state says <code>OOMKilled</code> with exit code 137, as you'll see in the <a href="#oom">OOM step</a>.</p></div>
+
+<h2 id="namespace-bug">The first bug: where did Angular go?</h2>
+<p>The other oddity: <code>deployment.apps/amigoscode-angular created</code>, but no Angular pod in our namespace. When something is "created" but missing, search <em>all</em> namespaces with <code>-A</code>:</p>
+<figure class="code"><figcaption>Real run: kubectl get deploy,svc,httproute -A | grep angular (columns trimmed)</figcaption>
+<pre><code class="language-text">default   deployment.apps/amigoscode-angular   1/1   1   1   102s
+default   service/amigoscode-angular           ClusterIP   10.96.176.104   80/TCP
+default   httproute.gateway.networking.k8s.io/amigoscode-angular</code></pre></figure>
+<p>It was running, in the <code>default</code> namespace. So were the HPA and the PDB, which meant they <strong>applied to nothing</strong>: an HPA in <code>default</code> looks for a Deployment called <code>amigoscode-api</code> in <code>default</code>, and there isn't one. The cluster was happily running a configuration that looked complete and wasn't.</p>
+<p><strong>The cause.</strong> In <a href="26-kubernetes-basics.html#kustomize">Chapter 26's Kustomize section</a>, <code>namespace: amigoscode</code> sits in <code>k8s/base/kustomization.yaml</code>. A Kustomize transformer like <code>namespace:</code> applies to the resources of the kustomization it's written in, and the base's resources are only the base's files. The components are added by the <em>overlay</em>, and the overlay had no <code>namespace:</code> line, so everything the components contributed (Angular, the HPA, the PDB) had no namespace at all, and <code>kubectl</code> put it in <code>default</code>. The fix is one line in each overlay, and the comment says why:</p>
+<figure class="code"><figcaption>k8s/overlays/local/kustomization.yaml (excerpt; local-full has the same lines)</figcaption>
+<pre><code class="language-yaml"># Needed HERE too: base's `namespace:` only applies to base's own resources. Without it
+# everything the components add (Angular, HPA, PDB, ...) lands in "default".
+namespace: amigoscode</code></pre></figure>
+<p>Cleaning up and re-applying took two commands (the second is just <code>kubectl apply -k k8s/overlays/local</code> again):</p>
+<figure class="code"><figcaption>Real run: delete the strays from default, then re-apply (trimmed)</figcaption>
+<pre><code class="language-text">$ kubectl -n default delete deploy/amigoscode-angular svc/amigoscode-angular httproute/amigoscode-angular hpa/amigoscode-api pdb/amigoscode-api
+deployment.apps "amigoscode-angular" deleted from default namespace
+service "amigoscode-angular" deleted from default namespace
+httproute.gateway.networking.k8s.io "amigoscode-angular" deleted from default namespace
+horizontalpodautoscaler.autoscaling "amigoscode-api" deleted from default namespace
+poddisruptionbudget.policy "amigoscode-api" deleted from default namespace
+$ kubectl apply -k k8s/overlays/local
+service/amigoscode-angular created
+deployment.apps/amigoscode-angular created
+poddisruptionbudget.policy/amigoscode-api created
+horizontalpodautoscaler.autoscaling/amigoscode-api created
+httproute.gateway.networking.k8s.io/amigoscode-angular created
+...</code></pre></figure>
+<p>And then the most important part: a test, so it can never come back silently. The live run added this to <code>k8s/tests/test_policy.py</code>, which is why the policy suite now has <strong>8 tests</strong>, not the 7 you met in <a href="26-kubernetes-basics.html#policy-test">Chapter 26</a>:</p>
+<figure class="code"><figcaption>k8s/tests/test_policy.py (excerpt: the regression test, in class RenderedOverlays)</figcaption>
+<pre><code class="language-python">    def test_everything_lands_in_the_amigoscode_namespace(self):
+        # regression: components added in an overlay ignored base's `namespace:` and went to "default"
+        for overlay in ("local", "local-full"):
+            for doc in render(K8S / "overlays" / overlay):
+                if doc["kind"] != "Namespace":
+                    self.assertEqual("amigoscode", doc["metadata"].get("namespace"),
+                                     f"{overlay}: {doc['kind']}/{doc['metadata']['name']}")</code></pre></figure>
+<figure class="code"><figcaption>Real run: python3 -m unittest discover -s k8s/tests -v (re-run while writing this chapter)</figcaption>
+<pre><code class="language-text">test_every_rule_fires (test_policy.BrokenFixture.test_every_rule_fires) ... ok
+test_not_pinned (test_policy.ImagePinning.test_not_pinned) ... ok
+test_pinned (test_policy.ImagePinning.test_pinned) ... ok
+test_base (test_policy.RenderedOverlays.test_base) ... ok
+test_everything_lands_in_the_amigoscode_namespace (test_policy.RenderedOverlays.test_everything_lands_in_the_amigoscode_namespace) ... ok
+test_local (test_policy.RenderedOverlays.test_local) ... ok
+test_local_full (test_policy.RenderedOverlays.test_local_full) ... ok
+test_no_secret_beyond_compose_defaults (test_policy.RenderedOverlays.test_no_secret_beyond_compose_defaults) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.736s
+
+OK</code></pre></figure>
+<div class="callout senior"><p class="t">Senior's note: "valid" is not "correct"</p><p>Every layer from <a href="26-kubernetes-basics.html#testing">Chapter 26's testing section</a> passed with this bug in place. The policy test checked probes and limits (all fine). kubeconform checked the schema (an object without a namespace is perfectly valid). The server-side dry run accepted it (putting things in <code>default</code> is allowed). Each tool answered its own question correctly; nobody had asked "does everything end up where we meant?" The real cluster asked it in the first two minutes. That's the case for running the real thing at least once, and for turning every bug it finds into a cheap test, so the next person finds it in half a second instead of on a cluster.</p></div>
+
+<h2 id="smoke">Prove it end to end: the smoke test through the Gateway</h2>
+<p>Green pods don't prove the system works. A user's request crosses the NodePort, Envoy, an HTTPRoute, a Service, the api, Postgres, the outbox, Kafka and notification-service. <code>k8s/scripts/smoke.sh</code> walks exactly that path, from outside the cluster, like a browser:</p>
+<figure class="code"><figcaption>k8s/scripts/smoke.sh (the header comment)</figcaption>
+<pre><code class="language-bash"># End-to-end smoke test THROUGH THE GATEWAY (exactly the path a browser takes):
+#   1. GET /                      -&gt; the React app's index.html
+#   2. POST /api/v1/customers     -&gt; sign up (amigoscode-api), JWT in the Authorization header
+#   3. POST /api/v1/auth/login    -&gt; log in, read our customer id
+#   4. GET /api/v1/notifications/customers/{id} until the WELCOME notification shows up
+#      (api -&gt; outbox table -&gt; Kafka customer.events -&gt; notification-service -&gt; its database)</code></pre></figure>
+<figure class="code"><figcaption>Real run: CLUSTER_NAME=fsp k8s/scripts/smoke.sh, the first time</figcaption>
+<pre><code class="language-text">1. React app at http://localhost:8800/
+   ok
+2. sign up smoke-1798424122-7615@amigoscode.com
+   ok (JWT received)
+3. log in
+   ok (customer id 3)
+4. waiting up to 60s for the WELCOME notification
+   ok after 2s: {"type":"WELCOME","subject":"Welcome to Amigoscode, Smoke Test!","recipientEmail":"smoke-1798424122-7615@amigoscode.com"}
+SMOKE TEST PASSED</code></pre></figure>
+<p>Passed the first time, in 2.6 seconds. The WELCOME notification arriving after 2 seconds means the whole asynchronous chain from <a href="17-kafka-outbox.html">Chapter 17</a> works on Kubernetes: outbox row, relay, Kafka topic, consumer, its own database. And <code>curl -s -o /dev/null -w '%{http_code}' localhost:8800/angular/</code> returned <code>200</code>, with <code>&lt;base href="/angular/"&gt;</code> in the page.</p>
+<p>Chapter 26 said the <code>externalTrafficPolicy: Cluster</code> setting was "reasoned from how the pieces work" and that the smoke test would be the proof. Here's the proof, from Kubernetes' side:</p>
+<figure class="code"><figcaption>Real run: the Gateway and the Envoy pods (columns trimmed)</figcaption>
+<pre><code class="language-text">$ k get gateway
+NAME         CLASS   ADDRESS      PROGRAMMED   AGE
+amigoscode   eg      172.27.0.7   True         2m35s
+$ kubectl -n envoy-gateway-system get svc,pods -o wide
+service/envoy-amigoscode-amigoscode-e09dc4b6   NodePort    10.96.39.199   80:30080/TCP
+pod/envoy-amigoscode-amigoscode-e09dc4b6-…     2/2  Running  fsp-worker2
+pod/envoy-gateway-684746c48f-dffbm             1/1  Running  fsp-worker</code></pre></figure>
+<p>The Envoy proxy runs on <code>fsp-worker2</code>, but kind's port mapping delivers the traffic to <code>fsp-control-plane</code>. With <code>Cluster</code>, kube-proxy on the control-plane node forwards it across to the worker. With <code>Local</code>, it would have been dropped, and the smoke test would have hung at step 1.</p>
+<div class="callout tip"><p class="t">Tip: run the smoke test after every experiment</p><p>It takes under three seconds and it's the fastest answer to "did I leave anything broken?". The live run used it as the last command of the evening too: <code>ok after 0s … SMOKE TEST PASSED</code>. When you change anything for real (a new version, a config change), the smoke test is your first check, before any dashboard.</p></div>
+
+<h2 id="scaling">Scaling by hand: up, down, and to zero</h2>
+<p><strong>Scaling</strong> means changing how many copies (replicas) of a pod run. Up for more capacity or resilience, down to save resources. Analogy: a supermarket opening and closing tills. The shop doesn't change; the number of cashiers does.</p>
+<p>One thing first. Our <code>local</code> overlay includes an HPA for the api, and an HPA <strong>owns</strong> <code>spec.replicas</code> (<a href="26-kubernetes-basics.html#hpa-pdb">Chapter 26</a>). If you scale by hand while it exists, it puts its own number back at the next sync, about 15 seconds later. You'd see your 5 pods shrink back to 2 and wonder whether you're going mad. So for manual scaling we delete the HPA, and bring it back later by re-applying the overlay.</p>
+<ol class="steps">
+<li><h4>Scale the api from 2 to 5, and watch the endpoints</h4>
+<figure class="code"><figcaption>Real run: delete the HPA, scale to 5, and print the EndpointSlice's addresses with their ready flag (trimmed)</figcaption>
+<pre><code class="language-text">$ k delete hpa amigoscode-api
+horizontalpodautoscaler.autoscaling "amigoscode-api" deleted from amigoscode namespace
+21:15:42 endpoints: 10.244.2.5(true) 10.244.1.3(true)
+$ k scale deploy/amigoscode-api --replicas=5
+deployment.apps/amigoscode-api scaled
+Waiting for deployment "amigoscode-api" rollout to finish: 2 of 5 updated replicas are available...
+Waiting for deployment "amigoscode-api" rollout to finish: 3 of 5 updated replicas are available...
+Waiting for deployment "amigoscode-api" rollout to finish: 4 of 5 updated replicas are available...
+deployment "amigoscode-api" successfully rolled out
+rollout took 15s
+21:15:58 endpoints: 10.244.2.5(true) 10.244.1.3(true) 10.244.2.8(true) 10.244.1.11(true) 10.244.1.12(true)</code></pre></figure>
+<p><strong>What just happened.</strong> <code>kubectl scale</code> changed one number, <code>spec.replicas</code>, from 2 to 5. The ReplicaSet controller saw "want 5, have 2" and created three pods; the scheduler placed them; 15 seconds later all five were Ready and their IPs were in the Service's <strong>EndpointSlice</strong>, the list of addresses traffic may go to. The new pods went to <code>fsp-worker2</code>, <code>fsp-worker2</code> and <code>fsp-worker</code>, which with the two existing ones gives 3 on one node and 2 on the other: the <code>maxSkew: 1</code> spread from <a href="26-kubernetes-basics.html#m-api">the api Deployment</a> at work.</p>
+<p>A JVM pod Ready in about 15 seconds is fast because the image was already on every node (<code>kind load</code>) and the database was up. Compare that with the 80 seconds of the first start.</p></li>
+<li><h4>Scale down to 1</h4>
+<figure class="code"><figcaption>Real run: scale to 1 and watch the endpoints</figcaption>
+<pre><code class="language-text">$ k scale deploy/amigoscode-api --replicas=1
+deployment.apps/amigoscode-api scaled
+21:16:00 endpoints: 10.244.2.5(true) 10.244.1.3(false) 10.244.2.8(false) 10.244.1.11(false) 10.244.1.12(false)
+21:16:08 endpoints: 10.244.2.5(true)</code></pre></figure>
+<p><strong>What just happened.</strong> Within a second, the four pods being removed were marked <code>ready=false</code> in the EndpointSlice, so Envoy and kube-proxy stopped sending them <em>new</em> requests at once. They stayed listed for about 8 seconds while they shut down: the 5-second <code>preStop</code> sleep, then SIGTERM and Spring's graceful shutdown finishing the requests already in flight. Then they were gone. That's the shutdown sequence from Chapter 26, observed: first stop the traffic, then stop the process. Which pods get removed is the ReplicaSet's choice (it prefers, among other things, pods that aren't Ready yet and the youngest); here it kept the oldest one.</p></li>
+<li><h4 id="scale-zero">Scale to zero</h4>
+<figure class="code"><figcaption>Real run: the api at 0 replicas, through the Gateway (response headers trimmed)</figcaption>
+<pre><code class="language-text">$ k scale deploy/amigoscode-api --replicas=0
+$ k get deploy amigoscode-api
+NAME             READY   UP-TO-DATE   AVAILABLE   AGE
+amigoscode-api   0/0     0            0           4m8s
+endpoints: [null]
+$ curl -si -X POST localhost:8800/api/v1/auth/login ...
+HTTP/1.1 503 Service Unavailable
+content-length: 0
+$ curl -s -o /dev/null -w "%{http_code}" localhost:8800/
+200
+$ k scale deploy/amigoscode-api --replicas=2
+deployment "amigoscode-api" successfully rolled out
+back in 16s
+login now: HTTP 401</code></pre></figure>
+<p><strong>What just happened.</strong> Zero replicas is a legal desired state: "keep the Deployment, run nothing". The Service still exists but has no endpoints at all, so Envoy, which still has the route, answers <strong>503 Service Unavailable</strong> immediately, with an empty body. That 503 came from Envoy, not from Spring. React at <code>/</code> kept answering 200, because it's a different route and a different Service: one part of the system can be down without taking the edge with it. Back at 2 replicas, 16 seconds later, the login answers <strong>401</strong>. That's the correct answer for the dummy credentials the loop sent, and it proves the api, not Envoy, is answering again.</p>
+<p><strong>Why you'd ever do this.</strong> Scale-to-zero is how you park something without deleting its configuration: a preview environment overnight, a service during a database migration, or a misbehaving consumer you want to stop <em>now</em>. Its replicas come back with one command and the same config.</p></li>
+</ol>
+
+<h3 id="partitions">Scaling a Kafka consumer: 5 pods, 3 partitions</h3>
+<p>Scaling an HTTP service is simple: more pods, more requests served. A Kafka consumer is different, and this experiment shows why. Our topic <code>customer.events</code> has 3 <strong>partitions</strong> (the broker's <code>KAFKA_NUM_PARTITIONS=3</code>). Remember from <a href="17-kafka-outbox.html">Chapter 17</a>: in a consumer group, each partition is read by exactly one member at a time. So what happens with 5 members?</p>
+<figure class="code"><figcaption>Real run: the topic, scaling notification-service to 5, and the consumer group (CONSUMER-ID shortened; CLIENT-ID and epoch columns trimmed)</figcaption>
+<pre><code class="language-text">$ k exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic customer.events
+Topic: customer.events	PartitionCount: 3	ReplicationFactor: 1	Configs: min.insync.replicas=1
+$ k scale deploy/notification-service --replicas=5
+deployment "notification-service" successfully rolled out      (took 16s)
+$ k exec kafka-0 -- /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+    --describe --group notification-service --members --verbose
+GROUP                CONSUMER-ID                                  HOST          #PARTITIONS  CURRENT-ASSIGNMENT
+notification-service consumer-notification-service-1-3302f349-…  /10.244.2.9   1            customer.events:2
+notification-service consumer-notification-service-1-103e3284-…  /10.244.1.14  1            customer.events:1
+notification-service consumer-notification-service-1-fb013b53-…  /10.244.1.5   0            -
+notification-service consumer-notification-service-1-0f4cec56-…  /10.244.2.10  1            customer.events:0
+notification-service consumer-notification-service-1-6bb8ce48-…  /10.244.1.13  0            -</code></pre></figure>
+<p>Five members, three partitions: <strong>two pods are in the group with 0 partitions</strong>. They're connected, healthy, Ready, using memory, and doing nothing. They're standbys: if a working member dies, the group rebalances and an idle one takes over its partition. Notice also that the <em>original</em> pod (<code>10.244.1.5</code>, the one that had been running since the start) lost its partition in the rebalance. The group reshuffled everything when the new members joined.</p>
+<p>The lesson: <strong>for a Kafka consumer, the partition count is the ceiling on parallelism</strong>. More pods than partitions buys failover speed, not throughput. If you need more throughput, add partitions (a topic setting, decided with care, because the partition decides ordering per key), then scale the consumer to match. The README's handy-commands section has the <code>kafka-consumer-groups.sh</code> command; it's the single most useful command for any Kafka-backed service.</p>
+<div class="exercise"><p class="t">Exercise 1: scale notification-service to match the partitions</p>
+<p>Scale notification-service to the number that uses every partition and wastes no pod, prove it with the consumer-group command, and explain in two sentences why that number and not 5. Bonus: what happens to the WELCOME notifications while the group rebalances?</p>
+<details><summary>Hint</summary><p>The topic description says <code>PartitionCount</code>. Run the scale, wait for <code>rollout status</code>, then run <code>kafka-consumer-groups.sh … --members --verbose</code> again and count the <code>#PARTITIONS</code> column.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-bash">k scale deploy/notification-service --replicas=3
+k rollout status deploy/notification-service
+k exec kafka-0 -- /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 \
+  --describe --group notification-service --members --verbose</code></pre>
+<p>Expect three members with <code>#PARTITIONS 1</code> each and no member with 0. Three, because each partition is consumed by exactly one member of the group: three members use all three partitions in parallel, and a fourth or fifth member could only wait as a standby. (I ran the 5-replica case above for real; I didn't separately run 3, so check the output yourself. The live run went back to 1 replica afterwards.)</p>
+<p>Bonus: during a rebalance the group briefly stops consuming while partitions are reassigned, then the new owner continues from the <strong>committed offset</strong>. Nothing is lost; at worst an event that was processed but not yet committed is processed again, which is why the notification consumer from <a href="18-notification-service.html">Chapter 18</a> is idempotent (its <code>processed_event</code> inbox).</p>
+<p>Production note: put the right number in the Deployment's YAML (<code>replicas: 3</code>), not just in a <code>kubectl scale</code>. The next <code>kubectl apply</code> sets <code>replicas</code> back to whatever the file says.</p>
+</details></div>
+
+<h2 id="hpa">Letting the HPA scale for us</h2>
+<p>Manual scaling works if somebody is watching. The <strong>HorizontalPodAutoscaler</strong> watches for you: every 15 seconds it compares the pods' average CPU with a target and changes <code>replicas</code>. Ours (from <a href="26-kubernetes-basics.html#hpa-pdb">Chapter 26</a>) targets 70% of the 250m CPU <em>request</em>, between 2 and 5 pods, with a fast scale-up and a tuned scale-down window. First we put it back, by re-applying the overlay:</p>
+<figure class="code"><figcaption>Terminal: bring the HPA back (the overlay still contains it)</figcaption>
+<pre><code class="language-bash">kubectl --context kind-fsp apply -k k8s/overlays/local
+k get hpa</code></pre></figure>
+<p>Its CPU numbers come from <strong>metrics-server</strong>, the add-on <code>up.sh</code> installed. You can read the same numbers yourself with <code>kubectl top</code>. Here's the idle system, right after start-up:</p>
+<figure class="code"><figcaption>Real run: kubectl top nodes; k top pods (idle, pod names shortened)</figcaption>
+<pre><code class="language-text">NAME                CPU(cores)   CPU(%)   MEMORY(bytes)   MEMORY(%)
+fsp-control-plane   100m         1%       1585Mi          9%
+fsp-worker          65m          0%       1099Mi          6%
+fsp-worker2         154m         1%       1308Mi          8%
+NAME                     CPU(cores)   MEMORY(bytes)
+amigoscode-angular-…     1m           8Mi
+amigoscode-api-…-6gghs   10m          350Mi
+amigoscode-api-…-vmmgw   83m          364Mi
+amigoscode-react-…       1m           8Mi
+kafka-0                  28m          340Mi
+notification-service-…   54m          335Mi
+postgres-0               14m          102Mi</code></pre></figure>
+<p>Learn what "normal" looks like here: a Spring pod idles at about 350 MiB of its 512 MiB limit; nginx needs 8 MiB; Postgres about 100. <code>m</code> is millicores: 10m is one hundredth of a CPU. Now make it busy. <code>k8s/scripts/load.sh</code> starts a pod <em>inside</em> the cluster (so you need no tools on the laptop) that logs in once and then calls <code>GET /api/v1/customers</code> from 20 parallel workers for 3 minutes:</p>
+<figure class="code"><figcaption>Real run: load.sh, top during the load, and the HPA watched every 10 s (trimmed)</figcaption>
+<pre><code class="language-text">$ k get hpa
+NAME             REFERENCE                   TARGETS       MINPODS   MAXPODS   REPLICAS
+amigoscode-api   Deployment/amigoscode-api   cpu: 5%/70%   2         5         2
+$ DURATION=180 WORKERS=20 k8s/scripts/load.sh                          (21:18:07)
+pod/load-generator created
+load generator started for 180s (k8s/scripts/load.sh stop to end early)
+$ k top pods                                                           (21:18:50)
+amigoscode-api-…-4c5kb   345m   432Mi
+amigoscode-api-…-xq6qq   432m   418Mi
+load-generator           998m    24Mi
+21:19:01 cpu: 155%/70% replicas=5 | ready: 1/1 0/1 1/1 0/1 1/1
+21:19:12 cpu: 155%/70% replicas=5 | ready: 1/1 1/1 1/1 1/1 1/1
+21:19:32 cpu: 88%/70%  replicas=5
+21:20:13 cpu: 61%/70%  replicas=5
+21:21:14 cpu: 42%/70%  replicas=5
+21:21:44 cpu: 6%/70%   replicas=5          (the load ended at about 21:21:10)
+21:22:15 cpu: 1%/70%   replicas=4
+21:22:45 cpu: 5%/70%   replicas=3
+21:23:16 cpu: 3%/70%   replicas=2
+$ k describe hpa amigoscode-api        (events)
+Normal   SuccessfulRescale  4m35s  New size: 5; reason: cpu resource utilization (percentage of request) above target
+Normal   SuccessfulRescale  79s    New size: 4; reason: All metrics below target
+Normal   SuccessfulRescale  49s    New size: 3; reason: All metrics below target
+Normal   SuccessfulRescale  19s    New size: 2; reason: All metrics below target</code></pre></figure>
+<p>The same numbers as a picture. The top panel is the average CPU across the api pods as the HPA saw it; the bottom panel is the replica count. Hover a point for its value.</p>
+<figure class="diagram" id="hpa-timeline">
+<svg viewBox="0 0 900 440" role="img" aria-label="HPA timeline from the real run, 21:18 to 21:24. Top panel: average api CPU as a percentage of the request, with a dashed target line at 70 percent. Before the load it was 5 percent. The load started at 21:18:07. The first watched value, at 21:19:01, was 155 percent, then it fell as the five pods shared the load: 129, 88, 80, 72, 61, 52, 42, 32 percent, and dropped to 6 percent at 21:21:44 after the load ended at about 21:21:10. Bottom panel: replicas were 2 until about 21:18:41, jumped to 5 in one step, stayed at 5 until 21:22:15, then went down one pod at a time, 30 seconds apart: 4 at 21:22:15, 3 at 21:22:45, 2 at 21:23:16.">
+  <rect class="box" x="80" y="40" width="780" height="180" rx="4" style="fill:none;opacity:.5"/>
+  <rect class="box" x="80" y="270" width="780" height="110" rx="4" style="fill:none;opacity:.5"/>
+  <g class="sm">
+    <text x="72" y="224" text-anchor="end">0%</text>
+    <text x="72" y="167" text-anchor="end">50%</text>
+    <text x="72" y="111" text-anchor="end">100%</text>
+    <text x="72" y="55" text-anchor="end">150%</text>
+    <text x="72" y="340" text-anchor="end">2</text>
+    <text x="72" y="296" text-anchor="end">4</text>
+    <text x="72" y="274" text-anchor="end">5</text>
+    <text x="72" y="384" text-anchor="end">0</text>
+    <text x="80" y="402" text-anchor="middle">21:18</text>
+    <text x="210" y="402" text-anchor="middle">21:19</text>
+    <text x="340" y="402" text-anchor="middle">21:20</text>
+    <text x="470" y="402" text-anchor="middle">21:21</text>
+    <text x="600" y="402" text-anchor="middle">21:22</text>
+    <text x="730" y="402" text-anchor="middle">21:23</text>
+    <text x="860" y="402" text-anchor="middle">21:24</text>
+  </g>
+  <text class="lbl" x="90" y="32">average api CPU (% of the 250m request)</text>
+  <text class="lbl" x="90" y="262">replicas</text>
+  <path class="ln dash" d="M80 141.25H860"/>
+  <text class="sm" x="852" y="135" text-anchor="end">target 70%</text>
+  <path class="ln dash" d="M95.2 40V380"/>
+  <text class="sm" x="100" y="210">load starts 21:18:07</text>
+  <path class="ln dash" d="M491.7 40V380"/>
+  <text class="sm" x="497" y="100">load ends ~21:21:10</text>
+  <polyline points="212.2,45.6 236,45.6 257.7,74.9 279.3,121 301,130 322.7,130 346.5,139 368.2,151.4 389.8,151.4 411.5,145.8 433.2,161.5 454.8,161.5 476.5,154.8 500.3,172.8 522,172.8 543.7,184 565.3,213.3 587,213.3 608.7,218.9 632.5,218.9 654.2,218.9 675.8,218.9 697.5,214.4 719.2,214.4 740.8,216.6 764.7,216.6 786.3,216.6" fill="none" stroke="#ff7a1a" stroke-width="2" stroke-linejoin="round"/>
+  <g fill="#ff7a1a">
+    <circle cx="80" cy="214.4" r="4.5"><title>before the load: 5%</title></circle>
+    <circle cx="212.2" cy="45.6" r="4.5"><title>21:19:01 155% (5 replicas, 2 still starting)</title></circle>
+    <circle cx="279.3" cy="121" r="4.5"><title>21:19:32 88%</title></circle>
+    <circle cx="368.2" cy="151.4" r="4.5"><title>21:20:13 61%</title></circle>
+    <circle cx="500.3" cy="172.8" r="4.5"><title>21:21:14 42%</title></circle>
+    <circle cx="565.3" cy="213.3" r="4.5"><title>21:21:44 6%</title></circle>
+    <circle cx="632.5" cy="218.9" r="4.5"><title>21:22:15 1%</title></circle>
+    <circle cx="764.7" cy="216.6" r="4.5"><title>21:23:16 3%</title></circle>
+  </g>
+  <text class="sm" x="220" y="60">155%: HPA wants ⌈2 × 155 / 70⌉ = 5</text>
+  <path d="M80 336H168.8V270H632.5V292H697.5V314H764.7V336H860" fill="none" stroke="currentColor" stroke-width="2"/>
+  <g fill="currentColor">
+    <circle cx="168.8" cy="270" r="4.5"><title>~21:18:41 2 → 5 (about 34 s after the load started)</title></circle>
+    <circle cx="632.5" cy="292" r="4.5"><title>21:22:15 5 → 4</title></circle>
+    <circle cx="697.5" cy="314" r="4.5"><title>21:22:45 4 → 3</title></circle>
+    <circle cx="764.7" cy="336" r="4.5"><title>21:23:16 3 → 2</title></circle>
+  </g>
+  <text class="sm" x="176" y="290">2 → 5 in one step, ~34 s after the load started</text>
+  <text class="sm" x="520" y="360">then one pod per 30 s</text>
+</svg>
+<figcaption>Real numbers from the live run. CPU was sampled every 10 seconds by a watch loop that started at 21:19:01 (before that, only the idle 5% is known), so every time here is accurate to about ±10 s. The scale-up time comes from the HPA's event, which put it about 34 seconds after the load started.</figcaption>
+</figure>
+<p>What you're looking at, step by step:</p>
+<ul>
+  <li><strong>Scale-up, about 34 seconds after the load started.</strong> metrics-server scrapes every 15 seconds and the HPA syncs every 15 seconds, so half a minute is about as fast as it can notice. Two pods at an average of 155% (345m and 432m against a 250m request) means the HPA computes <code>⌈2 × 155 / 70⌉ = ⌈4.43⌉ = 5</code> and goes straight to 5, the maximum. Our <code>scaleUp</code> has no stabilization window, and the default policy allows doubling or +4 pods per 15 s, so one step is enough.</li>
+  <li><strong>CPU falls as the load spreads.</strong> The same work divided by five pods: 155% → 88% → 61%. It hovered around the target until the load ended. Notice the load generator itself hit <code>998m</code>, its own 1-CPU limit; the load was capped by the generator, which is why five pods were enough.</li>
+  <li><strong>Scale-down: about a minute after the load ended, then one pod every 30 seconds.</strong> That's exactly the tuned <code>behavior</code> in <code>k8s/components/autoscaling/hpa.yaml</code>: a 60-second stabilization window (the HPA uses the <em>highest</em> recommendation of the last 60 s, so a short dip doesn't remove pods) and a policy of at most 1 pod per 30 s. 21:22:15, 21:22:45, 21:23:16: thirty seconds apart, to the second.</li>
+</ul>
+<p>Ask the cluster itself what the default would have been:</p>
+<figure class="code"><figcaption>Real run (captured later): kubectl explain hpa.spec.behavior.scaleDown.stabilizationWindowSeconds (trimmed)</figcaption>
+<pre><code class="language-text">FIELD: stabilizationWindowSeconds &lt;integer&gt;
+
+DESCRIPTION:
+    stabilizationWindowSeconds is the number of seconds for which past
+    recommendations should be considered while scaling up or scaling down.
+    StabilizationWindowSeconds must be greater than or equal to zero and less
+    than or equal to 3600 (one hour). If not set, use the default values: - For
+    scale up: 0 (i.e. no stabilization is done). - For scale down: 300 (i.e. the
+    stabilization window is 300 seconds long).</code></pre></figure>
+<p>With the default 300 seconds, the scale-down would have waited five minutes. That's the right choice in production: real traffic is bursty, and removing pods during a lull just before the next burst ("flapping") is worse than paying for idle pods a little longer. The demo values are labelled as such in the file.</p>
+<div class="callout warn"><p class="t">Two things that will confuse you if nobody tells you</p><p><strong>The HPA fights a manual <code>kubectl scale</code>.</strong> With the HPA in place, <code>k scale deploy/amigoscode-api --replicas=4</code> works for a few seconds, and then the HPA sets its own number back at the next sync. It isn't broken; it owns that field now. Change <code>minReplicas</code>/<code>maxReplicas</code> in the HPA instead, or delete it as we did for the manual demo. Same for <code>kubectl apply</code>: if your Deployment YAML says <code>replicas: 2</code>, every apply resets the count until the HPA corrects it again. Many teams remove <code>replicas</code> from the YAML of HPA-managed Deployments for that reason.</p>
+<p><strong>"FailedGetResourceMetric" right after pods are created.</strong> The events showed <code>Warning FailedGetResourceMetric … did not receive metrics for targeted pods (pods might be unready)</code> a few times, always just after pods were (re)created. metrics-server needs a scrape or two before a new pod has numbers. Harmless if it goes away within a minute; worth investigating if it doesn't.</p></div>
+<div class="quiz" data-answer="c"><p class="q">The HPA targets 70% CPU, with min 2 and max 5. Three pods are running at an average of 100%. How many replicas does it want?</p><div class="opts">
+<button data-k="a" type="button">4: it adds one pod at a time</button>
+<button data-k="b" type="button">5: any value above the target goes straight to the maximum</button>
+<button data-k="c" type="button">5: ⌈3 × 100 / 70⌉ = ⌈4.29⌉ = 5, which is also within the max</button>
+</div><p class="explain">The formula is <code>desired = ⌈current replicas × current metric / target⌉</code>, clamped to min and max and limited by the <code>behavior</code> policies. 3 × 100 / 70 = 4.29, rounded up to 5. At an average of 80% it would want ⌈3.43⌉ = 4: not "straight to max". In the live run, 2 pods at 155% gave ⌈4.43⌉ = 5.</p></div>
+
+<h2 id="self-heal">Self-healing: break things and watch</h2>
+<p>"Self-healing" is the reconcile loop from <a href="26-kubernetes-basics.html#desired-state">Chapter 26</a> doing its job when reality drifts away from the desired state. There are three different kinds of healing, done by three different parts of Kubernetes, and it's worth seeing each one separately.</p>
+<ol class="steps">
+<li><h4>Delete a pod: the ReplicaSet makes a new one</h4>
+<figure class="code"><figcaption>Real run: delete one api pod and sample the pods every 3 s (trimmed)</figcaption>
+<pre><code class="language-text">$ k delete pod/amigoscode-api-6964998877-4c5kb --wait=false      (21:23:26)
+pod "amigoscode-api-6964998877-4c5kb" deleted from amigoscode namespace
++3s  …-4c5kb 1/1 Terminating | …-n59dx 0/1 Running | …-xq6qq 1/1 Running
++6s  …-n59dx 0/1 Running     | …-xq6qq 1/1 Running
++18s …-n59dx 1/1 Running     | …-xq6qq 1/1 Running</code></pre></figure>
+<p><strong>What just happened.</strong> Within 3 seconds a pod with a <em>new name</em> (<code>n59dx</code>) existed; 18 seconds later it was Ready. The ReplicaSet controller saw "want 2, have 1" and created a replacement; the scheduler could have put it on any node. Meanwhile <code>xq6qq</code> served everything, so users saw nothing. This is also the honest answer to "how do I restart a pod in Kubernetes?": you don't, you delete it and its controller creates a new one. (For a whole Deployment, <code>k rollout restart</code> does that gracefully, one pod at a time.)</p></li>
+
+<li><h4>Kill the process: the kubelet restarts the container, same pod</h4>
+<figure class="code"><figcaption>Real run: send SIGTERM to PID 1 inside notification-service (trimmed; log lines shortened)</figcaption>
+<pre><code class="language-text">$ k exec deploy/notification-service -- bash -c 'kill 1'          (21:24:08)
++3s  notification-service-7889f4d76c-2tp4r 0/1 Running 1 (3s ago)
++12s notification-service-7889f4d76c-2tp4r 1/1 Running 1 (12s ago)
+$ k get pod notification-service-7889f4d76c-2tp4r -o jsonpath='{.status.containerStatuses[0].lastState}'
+{"terminated":{"exitCode":143,"reason":"Error",...}}
+$ k logs notification-service-7889f4d76c-2tp4r --previous | tail
+o.s.boot.tomcat.GracefulShutdown : Commencing graceful shutdown. Waiting for active requests to complete
+o.s.boot.tomcat.GracefulShutdown : Graceful shutdown complete
+com.zaxxer.hikari.HikariDataSource : HikariPool-1 - Shutdown completed.</code></pre></figure>
+<p><strong>What just happened.</strong> PID 1 in the container is the JVM. <code>kill 1</code> (a bash builtin; the eclipse-temurin image has bash) sent it SIGTERM, Spring shut down gracefully, the container exited, and the kubelet on that node restarted it <strong>inside the same pod</strong>: same name, same IP, <code>RESTARTS</code> went from 0 to 1. The exit code was <strong>143 = 128 + 15</strong>, the convention for "terminated by signal 15, SIGTERM". Remember that number; it comes back in the <a href="#oom">OOM step</a> next to 137.</p>
+<p><strong>Why two mechanisms?</strong> Containers crash for local reasons (a bug, an out-of-memory), and the cheapest fix is a restart in place by the node's own kubelet, without asking the control plane. Pods disappear for bigger reasons (a node dies, someone deletes it, a drain), and then only a controller in the control plane can make a new one somewhere else. The kubelet heals containers; controllers heal pods.</p></li>
+
+<li><h4 id="readiness">Stop the database: readiness removes pods, nothing restarts</h4>
+<p>The third kind of healing is really "protecting": a pod that can't do its job is taken out of traffic until it can. Our api's readiness includes the database, its liveness doesn't (<a href="26-kubernetes-basics.html#probes">Chapter 26's probes</a>). Chapter 26 proved it with plain Docker; here's the cluster version. A loop printed the pods, the EndpointSlice and the status of a login through the Gateway while Postgres was scaled to 0:</p>
+<figure class="code"><figcaption>Real run: postgres scaled to 0 and back, sampled every few seconds (trimmed)</figcaption>
+<pre><code class="language-text">+0s   pods: n59dx(1/1,restarts=0) xq6qq(1/1,restarts=0) | endpoints: 10.244.2.11=true  10.244.1.21=true  | login via gateway: 401
+$ k scale statefulset/postgres --replicas=0                       (21:24:48)
++4s   pods: n59dx(1/1,restarts=0) xq6qq(1/1,restarts=0) | endpoints: 10.244.2.11=true  10.244.1.21=true  | login via gateway: 504
++23s  pods: n59dx(0/1,restarts=0) xq6qq(0/1,restarts=0) | endpoints: 10.244.2.11=false 10.244.1.21=false | login via gateway: 504
++138s pods: n59dx(0/1,restarts=0) xq6qq(0/1,restarts=0) | endpoints: 10.244.2.11=false 10.244.1.21=false | login via gateway: 504
+$ k scale statefulset/postgres --replicas=1
++157s pods: n59dx(0/1,restarts=0) xq6qq(0/1,restarts=0) | endpoints: 10.244.2.11=false 10.244.1.21=false | login via gateway: 401
++165s pods: n59dx(1/1,restarts=0) xq6qq(1/1,restarts=0) | endpoints: 10.244.2.11=true  10.244.1.21=true  | login via gateway: 401</code></pre></figure>
+<p><strong>What just happened.</strong> About 20 seconds after Postgres went away, both api pods turned <code>0/1</code> and their endpoints flipped to <code>false</code>: three failed readiness probes, 5 seconds apart, plus the time for each probe's 2-second timeout. <code>restarts</code> stayed at <strong>0</strong> the whole time: liveness didn't check the database, so the kubelet never killed anything. When Postgres came back, Hikari reconnected and the pods went back to Ready on their own. Exactly the design.</p>
+<p>Two honest observations, because the real run didn't match the textbook in every detail:</p>
+<ul>
+  <li><strong>504, not 503.</strong> With <em>all</em> endpoints unready, I expected Envoy to answer 503 at once, as it did at <a href="#scale-zero">zero replicas</a>. Instead each login took about 15 seconds and returned <strong>504 Gateway Timeout</strong>: the requests still reached the unready pods, which waited for a database connection until Envoy's timeout. The most likely explanation is Envoy's <strong>panic mode</strong>: when no host is healthy, rather than send nothing, it spreads traffic across all of them. So "unready means no traffic" holds when some pods are still healthy; when everything is unready, don't count on it. (At +157s the login already answered 401 while the pods still showed 0/1: Postgres was back, and the next readiness probe hadn't run yet.)</li>
+  <li><strong>The connection pool hiccups afterwards.</strong> After Postgres returned, the api logged <code>HikariPool-1 - Failed to validate connection … (This connection has been closed.)</code> and a few readiness probes timed out (<code>Readiness probe failed: … context deadline exceeded</code>) before everything settled. No restarts, no action needed. Noisy logs after an outage are normal; noisy logs <em>during normal operation</em> are what you investigate.</li>
+</ul></li>
+</ol>
+<div class="callout fact"><p class="t">Fun fact</p><p>The <code>CrashLoopBackOff</code> delay starts at 10 seconds and doubles after each crash (10, 20, 40 …), capped at 5 minutes, and it resets once a container has run for 10 minutes without trouble. That's why a pod that has crash-looped for an hour can take up to five minutes to try again after you fix its dependency: delete the pod if you're impatient, and the new one starts immediately.</p></div>
+
+<h2 id="rollout">Rolling out a new version, and rolling it back</h2>
+<p>A <strong>rollout</strong> is how a Deployment replaces its pods when the pod template changes: a new image, an env var, a resource limit. Ours uses <code>maxSurge: 1, maxUnavailable: 0</code>: start one new pod, wait until it's Ready, remove one old pod, repeat. Analogy: changing the tyres of a car while it drives, one wheel at a time, never with fewer than four on the road.</p>
+<ol class="steps">
+<li><h4>Ship "v2"</h4>
+<p>We have no second version of the api to ship, so we change something harmless in the template: an env var <code>DEMO_VERSION=v2</code>. Any template change triggers a rollout, exactly like a new image tag would. The <code>change-cause</code> annotation is the note that shows up in the history:</p>
+<figure class="code"><figcaption>Real run: a template change, the history, and an undo (repeated "Waiting" lines trimmed)</figcaption>
+<pre><code class="language-text">$ k set env deploy/amigoscode-api DEMO_VERSION=v2
+deployment.apps/amigoscode-api env updated
+$ k annotate deploy/amigoscode-api kubernetes.io/change-cause="set DEMO_VERSION=v2"
+$ k rollout status deploy/amigoscode-api
+Waiting for deployment "amigoscode-api" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "amigoscode-api" rollout to finish: 1 old replicas are pending termination...
+deployment "amigoscode-api" successfully rolled out
+rollout took 31s
+$ k rollout history deploy/amigoscode-api
+REVISION  CHANGE-CAUSE
+1         &lt;none&gt;
+2         set DEMO_VERSION=v2</code></pre></figure>
+<p><strong>What just happened.</strong> The Deployment created a second ReplicaSet for the new template and moved pods across one at a time, never dropping below 2 Ready pods. 31 seconds for two JVM pods: each new one needs its ~15 s to become Ready before an old one may go. Every rollout is a <strong>revision</strong>; <code>k rollout history … --revision=2</code> shows that revision's full template (it listed <code>DEMO_VERSION: v2</code>).</p></li>
+<li><h4>Undo it</h4>
+<figure class="code"><figcaption>Real run: k rollout undo (the warning wrapped to fit; repeated lines trimmed)</figcaption>
+<pre><code class="language-text">$ k rollout undo deploy/amigoscode-api
+Warning: resource deployments/amigoscode-api was previously managed with 'kubectl apply'. Rolling back will not
+update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on
+future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/amigoscode-api rolled back
+deployment "amigoscode-api" successfully rolled out
+undo took 32s
+$ k rollout history deploy/amigoscode-api
+REVISION  CHANGE-CAUSE
+2         set DEMO_VERSION=v2
+3         &lt;none&gt;
+$ k get rs
+NAME                        DESIRED   CURRENT   READY   AGE
+amigoscode-api-6964998877   2         2         2       18m
+amigoscode-api-b78d84dcd    0         0         0       63s</code></pre></figure>
+<p><strong>What just happened.</strong> Three details worth noticing. The old revision came back as <strong>revision 3</strong>, and revision 1 disappeared from the list: an undo is a new rollout to an old template, not a time machine. The <em>original</em> ReplicaSet (<code>6964998877</code>, 18 minutes old) was simply scaled back up, which is why old ReplicaSets are kept at 0 pods (our <code>revisionHistoryLimit: 5</code>). And the <strong>warning</strong>: <code>undo</code> changed the live object, but your YAML files still say whatever they say, and the next <code>kubectl apply</code> will compare against a stale record. In this case harmless, because the files never contained <code>DEMO_VERSION</code>.</p></li>
+</ol>
+<div class="callout senior"><p class="t">Senior's note: in a real team, undo is a git revert</p><p><code>kubectl rollout undo</code> is a great emergency brake, and that warning tells you its limit: the cluster now disagrees with the source of truth. Teams that use GitOps (Argo CD, Flux; see <a href="#production">production</a>) don't undo in the cluster at all; they revert the commit, and the GitOps controller rolls the cluster back to match git. If you do use <code>undo</code> at 3 am, the follow-up the next morning is the same revert in git, or the next deploy will happily roll the bad version out again.</p></div>
+
+<h3 id="bad-image">A bad rollout that stalls safely</h3>
+<p>Now the rollout we hope never to see: a version that can't start. The simplest way to make one is an image tag that doesn't exist. A loop sent logins through the Gateway the whole time:</p>
+<figure class="code"><figcaption>Real run: set a non-existent image, look, then undo (event lines shortened)</figcaption>
+<pre><code class="language-text">$ k set image deploy/amigoscode-api api=amigoscode/amigoscode-api:does-not-exist
+deployment.apps/amigoscode-api image updated
+$ k get pods -l app.kubernetes.io/name=amigoscode-api
+NAME                              READY   STATUS             RESTARTS   AGE
+amigoscode-api-6945d8f4dc-g2w9t   0/1     ImagePullBackOff   0          25s
+amigoscode-api-6964998877-2b2rz   1/1     Running            0          52s
+amigoscode-api-6964998877-n5c4f   1/1     Running            0          68s
+$ k rollout status deploy/amigoscode-api --timeout=20s
+Waiting for deployment "amigoscode-api" rollout to finish: 1 out of 2 new replicas have been updated...
+error: timed out waiting for the condition
+$ k describe pod amigoscode-api-6945d8f4dc-g2w9t      (events)
+Warning  Failed   kubelet  Failed to pull image "amigoscode/amigoscode-api:does-not-exist": ... docker.io/amigoscode/amigoscode-api:does-not-exist: not found
+Warning  Failed   kubelet  Error: ErrImagePull
+Normal   BackOff  kubelet  Back-off pulling image "amigoscode/amigoscode-api:does-not-exist"
+Warning  Failed   kubelet  Error: ImagePullBackOff
+$ k get deploy amigoscode-api
+NAME             READY   UP-TO-DATE   AVAILABLE   AGE
+amigoscode-api   2/2     1            2           19m
+$ k rollout undo deploy/amigoscode-api
+deployment.apps/amigoscode-api rolled back
+traffic during the bad rollout: 231 answered by the api (401), 0 other</code></pre></figure>
+<p><strong>What just happened.</strong> The image wasn't on the node, so the kubelet tried Docker Hub (note <code>docker.io/</code> in front: an image name without a registry means Docker Hub), got "not found", and backed off: <code>ErrImagePull</code>, then <code>ImagePullBackOff</code>. Now look at the Deployment: <strong><code>READY 2/2</code></strong>. Because <code>maxUnavailable</code> is 0, the rollout added <em>one</em> new pod, waited for it to become Ready (forever), and never removed an old one. <strong>231 requests during the bad rollout, 231 answered by the api, 0 failures.</strong> Users never noticed. <code>rollout status</code> timing out with exit code 1 is the signal a CI/CD pipeline would act on, and <code>undo</code> removed the broken pod.</p>
+<p>This is the ECS deployment circuit breaker from <a href="12-containers-ecs.html">Chapter 12</a>, in Kubernetes form. One difference: Kubernetes doesn't roll back by itself. The Deployment eventually reports <code>Progressing=False</code> (after <code>progressDeadlineSeconds</code>, 600 s by default), and it's up to you or your pipeline to undo.</p>
+
+<h2 id="drain">Maintenance: drain, cordon, uncordon, and the PDB</h2>
+<p>Nodes need maintenance: kernel patches, a Kubernetes upgrade, a disk replaced. You can't just switch one off; you first move its pods elsewhere, politely. That's a <strong>drain</strong>. Three words to know:</p>
+<ul>
+  <li><strong>cordon</strong>: mark a node unschedulable. No new pods go there; the pods already there keep running. (Like closing a till: no new customers join the queue.)</li>
+  <li><strong>drain</strong>: cordon, then <strong>evict</strong> the node's pods one by one, respecting PodDisruptionBudgets, so their controllers recreate them elsewhere. (Everyone in that queue is politely sent to another till.)</li>
+  <li><strong>uncordon</strong>: allow scheduling again.</li>
+</ul>
+<ol class="steps">
+<li><h4>Drain fsp-worker</h4>
+<figure class="code"><figcaption>Real run: placement before, the drain, placement after (trimmed)</figcaption>
+<pre><code class="language-text">before:  api-…-2b2rz fsp-worker2 | api-…-n5c4f fsp-worker | kafka-0 fsp-worker | postgres-0 fsp-worker2 | notification fsp-worker
+$ kubectl --context kind-fsp drain fsp-worker --ignore-daemonsets --delete-emptydir-data --timeout=180s   (21:32:35)
+node/fsp-worker cordoned
+evicting pod kube-system/metrics-server-79cbdf957d-945j9
+evicting pod amigoscode/amigoscode-api-6964998877-n5c4f
+evicting pod amigoscode/kafka-0
+evicting pod amigoscode/notification-service-7889f4d76c-2tp4r
+evicting pod envoy-gateway-system/envoy-gateway-684746c48f-dffbm
+pod/kafka-0 evicted
+...
+node/fsp-worker drained                          (7 s)
+$ kubectl --context kind-fsp get nodes
+fsp-control-plane   Ready                      control-plane
+fsp-worker          Ready,SchedulingDisabled   &lt;none&gt;
+fsp-worker2         Ready                      &lt;none&gt;
+after:   api x2 on fsp-worker2 | notification on fsp-worker2 | kafka-0 Pending &lt;none&gt;</code></pre></figure>
+<p><strong>What just happened.</strong> The node was cordoned (<code>SchedulingDisabled</code>) and every pod on it was evicted; their controllers created replacements on the only other worker. Two flags were needed. <code>--ignore-daemonsets</code>: DaemonSet pods (kube-proxy, kindnet) exist on every node by design, so drain leaves them alone. <code>--delete-emptydir-data</code>: our pods mount an <code>emptyDir</code> at <code>/tmp</code>, and drain refuses to delete pods with local data unless you say that data is disposable. (It is: it's scratch space.)</p>
+<p>And then the surprise: <strong><code>kafka-0</code> stayed Pending</strong>. The api and notification pods moved; Kafka didn't. Why? Ask the pod:</p>
+<figure class="code"><figcaption>Real run: k describe pod kafka-0 (events), and where the volumes live</figcaption>
+<pre><code class="language-text">Warning  FailedScheduling  default-scheduler  0/3 nodes are available: 1 node(s) didn't match PersistentVolume's node affinity,
+         1 node(s) had untolerated taint(s), 1 node(s) were unschedulable. preemption: 0/3 nodes are available:
+         3 Preemption is not helpful for scheduling.
+$ kubectl --context kind-fsp get pv -o 'custom-columns=PV:.metadata.name,CLAIM:.spec.claimRef.name,NODE:.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]'
+PV                                         CLAIM             NODE
+pvc-5ff39935-f080-4a0b-b53e-da7ff0f87dbd   data-postgres-0   fsp-worker2
+pvc-a3f13e6f-c326-49e1-96c5-d3d0e46b710a   data-kafka-0      fsp-worker</code></pre></figure>
+<p>kind's <code>standard</code> StorageClass (the local-path provisioner) creates each volume as <strong>a folder on one node's disk</strong>, and marks the PersistentVolume "only usable on that node". Kafka's data was on <code>fsp-worker</code>, the node we had just closed. So the scheduler had nowhere to put it, and it said exactly why, one reason per node: the control-plane has a taint, <code>fsp-worker</code> is unschedulable (cordoned), and <code>fsp-worker2</code> doesn't have the volume. A StatefulSet pod with a node-local volume is <strong>pinned to its node</strong>.</p>
+<p>It had a knock-on effect: notification-service restarted while Kafka was gone, with <code>No resolvable bootstrap urls given in bootstrap.servers</code>. <code>kafka</code> is a headless Service; with no Ready pod behind it, there's no DNS record at all, so the name didn't even resolve. It recovered on its own once Kafka was back:</p>
+<figure class="code"><figcaption>Real run: uncordon, and Kafka comes back to its volume</figcaption>
+<pre><code class="language-text">$ kubectl --context kind-fsp uncordon fsp-worker                  (21:33:04)
+node/fsp-worker uncordoned
+kafka-0 Ready again 6s after uncordon, on fsp-worker</code></pre></figure>
+<div class="callout senior"><p class="t">Senior's note: this is why databases in Kubernetes are a big decision</p><p>On a cloud cluster the volume would be a network disk (EBS on AWS, a Persistent Disk on GCP) that can detach from one node and attach to another, so kafka-0 would have moved, as long as the new node was in the <em>same availability zone</em> as the disk. Zones are the cloud version of exactly the trap we just fell into. And even then, a single Kafka broker or a single Postgres is down while it moves. That's the real reason Chapter 26 keeps RDS (and MSK) for production: a managed database handles failover, backups and maintenance windows so a node drain never becomes a database outage. Run stateful things in Kubernetes when you have the operators and the people for it, not because the YAML is easy.</p></div></li>
+
+<li><h4 id="pdb">The PodDisruptionBudget at work</h4>
+<p>After the first drain, both api pods were on <code>fsp-worker2</code>. That's the perfect setup to watch the PDB (<code>minAvailable: 1</code>) protect us: drain just the api pods from that node.</p>
+<figure class="code"><figcaption>Real run: draining only the api pods from fsp-worker2, first without the emptyDir flag (time offsets added; trimmed)</figcaption>
+<pre><code class="language-text">$ kubectl --context kind-fsp drain fsp-worker2 --pod-selector=app.kubernetes.io/name=amigoscode-api --timeout=180s
+node/fsp-worker2 cordoned
+error: unable to drain node "fsp-worker2" due to error: cannot delete Pods with local storage
+       (use --delete-emptydir-data to override): amigoscode/amigoscode-api-…-2b2rz, amigoscode/amigoscode-api-…-vlt4j
+$ kubectl --context kind-fsp uncordon fsp-worker2
+$ kubectl --context kind-fsp drain fsp-worker2 --pod-selector=app.kubernetes.io/name=amigoscode-api --delete-emptydir-data --timeout=180s
++0s  node/fsp-worker2 cordoned
++0s  evicting pod amigoscode/amigoscode-api-6964998877-vlt4j
++0s  evicting pod amigoscode/amigoscode-api-6964998877-2b2rz
++0s  error when evicting pods/"amigoscode-api-6964998877-2b2rz" -n "amigoscode" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
++5s  error when evicting pods/"amigoscode-api-6964998877-2b2rz" -n "amigoscode" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
++6s  pod/amigoscode-api-6964998877-vlt4j evicted
++10s error when evicting pods/"amigoscode-api-6964998877-2b2rz" -n "amigoscode" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.
++21s pod/amigoscode-api-6964998877-2b2rz evicted
++21s node/fsp-worker2 drained</code></pre></figure>
+<p><strong>What just happened.</strong> Note the first attempt: a failed drain still <em>cordons</em> the node, so we had to uncordon it before trying again. Then the real thing: drain asked to evict both api pods at once. The PDB allowed one disruption (2 pods, minimum 1 available), so the first eviction went through and the second was <strong>refused</strong>, every 5 seconds, until the replacement for the first was Ready on <code>fsp-worker</code>. Only then, at +21s, was the second pod allowed to go. At no moment did the api have fewer than one Ready pod. Without the PDB both would have been evicted at +0s, and the api would have been down for the ~15 seconds a JVM pod needs to start.</p>
+<p>Evictions go through the <strong>Eviction API</strong>, and that's where PDBs are checked. <code>kubectl delete pod</code> doesn't use it and ignores PDBs entirely, and so does a node crashing. A PDB protects against polite disruptions only.</p></li>
+
+<li><h4>Where pods land afterwards: no automatic rebalancing</h4>
+<figure class="code"><figcaption>Real run: after both uncordons, then a rollout restart</figcaption>
+<pre><code class="language-text">$ kubectl --context kind-fsp uncordon fsp-worker2
+amigoscode-api-6964998877-5bz9b fsp-worker
+amigoscode-api-6964998877-gvppp fsp-worker          &lt;- both on one node, and they stay there
+$ k rollout restart deploy/amigoscode-api
+deployment "amigoscode-api" successfully rolled out
+amigoscode-api-66b97fcdff-722dj fsp-worker2
+amigoscode-api-66b97fcdff-xz8h4 fsp-worker          &lt;- spread again</code></pre></figure>
+<p><strong>What just happened.</strong> After the uncordon, both api pods stayed on <code>fsp-worker</code>. The topology spread rule is only checked <strong>when a pod is scheduled</strong>; Kubernetes never moves a running pod to tidy up. One node dying now would take both api pods with it. <code>rollout restart</code> creates fresh pods through a normal rolling update, and the scheduler spread them again. (Projects such as the <em>descheduler</em> do this automatically by evicting badly placed pods.) The control-plane node never gets any of our pods because of its taint, which the cluster shows plainly:</p>
+<figure class="code"><figcaption>Real run (captured later): the nodes' taints</figcaption>
+<pre><code class="language-text">$ kubectl --context kind-fsp describe node fsp-control-plane | grep Taints
+Taints:             node-role.kubernetes.io/control-plane:NoSchedule
+$ kubectl --context kind-fsp describe node fsp-worker | grep Taints
+Taints:             &lt;none&gt;</code></pre></figure></li>
+</ol>
+<div class="quiz" data-answer="a"><p class="q">On our kind cluster, you drain the node that holds <code>data-postgres-0</code>. What happens to <code>postgres-0</code>?</p><div class="opts">
+<button data-k="a" type="button">It's evicted and stays Pending until the node is uncordoned, because its local-path volume only exists on that node; meanwhile the api pods go unready</button>
+<button data-k="b" type="button">It moves to the other worker with its data, like any StatefulSet pod</button>
+<button data-k="c" type="button">The drain refuses to evict it, because StatefulSet pods are protected by default</button>
+</div><p class="explain">Exactly what happened to kafka-0 in the live run: <code>didn't match PersistentVolume's node affinity</code>, Pending until uncordon. For Postgres the knock-on effect is bigger: the api's readiness includes the database, so every api pod goes 0/1 (as in the <a href="#readiness">readiness step</a>). Nothing protects StatefulSet pods from a drain unless you add a PDB for them, and with a single replica a <code>minAvailable: 1</code> PDB would block the drain forever, which is the subject of Exercise 3.</p></div>
+<div class="exercise"><p class="t">Exercise 2: predict a full drain of fsp-worker2</p>
+<p>Take the placement from the <a href="#why">cluster diagram</a> (right after <code>up.sh</code>). Predict what <code>kubectl drain fsp-worker2 --ignore-daemonsets --delete-emptydir-data</code> does to each pod on that node, and what a user of <code>localhost:8800</code> notices, before you run anything.</p>
+<details><summary>Hint</summary><p>Go pod by pod and ask three questions: is there another Ready replica elsewhere? Is there a PDB? Does it have a node-local volume? Then remember what depends on what: the api's readiness includes Postgres, and the Envoy proxy carries <em>all</em> traffic.</p></details>
+<details><summary>Solution</summary><ul>
+<li><strong>api (pod 2)</strong>: evicted at once (the PDB allows one disruption, the other api pod on fsp-worker is Ready), replaced on fsp-worker. But see Postgres below.</li>
+<li><strong>postgres-0</strong>: evicted, then <strong>Pending</strong>, because <code>data-postgres-0</code> lives on fsp-worker2. Every api pod goes unready about 20 s later, and logins fail (with 504s, as in the readiness step) until you uncordon.</li>
+<li><strong>notification-service, react, angular</strong>: one replica each and no PDB, so they're evicted immediately and recreated on fsp-worker: a short gap for each (React was Ready in 3 s at start-up; notification needs its JVM start).</li>
+<li><strong>Envoy proxy</strong>: one replica, recreated on fsp-worker. <strong>Every route</strong> is unreachable until the new proxy is Ready; kube-proxy then sends NodePort 30080 to its new home (<code>externalTrafficPolicy: Cluster</code>).</li>
+<li><strong>User experience</strong>: a short total outage while Envoy moves, then the React page loads but sign-up and login fail until fsp-worker2 is uncordoned and Postgres returns to its volume.</li>
+</ul><p>I didn't run this exact drain; it's reasoned from the two drains above, which behaved exactly like this for the pods involved. The real lesson: a single replica without a PDB, or with a node-local volume, turns "routine maintenance" into an outage. In production that's what two Envoy replicas, managed databases and zone-aware storage are for.</p></details></div>
+
+<h2 id="netpol">NetworkPolicy: blocked versus allowed, for real</h2>
+<p>Chapter 26 warned that a NetworkPolicy is only a wish until the network plugin enforces it, and that the course hadn't been able to test it (<a href="26-kubernetes-basics.html#networkpolicy">the gotcha</a>). Now we test it. Our policy says "Postgres accepts 5432 only from pods labelled <code>amigoscode.dev/db-client=true</code>". So: start a throwaway pod <em>without</em> that label and ask Postgres whether it's there, then the same pod <em>with</em> the label.</p>
+<figure class="code"><figcaption>Terminal: a one-shot test pod that passes Pod Security "restricted" (from the run's notes)</figcaption>
+<pre><code class="language-bash">k run np-test --image=postgres:16-alpine --restart=Never --rm -it --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":70,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"np-test","image":"postgres:16-alpine","command":["pg_isready","-h","postgres","-t","5"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'</code></pre></figure>
+<figure class="code"><figcaption>Real run: the same check without and with the label</figcaption>
+<pre><code class="language-text">$ k get networkpolicy
+NAME                           POD-SELECTOR                      AGE
+postgres-allow-app-pods-only   app.kubernetes.io/name=postgres   6m13s
+--- pod WITHOUT the label amigoscode.dev/db-client=true
+postgres:5432 - no response
+exit=2
+--- same pod WITH amigoscode.dev/db-client=true
+postgres:5432 - accepting connections
+exit=0</code></pre></figure>
+<p><strong>What just happened.</strong> Without the label, the connection was silently dropped (<code>no response</code> after the 5-second timeout, exit code 2); with it, Postgres answered. <strong>kindnet enforces NetworkPolicy</strong>, verified. The long <code>--overrides</code> is the price of our namespace's Pod Security level: a plain <code>kubectl run</code> would be rejected, exactly like <code>psa-bad</code> in <a href="26-kubernetes-basics.html#pss">Chapter 26</a>. (<code>postgres:16-alpine</code> is just a convenient image that contains <code>pg_isready</code>; uid 70 is its <code>postgres</code> user.)</p>
+<p>One more experiment, and it didn't go the way I expected. I tried to make <em>one</em> api pod unready by removing its label, so the policy would cut it off from Postgres:</p>
+<figure class="code"><figcaption>Real run: remove the db-client label from a running api pod and keep logging in (trimmed)</figcaption>
+<pre><code class="language-text">+0s  n59dx(1/1) xq6qq(1/1) | endpoints: xq6qq=true n59dx=true | 10 logins: 401 401 401 401 401 401 401 401 401 401
+$ k label pod/amigoscode-api-6964998877-n59dx amigoscode.dev/db-client-
+pod/amigoscode-api-6964998877-n59dx unlabeled
++35s n59dx(1/1) xq6qq(1/1) | endpoints: xq6qq=true n59dx=true | 10 logins: 401 401 401 401 401 401 401 401 401 401
++71s n59dx(1/1) xq6qq(1/1) | endpoints: xq6qq=true n59dx=true | 10 logins: 401 401 401 401 401 401 401 401 401 401</code></pre></figure>
+<p>Nothing happened for 70 seconds. The pod stayed Ready and kept answering logins. The reason: the api's connection pool (Hikari) had opened its connections to Postgres <em>before</em> the label change, and kindnet's policy applies to <strong>new</strong> connections. Established connections kept working. Not every network plugin behaves this way, but many don't cut existing flows. Two lessons: a policy change isn't an instant kill switch, and if you test a policy, test with a fresh pod, as above.</p>
+
+<h2 id="pvc">Data survives: deleting postgres-0</h2>
+<p>Chapter 26 explained that a StatefulSet pod gets its own PersistentVolumeClaim, which outlives the pod. Prove it: count the rows, delete the pod, count again.</p>
+<figure class="code"><figcaption>Real run: row counts before and after deleting postgres-0 (the two queries' results formatted onto one line each)</figcaption>
+<pre><code class="language-text">$ k exec postgres-0 -- psql -U amigoscode -d customer -tAc 'select count(*) from customer'   (and the newest email, and the notification count)
+20 customers, newest: walton.parker@amigoscode.com
+2 notifications
+$ k delete pod postgres-0                                         (21:33:54)
+pod "postgres-0" deleted from amigoscode namespace
+postgres-0 Ready again after 4s (new uid: yes, node fsp-worker2)
+20 customers, newest: walton.parker@amigoscode.com
+2 notifications
+$ k get pvc data-postgres-0
+NAME              STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+data-postgres-0   Bound    pvc-5ff39935-f080-4a0b-b53e-da7ff0f87dbd   1Gi        RWO            standard       21m</code></pre></figure>
+<p><strong>What just happened.</strong> A genuinely new pod (new UID) with the <strong>same name</strong>, on the <strong>same node</strong> (the only place its volume exists), mounting the <strong>same claim</strong>, Ready in 4 seconds (a restart of an initialized database is quick; first-time init took much longer). Same 20 customers, same newest one. Kafka showed the same thing after its eviction during the drain: the committed offsets were still there (<code>notification-service customer.events 2  CURRENT-OFFSET 2  LOG-END-OFFSET 2  LAG 0</code>) and <code>/var/lib/kafka/data</code> held the <code>__consumer_offsets</code> folders. That only works because of the <code>KAFKA_LOG_DIRS</code> line Chapter 26 insisted on; without it, Kafka would have written into the container and the volume would have been empty.</p>
+
+<h2 id="debugging">Debugging toolkit: logs, exec, port-forward, events, debug, explain</h2>
+<p>You've already used most of these in passing. Here they are together, each with a real output, so you know what to reach for.</p>
+<ol class="steps">
+<li><h4>Logs: one pod, all pods, the previous container</h4>
+<figure class="code"><figcaption>Real run: the last log line of every api pod, prefixed with the pod's name (lines cut at the logger name)</figcaption>
+<pre><code class="language-text">$ k logs -l app.kubernetes.io/name=amigoscode-api --prefix --tail=1
+[pod/amigoscode-api-…-5bz9b/api] 2026-12-28T02:33:54.850Z  WARN 1 --- [amigoscode-api] [   scheduling-1] … com.zaxxer.hikari.pool.PoolBase
+[pod/amigoscode-api-…-gvppp/api] 2026-12-28T02:34:14.317Z  WARN 1 --- [amigoscode-api] [nio-8080-exec-4] … o.s.b.h.a.e.HealthEndpointSupport</code></pre></figure>
+<p><code>-l</code> selects by label, so you read every replica at once; <code>--prefix</code> says which line came from which pod. Add <code>-f</code> to follow. And the one that matters most for crashes: <code>--previous</code>, the log of the container that died, which is how we found the Flyway error <a href="#pods-up">at start-up</a>. (Those two WARN lines are the Hikari pool and health check after Postgres had been deleted a minute earlier, the hiccup from the <a href="#readiness">readiness step</a>.)</p></li>
+<li><h4>exec: look inside, and meet the read-only filesystem</h4>
+<figure class="code"><figcaption>Real run: who am I inside the api container, and can I write?</figcaption>
+<pre><code class="language-text">$ k exec deploy/amigoscode-api -- id
+uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),4(adm),20(dialout),...
+$ k exec deploy/amigoscode-api -- touch /app/x
+touch: cannot touch '/app/x': Read-only file system
+command terminated with exit code 1</code></pre></figure>
+<p><code>exec deploy/…</code> picks one pod of the Deployment for you. The output proves two pieces of our <a href="26-kubernetes-basics.html#pss">security context</a> on the running cluster: the process runs as uid 1000, not root, and the root filesystem is read-only (only the <code>/tmp</code> emptyDir is writable). An attacker who gets code execution can't drop a file into the app's folder. It also means you can't "just quickly edit a config file in the pod", which is a good thing: pods are disposable, and fixes belong in the image or the YAML.</p></li>
+<li><h4>port-forward: reach what the Gateway doesn't expose</h4>
+<figure class="code"><figcaption>Real run: the actuator health endpoint, which has no HTTPRoute</figcaption>
+<pre><code class="language-text">$ k port-forward svc/amigoscode-api 18080:8080 &amp;
+$ curl -s localhost:18080/actuator/health
+{"groups":["liveness","readiness"],"status":"UP"}</code></pre></figure>
+<p>The Gateway only routes the paths we chose; actuator isn't one of them, on purpose. <code>port-forward</code> opens a tunnel from your laptop through the API server to one pod behind the Service: perfect for a quick look, never a way to serve users. The README's version, <code>k port-forward svc/postgres 15432:5432</code>, lets you point a database GUI at the cluster's Postgres. (A port-forward enters the pod through the kubelet rather than over the pod network, so on most network plugins the NetworkPolicy doesn't see it.)</p></li>
+<li><h4>events: what just happened in the namespace</h4>
+<figure class="code"><figcaption>Real run: k get events --sort-by=.lastTimestamp | tail (messages cut)</figcaption>
+<pre><code class="language-text">24s   Normal    Killing                   pod/postgres-0      Stopping container postgres
+23s   Normal    Pulled                    pod/postgres-0      Container image "pgvector/pgvector:1.0.0-pg19" already present on machine ...
+23s   Normal    Started                   pod/postgres-0      Container started
+21s   Warning   FailedGetResourceMetric   horizontalpodautoscaler/amigoscode-api   failed to get cpu utilization: did not receive metrics for targeted pods (pods might be unready)
+18s   Warning   Unhealthy                 pod/amigoscode-api-…-5bz9b   Readiness probe failed: Get "http://10.244.2.15:8080/actuator/health/readiness": context deadline exce…</code></pre></figure>
+<p>Events are the cluster's diary: every controller writes down what it did and what failed. They're kept for about an hour by default, so read them soon. <code>--sort-by=.lastTimestamp</code> matters: without it the order isn't by time. A habit worth forming: <code>k get events --sort-by=.lastTimestamp | tail -20</code> before you form any theory.</p></li>
+<li><h4>kubectl debug: tools for an image that has none</h4>
+<p>Our JVM images have no <code>ps</code>, no <code>wget</code>, nothing to debug with. <code>kubectl debug</code> adds an <strong>ephemeral container</strong> with the tools you want to a running pod, sharing its process namespace (<code>--target</code>) and its network:</p>
+<figure class="code"><figcaption>Real run: a busybox debugger next to the api container, then its output from the logs</figcaption>
+<pre><code class="language-text">$ k debug amigoscode-api-6964998877-5bz9b -i --image=busybox:1.38.0 --target=api --profile=restricted \
+    -- sh -c 'id; ps | head -5; wget -qO- localhost:8080/actuator/health'
+Targeting container "api". If you don't see processes from this container it may be because the container runtime doesn't support this feature.
+Defaulting debug container name to debugger-6q8rw.
+$ k logs pod/amigoscode-api-6964998877-5bz9b -c debugger-6q8rw
+uid=1000 gid=1000 groups=1000
+PID   USER     TIME  COMMAND
+    1 1000      0:13 java -cp @/app/jib-classpath-file com.amigoscode.Main
+   59 1000      0:00 sh -c id; ps | head -5; wget -qO- localhost:8080/actuator/health
+{"groups":["liveness","readiness"],"status":"UP"}</code></pre></figure>
+<p>The debugger sees the api's JVM as PID 1 and reaches it on <code>localhost:8080</code>, because containers in a pod share a network namespace. <code>--profile=restricted</code> gives the debug container a security context that passes our namespace's Pod Security level; without it, the request is rejected. One gotcha from the run: with <code>-i</code> and a one-shot command, the command can finish before kubectl attaches, so the output went to the ephemeral container's log, hence the <code>k logs … -c debugger-6q8rw</code>. Interactively, use <code>k debug -it &lt;pod&gt; --image=busybox:1.38.0 --target=api --profile=restricted -- sh</code>. Ephemeral containers can't be removed from a pod; they disappear when the pod does.</p></li>
+<li><h4>kubectl explain: the manual, from your own cluster</h4>
+<figure class="code"><figcaption>Real run: kubectl explain on a core field and on a CRD field (trimmed)</figcaption>
+<pre><code class="language-text">$ kubectl explain deployment.spec.strategy.rollingUpdate.maxUnavailable
+FIELD: maxUnavailable &lt;IntOrString&gt;
+DESCRIPTION:
+    The maximum number of pods that can be unavailable during the update. Value
+    can be an absolute number (ex: 5) or a percentage of desired pods (ex: 10%).
+    Absolute number is calculated from percentage by rounding down. This can not
+    be 0 if MaxSurge is 0. Defaults to 25%. ...
+$ kubectl explain httproute.spec.rules.matches.path
+GROUP:      gateway.networking.k8s.io
+KIND:       HTTPRoute
+    Path specifies a HTTP request path matcher. If this field is not
+    specified, a default prefix match on the "/" path is provided.
+  type	&lt;string&gt;
+  enum: Exact, PathPrefix, RegularExpression</code></pre></figure>
+<p>"This can not be 0 if MaxSurge is 0" is the kind of rule you'd otherwise learn from a failed apply. And it works for CRDs too, so the Gateway API documentation for your exact installed version is one command away.</p></li>
+</ol>
+
+<h3 id="oom">OOMKilled (137) versus SIGTERM (143)</h3>
+<p>Chapter 26 said that a container over its memory limit is killed by the kernel. Let's see it. On notification-service (one replica, so <code>maxUnavailable: 0</code> keeps the old pod serving while the new one fails), set a memory limit far too small for a JVM:</p>
+<figure class="code"><figcaption>Real run: a 160 MiB limit, sampled every 8 s, then the last state (trimmed)</figcaption>
+<pre><code class="language-text">$ k set resources deploy/notification-service --requests=memory=128Mi --limits=memory=160Mi
+deployment.apps/notification-service resource requirements updated
++8s  …-g5kvj 1/1 Running 2 | …-sh47s 0/1 Running 1
++16s …-g5kvj 1/1 Running 2 | …-sh47s 0/1 CrashLoopBackOff 1
++56s …-g5kvj 1/1 Running 2 | …-sh47s 0/1 OOMKilled 3
+$ k get pod notification-service-7f55b6cbf5-sh47s -o jsonpath='{.status.containerStatuses[0].lastState}'
+{"terminated":{"exitCode":137,"reason":"OOMKilled","startedAt":"2026-12-28T02:36:28Z","finishedAt":"2026-12-28T02:36:32Z"}}
+$ k describe pod notification-service-7f55b6cbf5-sh47s
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+    Restart Count:  3
+    Limits:
+      memory:  160Mi
+$ k rollout undo deploy/notification-service
+deployment.apps/notification-service rolled back</code></pre></figure>
+<p><strong>What just happened.</strong> The JVM sized its heap from the limit (<code>MaxRAMPercentage=60</code>, so about 96 MiB), but heap plus metaspace plus code cache plus threads didn't fit in 160 MiB. Four seconds into start-up (<code>startedAt … 02:36:28</code>, <code>finishedAt … 02:36:32</code>), the kernel's OOM killer ended it with SIGKILL: <strong>exit code 137 = 128 + 9</strong>. The JVM never got a chance to log anything about it; its log simply stops mid-start-up. Meanwhile the old pod <code>g5kvj</code> kept serving, the same safety net as the <a href="#bad-image">bad image</a>.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Exit code</th><th>Signal</th><th>Who sent it</th><th>What it means</th><th>Seen in this chapter</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>none</td><td>the app exited by itself</td><td>An application error; read <code>logs --previous</code>.</td><td>Flyway couldn't reach Postgres</td></tr>
+<tr><td>137</td><td>9, SIGKILL</td><td>the kernel (OOM) or the kubelet after the grace period</td><td>Killed without warning. With reason <code>OOMKilled</code>: over the memory limit.</td><td>the 160 MiB limit</td></tr>
+<tr><td>143</td><td>15, SIGTERM</td><td>someone asked it to stop</td><td>A graceful stop: a delete, a drain, a rollout, or our <code>kill 1</code>.</td><td><code>kill 1</code> on notification-service</td></tr>
+</tbody></table></div>
+<p>Note the <code>set resources</code> command: I had to lower the <em>request</em> too. Requests must be at most the limits, so <code>--limits=memory=160Mi</code> alone, with the existing 384Mi request, would be rejected by the API server. Another rule you learn once.</p>
+<div class="callout fact"><p class="t">Fun fact</p><p>The "128 + signal number" rule isn't a Kubernetes invention: it's how Unix shells report a process killed by a signal, and container runtimes adopted it. So 130 is Ctrl-C (SIGINT, 2), 137 is <code>kill -9</code>, 139 is a segfault (SIGSEGV, 11) and 143 is a polite <code>kill</code>. Once you know it, an exit code tells you who ended the process before you read a single log line.</p></div>
+
+<h3 id="flowchart">The troubleshooting flowchart</h3>
+<p>Every failure in this chapter fits one picture. It's the <a href="26-kubernetes-basics.html#apply-flow">apply story</a> from Chapter 26, turned into questions: find the first step where the story stopped.</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 600" role="img" aria-label="Troubleshooting flowchart for a pod or route that doesn't work. Go down the questions in order; at the first yes, go right to the check. 1. Is the pod Pending? Describe the pod and read the FailedScheduling event: not enough requested CPU or memory, a taint, or a PersistentVolume's node affinity, as with kafka-0 during the drain. 2. ImagePullBackOff or ErrImagePull? Check the image name and tag, whether kind load ran, and registry credentials, as with the does-not-exist tag. 3. CrashLoopBackOff, Error or OOMKilled? Read logs with --previous and the last state's exit code: 1 is an app error such as Flyway, 137 is OOMKilled, 143 is SIGTERM. 4. Running but not Ready, 0 of 1? Describe the pod for Unhealthy events; usually a dependency is down, as when Postgres was stopped. 5. Ready, but the Service has no endpoints? Get the endpointslices and compare the Service selector with the pod labels and the targetPort name. 6. Endpoints are fine but the Gateway answers 404, 503 or 504? Check the HTTPRoute's conditions, path match and parentRefs; 503 means no endpoints at all, 504 means the backend was too slow.">
+  <defs>
+    <marker id="g27d3-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g27d3-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <g>
+    <rect class="box hl" x="20" y="20" width="300" height="70" rx="10"/><text class="ttl" x="170" y="50" text-anchor="middle">1. Pending?</text><text class="sm" x="170" y="72" text-anchor="middle">step 4: the scheduler</text>
+    <rect class="box hl" x="20" y="115" width="300" height="70" rx="10"/><text class="ttl" x="170" y="145" text-anchor="middle">2. ImagePullBackOff?</text><text class="sm" x="170" y="167" text-anchor="middle">step 5: the pull</text>
+    <rect class="box hl" x="20" y="210" width="300" height="70" rx="10"/><text class="ttl" x="170" y="240" text-anchor="middle">3. CrashLoopBackOff / OOMKilled?</text><text class="sm" x="170" y="262" text-anchor="middle">step 5: the container starts and dies</text>
+    <rect class="box hl" x="20" y="305" width="300" height="70" rx="10"/><text class="ttl" x="170" y="335" text-anchor="middle">4. Running but 0/1?</text><text class="sm" x="170" y="357" text-anchor="middle">step 6: readiness</text>
+    <rect class="box hl" x="20" y="400" width="300" height="70" rx="10"/><text class="ttl" x="170" y="430" text-anchor="middle">5. Ready, no endpoints?</text><text class="sm" x="170" y="452" text-anchor="middle">step 7: the Service</text>
+    <rect class="box hl" x="20" y="495" width="300" height="70" rx="10"/><text class="ttl" x="170" y="525" text-anchor="middle">6. Gateway 404 / 503 / 504?</text><text class="sm" x="170" y="547" text-anchor="middle">the route at the edge</text>
+  </g>
+  <g>
+    <path class="ln" d="M170 90V111M170 185V206M170 280V301M170 375V396M170 470V491" marker-end="url(#g27d3-a)"/>
+    <text class="sm" x="178" y="105">no</text><text class="sm" x="178" y="200">no</text><text class="sm" x="178" y="295">no</text><text class="sm" x="178" y="390">no</text><text class="sm" x="178" y="485">no</text>
+    <path class="ln acc" d="M320 55H376M320 150H376M320 245H376M320 340H376M320 435H376M320 530H376" marker-end="url(#g27d3-b)"/>
+    <text class="sm" x="334" y="48">yes</text><text class="sm" x="334" y="143">yes</text><text class="sm" x="334" y="238">yes</text><text class="sm" x="334" y="333">yes</text><text class="sm" x="334" y="428">yes</text><text class="sm" x="334" y="523">yes</text>
+  </g>
+  <g>
+    <rect class="box sky" x="380" y="20" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="42">k describe pod → FailedScheduling event</text>
+    <text class="sm" x="396" y="62">requests too big, a taint, PV node affinity</text>
+    <text class="sm" x="396" y="80">here: kafka-0 during the drain</text>
+    <rect class="box sky" x="380" y="115" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="137">image name and tag? kind load done? registry login?</text>
+    <text class="sm" x="396" y="157">events: Failed to pull image … not found</text>
+    <text class="sm" x="396" y="175">here: the does-not-exist tag; the zsh $i:local slip</text>
+    <rect class="box sky" x="380" y="210" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="232">k logs --previous + lastState exit code</text>
+    <text class="sm" x="396" y="252">1 = app error · 137 = OOMKilled / SIGKILL · 143 = SIGTERM</text>
+    <text class="sm" x="396" y="270">here: Flyway at start-up; the 160 MiB limit</text>
+    <rect class="box sky" x="380" y="305" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="327">k describe pod → "Readiness probe failed"</text>
+    <text class="sm" x="396" y="347">usually a dependency (our readiness includes the DB)</text>
+    <text class="sm" x="396" y="365">here: Postgres scaled to 0, no restarts</text>
+    <rect class="box sky" x="380" y="400" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="422">k get endpointslices -l kubernetes.io/service-name=…</text>
+    <text class="sm" x="396" y="442">Service selector vs pod labels; targetPort name</text>
+    <text class="sm" x="396" y="460">(Chapter 26's "audit" exercise: label and port typos)</text>
+    <rect class="box sky" x="380" y="495" width="500" height="70" rx="10"/>
+    <text class="lbl" x="396" y="517">k get httproute -o yaml → status conditions, paths</text>
+    <text class="sm" x="396" y="537">503 = no endpoints at all · 504 = backend too slow</text>
+    <text class="sm" x="396" y="555">here: scale to 0 (503); all pods unready (504)</text>
+  </g>
+</svg>
+<figcaption>Go down the left column and stop at the first "yes". Every right-hand box names the command and a real case from this chapter. If you reach the bottom with all "no", the problem is inside the app: back to the logs.</figcaption>
+</figure>
+<div class="exercise"><p class="t">Exercise 3: write a PDB for notification-service</p>
+<p>Write a PodDisruptionBudget for notification-service, which runs <strong>one</strong> replica. First predict what <code>minAvailable: 1</code> would do to a <code>kubectl drain</code> of its node. Then write a version that protects it without blocking maintenance, and say what else you'd change to make it really highly available.</p>
+<details><summary>Hint</summary><p>With one pod and <code>minAvailable: 1</code>, how many disruptions are allowed? Look at the <code>ALLOWED DISRUPTIONS</code> column of <code>k get pdb</code>. And let kubectl write the YAML: <code>kubectl create poddisruptionbudget … --dry-run=client -o yaml</code>.</p></details>
+<details><summary>Solution</summary>
+<p><code>minAvailable: 1</code> with one replica allows <strong>0</strong> disruptions. A drain would retry the eviction every 5 seconds ("Cannot evict pod as it would violate the pod's disruption budget"), exactly like the second api pod above, except that no replacement can ever appear first, because the Deployment only wants one pod. The drain hangs until its <code>--timeout</code>. I didn't run this case; it's the same refusal you saw in the <a href="#pdb">PDB step</a>, with no way out.</p>
+<figure class="code"><figcaption>Real run (captured later): kubectl create poddisruptionbudget notification-service --selector=app.kubernetes.io/name=notification-service --max-unavailable=1 --dry-run=client -o yaml (status trimmed)</figcaption>
+<pre><code class="language-yaml">apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: notification-service
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: notification-service</code></pre></figure>
+<p><code>maxUnavailable: 1</code> never blocks a drain, and it still stops a drain from evicting <em>two</em> notification pods at once if you scale up later. With one replica, though, every drain is a short outage of the consumer: events wait in Kafka (no loss, thanks to committed offsets) and notifications arrive a little late. Real availability means <strong>2+ replicas</strong> (Kafka's group gives the partitions to the survivor) plus a PDB, and spread across nodes like the api. If you add it to the repo, put it in the <code>autoscaling</code> component next to the api's PDB, and the policy and namespace tests will cover it automatically.</p>
+</details></div>
+<div class="exercise"><p class="t">Exercise 4: find why a pod is Pending</p>
+<p>This is the real event from kafka-0 during the drain. Explain each of the three clauses, say which node each one refers to, and give two different ways to get the pod running again.</p>
+<pre><code class="language-text">0/3 nodes are available: 1 node(s) didn't match PersistentVolume's node affinity,
+1 node(s) had untolerated taint(s), 1 node(s) were unschedulable.</code></pre>
+<details><summary>Hint</summary><p>Three nodes, three reasons: the scheduler explains every node it rejected. Which node is cordoned? Which one has a taint by default? Where does <code>data-kafka-0</code> live (<code>kubectl get pv</code> with the custom columns above)?</p></details>
+<details><summary>Solution</summary><ul>
+<li><strong>"were unschedulable"</strong>: <code>fsp-worker</code>, cordoned by the drain (<code>SchedulingDisabled</code>).</li>
+<li><strong>"had untolerated taint(s)"</strong>: <code>fsp-control-plane</code>, with <code>node-role.kubernetes.io/control-plane:NoSchedule</code>; our pods don't tolerate it.</li>
+<li><strong>"didn't match PersistentVolume's node affinity"</strong>: <code>fsp-worker2</code>, which is available but doesn't have the volume; <code>data-kafka-0</code> is a folder on fsp-worker's disk.</li>
+</ul><p>Ways out: (1) <code>kubectl uncordon fsp-worker</code>: what the live run did, and kafka-0 was Ready 6 s later; (2) if the node were gone for good, accept the data loss: delete the PVC (<code>k delete pvc data-kafka-0</code>) and the pod, and the StatefulSet creates a fresh, empty volume on a schedulable node. Option 2 loses every topic and offset, which is why it's a decision, not a fix. Never "fix" it by adding a toleration for the control-plane taint; the pod still couldn't reach its volume there.</p></details></div>
+
+<h2 id="local-full">The whole system: the <code>local-full</code> overlay</h2>
+<p>So far we ran <code>overlays/local</code>. <code>local-full</code> adds the two heavier components: the AI assistant from <a href="22-ai-assistant.html">Chapter 22</a> (retrieval-only, since there's no API key in the cluster) and the Rust event pipeline from <a href="23-rust-realtime.html">Chapter 23</a>. In one go that's <code>COMPONENTS=full k8s/scripts/up.sh</code>; the live run added them to the running cluster instead.</p>
+<figure class="code"><figcaption>Real run: build-images.sh for the four extra images (Rust compiled in Docker with a cold cargo cache; warnings trimmed)</figcaption>
+<pre><code class="language-text">==&gt; build amigoscode/assistant-service:local
+    built in 20s, 730 MB
+==&gt; build amigoscode/assistant-corpus:local
+    built in 2s, 6 MB
+==&gt; build amigoscode/event-analytics:local
+    built in 140s, 41 MB
+==&gt; build amigoscode/event-gateway:local
+    built in 95s, 120 MB</code></pre></figure>
+<p>4 minutes 20 seconds in total, most of it compiling Rust. Look at the sizes: the Rust analytics service is 41 MB (a distroless image), the assistant's JVM image 730 MB, and the corpus image is 6 MB of busybox plus the course text that the assistant's init container copies into a shared volume.</p>
+<div class="callout warn"><p class="t">The second zsh trap: <code>$i:local</code></p><p>The first time, two <code>event-*</code> pods went to <code>ImagePullBackOff</code>. The images had never reached the nodes: my hand-written loop said <code>kind load docker-image amigoscode/$i:local</code> in zsh, and in zsh <code>$i:l</code> is a <em>modifier</em> (lowercase), so <code>$i:local</code> became the value of <code>$i</code>, lowercased, followed by <code>ocal</code>. The load "succeeded" in 0 seconds, loading nothing useful. The fix is braces: <code>${i}:local</code>. Then <code>kind load</code> took 27 s, 2 s and 3 s as expected, and <code>k delete pod</code> on the stuck pods let them start. Our scripts write <code>"amigoscode/$img:$IMAGE_TAG"</code> but run under bash, where there are no such modifiers, so they're safe. The <a href="#flowchart">flowchart</a> took me straight there: ImagePullBackOff, so "was kind load done?".</p></div>
+<figure class="code"><figcaption>Real run: kubectl apply -k k8s/overlays/local-full on the running cluster (21:43:51)</figcaption>
+<pre><code class="language-text">service/assistant-service created
+service/event-analytics created
+service/event-analytics-grpc created
+service/event-gateway created
+deployment.apps/assistant-service created
+deployment.apps/event-analytics created
+deployment.apps/event-gateway created
+httproute.gateway.networking.k8s.io/assistant-service created
+httproute.gateway.networking.k8s.io/event-analytics created
+httproute.gateway.networking.k8s.io/event-gateway created
+networkpolicy.networking.k8s.io/event-analytics-grpc-from-gateway-only created</code></pre></figure>
+<p>Eleven new objects; everything that already existed was left alone. That's <code>kubectl apply</code>'s declarative nature: you send the whole desired state, and only the difference changes. The assistant was Ready after about 3 minutes, which its log explains:</p>
+<figure class="code"><figcaption>Real run: assistant-service log highlights (trimmed)</figcaption>
+<pre><code class="language-text">Loaded all-MiniLM-L6-v2 in 13463 ms (cache: /models/onnx)
+Indexed CUSTOMER_REGISTERED for customer 3: new
+Ingested /corpus: IngestReport[files=21, chunks=974, inserted=974, unchanged=0, deleted=0, millis=174877]</code></pre></figure>
+<p>It downloaded the embedding model into an emptyDir, consumed <code>customer.events</code> too (in its own consumer group, so notification-service is unaffected), and embedded 974 chunks of the course in about three minutes. Then it worked through the Gateway:</p>
+<figure class="code"><figcaption>Real run: the new routes through localhost:8800 (responses shortened)</figcaption>
+<pre><code class="language-text">$ POST /api/v1/assistant/ask {"question":"How does the transactional outbox work?"}   (with a user's JWT)
+{'outcome': 'RETRIEVAL_ONLY', 'model': 'retrieval-only', 'llmConfigured': False,
+ 'answer': "Claude isn't configured on this server (no ANTHROPIC_API_KEY and no `ant auth login` profile), so here are the most relevant course passages instead: ..."}
+sources: ['Chapter 5: Transactions, for real › Propagation ...', 'Chapter 7: Never lose an event: Kafka and the Transactional Outbox › The Transactional Outbox', ...]
+HTTP 200 in 0.248017s
+$ GET /api/stats       -&gt; {"totals":{"registered":0,"updated":0,"deleted":0,"unknown":0}, ...}   HTTP 200
+$ GET /sse/events (Authorization: Bearer ...), then sign up a customer:
+retry: 2000
+: connected
+data: {"kind":"event","event":{"type":"CUSTOMER_REGISTERED","customerId":22,"name":"SSE Test",...}}
+$ GET /api/stats       -&gt; {"totals":{"registered":2,"updated":0,"deleted":0,"unknown":0}, ...}</code></pre></figure>
+<p>The sign-up crossed api, outbox, Kafka, the Rust event-gateway (which streamed it over SSE) and event-analytics over gRPC (which counted it). And the gRPC NetworkPolicy from the realtime component, tested the same way as Postgres's:</p>
+<figure class="code"><figcaption>Real run: reaching event-analytics from a random pod and from event-gateway</figcaption>
+<pre><code class="language-text">--- from a random busybox pod:  grpc-BLOCKED (event-analytics-grpc:50051)   http-open (event-analytics:8084)
+--- from the event-gateway pod: grpc-open</code></pre></figure>
+<h3>The second bug: the assistant at its memory limit</h3>
+<figure class="code"><figcaption>Real run: k top pods during the ingest, and the container's own memory accounting (cgroup memory.stat, summarised)</figcaption>
+<pre><code class="language-text">assistant-service-…   1977m   1514Mi       (limit at the time: 1536Mi)
+event-analytics-…        1m      0Mi
+event-gateway-…          4m      3Mi
+$ kubectl exec deploy/assistant-service -c assistant -- ... /sys/fs/cgroup/memory.stat
+anon 1384 MiB   file 141 MiB   peak 1535 MiB   oom_kill 0</code></pre></figure>
+<p>The assistant peaked at <strong>1535 MiB against a 1536 MiB limit</strong>: one mebibyte from an OOMKill. It hadn't been killed (<code>oom_kill 0</code>), but the next bigger corpus would have done it, probably in the middle of an ingest, as a mysterious 137. The limit had been an estimate written before anything ran. The fix, now in the repo, is based on the measurement and says so:</p>
+<figure class="code"><figcaption>k8s/components/assistant/deployment.yaml (excerpt: the main container's resources)</figcaption>
+<pre><code class="language-yaml">          # measured on kind: ~1.4 GiB anonymous memory after ingesting the course (974 chunks),
+          # peak right at 1.5 GiB -&gt; 2 GiB limit leaves headroom
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi</code></pre></figure>
+<p>The rollout with the new limit came up in seconds: <code>IngestReport[files=21, chunks=974, inserted=0, unchanged=974, deleted=0, millis=475]</code>. The chunks were already in Postgres; only the model had to be downloaded again, because its cache is an emptyDir that dies with the pod. With <code>local-full</code> running, the Docker VM used 6.6 GB. Afterwards the live run removed the extra objects again, so the cluster matched <code>overlays/local</code> exactly (<code>kubectl diff -k k8s/overlays/local</code> exited 0).</p>
+<div class="callout senior"><p class="t">Senior's note: limits are measurements, not guesses</p><p>Every resource number you write before the service has run is a guess, and guesses are usually wrong in the dangerous direction. The habit: run it under realistic work, read <code>kubectl top</code> and the cgroup's <code>peak</code>, set the request near the steady state and the limit with headroom above the peak, and write in a comment where the number came from, as that file now does. Then re-check when the workload changes (a bigger corpus, more traffic). In production, a metrics system that keeps history (Prometheus, as in <a href="21-observability.html">Chapter 21</a>) does this much better than a single <code>top</code>.</p></div>
+
+<h2 id="ci">In CI: the <code>kind-smoke</code> job (not run yet)</h2>
+<p>Chapter 26 described the <code>manifests</code> job of <code>.github/workflows/k8s-ci.yml</code>, the offline checks. Its second job does on a GitHub runner what you just did on your laptop:</p>
+<figure class="code"><figcaption>.github/workflows/k8s-ci.yml (excerpt: the kind-smoke job, setup steps trimmed)</figcaption>
+<pre><code class="language-yaml">  kind-smoke:
+    needs: manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CLUSTER_NAME: fsp
+      KUBECONFIG: ${{ github.workspace }}/fsp.kubeconfig
+    steps:
+      # ... checkout, setup-java 25 with the Maven cache, kind v0.33.0 (pinned + checksum)
+      - name: Cluster up (kind + Envoy Gateway + metrics-server + images + apply)
+        run: k8s/scripts/up.sh
+      - name: Smoke test through the Gateway
+        run: k8s/scripts/smoke.sh
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl --context "kind-${CLUSTER_NAME}" get nodes,pods,svc,gateway,httproute -A -o wide || true
+          kubectl --context "kind-${CLUSTER_NAME}" -n amigoscode get events --sort-by=.lastTimestamp || true
+          for d in amigoscode-api notification-service; do
+            kubectl --context "kind-${CLUSTER_NAME}" -n amigoscode logs "deployment/${d}" --tail=100 || true
+          done
+      - name: Cluster down
+        if: always()
+        run: k8s/scripts/down.sh</code></pre></figure>
+<p>Read it as the chapter in miniature: <code>up.sh</code>, <code>smoke.sh</code>, and if anything failed, the three commands from the debugging section (<code>get … -o wide</code>, events sorted by time, logs), then <code>down.sh</code> no matter what (<code>if: always()</code>). <code>needs: manifests</code> means the expensive job only starts after the cheap offline checks pass. It runs on pull requests that touch <code>k8s/</code> or any app.</p>
+<p><strong>Honest status: this job has not run anywhere yet.</strong> <code>act</code> (which runs GitHub workflows locally) isn't installed on the course machine, and the branch hasn't been pushed. What gives some confidence is that the job only calls the same scripts that worked in this chapter. What could still differ on a runner: the CPU architecture (amd64, so <code>build-images.sh</code> picks <code>linux/amd64</code>), cold caches (the first run downloads every Maven and npm dependency), the runner's memory (check it against the 4 GB budget), and the <code>kubectl</code>, curl and jq that come preinstalled on the runner image, which the workflow uses as they are. A rough guess of 6 to 10 minutes per run is just that, a guess; the first real run will tell.</p>
+<div class="callout senior"><p class="t">Senior's note: why a smoke test on a throwaway cluster belongs in CI</p><p>This chapter found two real bugs (the namespace and the memory limit) that every offline check passed. A kind cluster in CI costs a few runner minutes per pull request and catches that whole class of "valid but wrong" mistakes before merge. It won't catch everything production can throw at you (real load, real cloud storage, real network policies of a different CNI), but it moves the first contact with a real API server, scheduler and kubelet from "after the merge" to "before". The <code>needs:</code> gate keeps it from wasting minutes on YAML that wouldn't even render.</p></div>
+
+<h2 id="lessons">Two bugs, one lesson: run the real thing</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Bug</th><th>Found by</th><th>Why the offline checks missed it</th><th>Fix</th><th>Guard</th></tr></thead>
+<tbody>
+<tr><td>Components landed in <code>default</code> (Angular, HPA, PDB)</td><td>A missing pod in <code>get pods</code>, two minutes after <code>up.sh</code></td><td>Objects in <code>default</code> are valid for kubeconform, the policy test and the API server alike</td><td><code>namespace: amigoscode</code> in both overlays</td><td><code>test_everything_lands_in_the_amigoscode_namespace</code> (suite: 8 tests)</td></tr>
+<tr><td>Assistant memory limit 1536Mi, peak 1535 MiB</td><td><code>kubectl top</code> and the cgroup's <code>peak</code> during the ingest</td><td>No static tool can know how much memory a JVM plus an ONNX model needs</td><td>request 1Gi, limit 2Gi, with the measurement in a comment</td><td>The comment, and re-measuring when the corpus grows</td></tr>
+</tbody></table></div>
+<p>Notice the pattern. The first bug was a <em>structural</em> mistake that a test can catch forever once someone has seen it, so it got a test. The second is a <em>quantitative</em> fact about the running program, which only measurement reveals, so it got a measured number and a note. Both were found only because the system actually ran. That's the same lesson as LocalStack in <a href="25-link-it-all.html">Chapter 25</a>: the integration layer finds the bugs that matter.</p>
+
+<h2 id="production">What's different in production</h2>
+<p>kind is a superb place to learn and to test, and it's not production. None of the following was run in this course; it's the map of what changes when this system moves to a real cluster.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Topic</th><th>On kind (this chapter)</th><th>In production</th></tr></thead>
+<tbody>
+<tr><td>The cluster</td><td>three containers on a laptop</td><td>A managed service: <strong>EKS</strong> (AWS), <strong>GKE</strong> (Google Cloud) or <strong>AKS</strong> (Azure) runs the control plane across zones; nodes are VMs in node groups, often created with Terraform as in <a href="08-terraform-foundations.html">Chapter 8</a>. You still own upgrades, add-ons and access control.</td></tr>
+<tr><td>Traffic in</td><td>NodePort 30080 mapped to <code>127.0.0.1:8800</code></td><td>A cloud load balancer in front of the Gateway: the Envoy Service becomes <code>type: LoadBalancer</code>, or a cloud Gateway controller creates the load balancer itself. Real DNS names and TLS certificates (for example with cert-manager), and at least two proxy replicas.</td></tr>
+<tr><td>Images</td><td><code>kind load</code>, <code>IfNotPresent</code>, tag <code>local</code></td><td>Pushed to a registry (ECR, Artifact Registry, ACR) by CI, pulled by the nodes, referenced by an immutable tag or digest.</td></tr>
+<tr><td>Storage</td><td>local-path: a folder on one node (the kafka-0 trap)</td><td>A CSI driver and a real StorageClass (EBS gp3, a GCP Persistent Disk) with <code>volumeBindingMode: WaitForFirstConsumer</code>. Volumes can move between nodes, but only within one availability zone.</td></tr>
+<tr><td>Databases and Kafka</td><td>single-pod StatefulSets</td><td>Usually managed: RDS and MSK, as in our Terraform. Or operators (CloudNativePG, Strimzi) with replicas, backups and failover, if you have the people to run them.</td></tr>
+<tr><td>Secrets</td><td>a <code>secretGenerator</code> with compose's dev defaults</td><td>Created outside git: <strong>External Secrets Operator</strong> syncing from AWS Secrets Manager (like our ECS tasks), Sealed Secrets or SOPS. The generator goes away.</td></tr>
+<tr><td>Deploying</td><td><code>kubectl apply -k</code> from a laptop</td><td><strong>GitOps</strong>: <strong>Argo CD</strong> or <strong>Flux</strong> runs in the cluster, watches a git repo, and applies the overlay for each environment. Undo is <code>git revert</code>; nobody needs cluster-admin on a laptop.</td></tr>
+<tr><td>Scaling nodes</td><td>a fixed three nodes</td><td>The HPA scales pods; a <strong>cluster autoscaler</strong> (or Karpenter on EKS) adds and removes nodes when pods are Pending for lack of room. PDBs make its scale-downs safe.</td></tr>
+<tr><td>Spreading</td><td><code>topologyKey: kubernetes.io/hostname</code> across two workers</td><td>Spread across zones too (<code>topology.kubernetes.io/zone</code>), so losing a zone doesn't take all replicas.</td></tr>
+<tr><td>Watching it</td><td><code>kubectl top</code>, events, logs</td><td>Metrics with history and alerts (Prometheus and Grafana, as in Chapter 21), central logs, and events shipped somewhere that keeps them longer than an hour.</td></tr>
+</tbody></table></div>
+<div class="callout senior"><p class="t">Senior's note: what transfers, and what doesn't</p><p>Almost everything you practised here transfers unchanged: the manifests, the probes, the rollout behaviour, the PDB, the HPA, the debugging flow, and every <code>kubectl</code> command. What doesn't transfer is the scaffolding around them: how traffic gets in, where images and secrets come from, what a volume is, and who presses "deploy". That's why our base contains only portable objects and the kind-specific parts live in <code>k8s/platform/</code> and the overlays. A production overlay would be one more folder, not a rewrite.</p></div>
+
+<h2 id="shortcuts">Shortcuts and habits</h2>
+<div class="callout shortcut"><p class="t">Shortcut: a small toolkit of shell functions</p><p>Functions, not aliases with variables inside, for the zsh reason <a href="#first-10">above</a>:</p>
+<pre><code class="language-bash">k()    { kubectl --context kind-fsp -n amigoscode "$@"; }
+kpods(){ k get pods -o wide "$@"; }                                # kpods -w
+kev()  { k get events --sort-by=.lastTimestamp | tail -${1:-20}; } # kev 50
+klogs(){ k logs -l app.kubernetes.io/name="$1" --prefix --tail="${2:-50}"; }   # klogs amigoscode-api
+keps() { k get endpointslices -l kubernetes.io/service-name="$1" -o wide; }    # keps amigoscode-api</code></pre>
+<p>Each one is a command from this chapter. If you use plain <code>kubectl</code> often, <code>kubectl config set-context --current --namespace=amigoscode</code> saves the <code>-n</code>, but keep <code>--context</code> explicit in anything that deletes.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: watch, sort, extract</p><p><code>-w</code> turns any <code>get</code> into a live view (<code>k get pods -w</code>, <code>k get hpa -w</code>). <code>--sort-by</code> sorts by any field (<code>--sort-by=.status.startTime</code>). <code>-o jsonpath='{…}'</code> pulls out exactly one value, as we did for <code>lastState</code>, and <code>-o custom-columns=…</code> builds your own table, as we did for the volumes' nodes. Quote those arguments: zsh treats unquoted <code>[0]</code> as a filename pattern, and the live run met exactly that: <code>(eval):1: no matches found: custom-columns=…</code> until the argument was quoted.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: get the system back to "as written"</p><p>After experiments, <code>kubectl --context kind-fsp diff -k k8s/overlays/local</code> shows how the live cluster differs from the files (exit code 0 means no difference), and <code>kubectl --context kind-fsp apply -k k8s/overlays/local</code> puts it back: replicas, env vars, resources, the HPA. That's how the live run ended every section. Objects you created by hand (a test pod, a PDB) aren't in the files, so delete those yourself.</p></div>
+<div class="callout fact"><p class="t">Fun fact</p><p>kind wasn't built for laptops first: it was created to test Kubernetes itself, and the Kubernetes project's own CI uses it to spin up clusters for end-to-end tests. "kind" stands for <strong>K</strong>ubernetes <strong>in</strong> <strong>D</strong>ocker. And nobody agrees how to say <code>kubectl</code>: "cube-control", "cube-C-T-L" and "cube-cuddle" all have loyal fans.</p></div>
+<div class="callout vim"><p class="t">In nvim (and a word on k9s)</p><ul>
+  <li><code>:r !kubectl --context kind-fsp -n amigoscode get pods -o wide</code> inserts the command's output below the cursor: handy when writing an incident note</li>
+  <li><code>:%!kubectl kustomize k8s/overlays/local</code> replaces the buffer with the rendered overlay, to read or search what <code>apply -k</code> would send (<kbd>u</kbd> brings your buffer back)</li>
+  <li><code>kubectl … logs deploy/amigoscode-api | nvim -</code> opens a log in nvim from stdin; then <kbd>/</kbd> to search and <kbd>n</kbd> for the next match</li>
+  <li>With the cursor on a path such as <code>k8s/components/autoscaling/hpa.yaml</code>, <kbd>g</kbd><kbd>f</kbd> opens that file</li>
+  <li><strong>k9s</strong> is a popular terminal UI for clusters: type <code>:pods</code> to list pods, <kbd>/</kbd> to filter, and single keys for logs, describe and a shell. It isn't installed on the course machine, so nothing in this chapter used it; learn the plain commands first, because they're what you'll have on a server, in CI and in a runbook.</li>
+</ul></div>
+
+<div class="checkpoint"><p class="t">Checkpoint: your cluster, end to end</p>
+<figure class="code"><figcaption>Terminal (repo root, with CLUSTER_NAME and KUBECONFIG exported as in the plan)</figcaption>
+<pre><code class="language-bash">k get pods
+k get hpa,pdb
+k8s/scripts/smoke.sh</code></pre></figure>
+<p>Expect every pod <code>1/1 Running</code> (the JVM pods may show a few restarts from start-up), the HPA with <code>REPLICAS 2</code> and a low CPU target like <code>cpu: 6%/70%</code>, the PDB with <code>ALLOWED DISRUPTIONS 1</code>, and the smoke test ending in <code>SMOKE TEST PASSED</code>. This is what it looked like on the live cluster at the end of the evening:</p>
+<figure class="code"><figcaption>Real run (captured later): the checkpoint commands (pod list trimmed to READY and STATUS)</figcaption>
+<pre><code class="language-text">amigoscode-angular-…     1/1   Running
+amigoscode-api-…-722dj   1/1   Running
+amigoscode-api-…-xz8h4   1/1   Running
+amigoscode-react-…       1/1   Running
+kafka-0                  1/1   Running
+notification-service-…   1/1   Running
+postgres-0               1/1   Running
+horizontalpodautoscaler.autoscaling/amigoscode-api   Deployment/amigoscode-api   cpu: 6%/70%   2   5   2
+poddisruptionbudget.policy/amigoscode-api            1   N/A   1
+...
+4. waiting up to 60s for the WELCOME notification
+   ok after 0s: {"type":"WELCOME","subject":"Welcome to Amigoscode, Smoke Test!", ...}
+SMOKE TEST PASSED</code></pre></figure>
+<p>If the smoke test fails, walk the <a href="#flowchart">flowchart</a> from the top.</p></div>
+
+<h2 id="mission">Mission: a canary release with two Deployments and route weights</h2>
+<div class="mission"><p class="t">Send 10% of api traffic to a canary, measure the split, then promote or abort</p>
+<p>In <a href="26-kubernetes-basics.html#gateway">Chapter 26</a> you wrote the weighted HTTPRoute on paper. Now make it real on your cluster: run a second Deployment, <code>amigoscode-api-canary</code>, with its own Service, give the existing <code>amigoscode-api</code> route the weights 90 and 10, send 200 requests through <code>localhost:8800</code>, and count how many reached the canary. Then "promote" (canary weight 100) and "abort" (weight 0) without a single failed request. Done means: a measured split near 10%, and both transitions with zero non-API responses.</p>
+<details><summary>Hint</summary><p>Two traps. First, our api Service selects only <code>app.kubernetes.io/name: amigoscode-api</code>: if your canary pods carry that label, the <em>stable</em> Service picks them up too and your split is wrong. Give the canary pods a different name label (or add a <code>track</code> label to both and to the stable selector; remember a Deployment's own selector is immutable). Second, you need to <em>see</em> which backend answered. The simplest trick: let the canary be something that answers the login path differently, for example nginx-unprivileged, which has no such path and answers with a 4xx other than 401, while the real api answers 401, and count status codes. For a real canary of a real version, count requests per pod from the logs or metrics instead.</p></details>
+<details><summary>Solution outline</summary><ol>
+<li>Copy <code>k8s/base/api/deployment.yaml</code> to a scratch file, rename it <code>amigoscode-api-canary</code>, set <code>replicas: 1</code>, and change <code>app.kubernetes.io/name</code> to <code>amigoscode-api-canary</code> in the selector and the template labels. Keep the probes, resources and security context (the policy test and Pod Security still apply). Write a Service <code>amigoscode-api-canary</code> on port 8080 that selects the new label.</li>
+<li>Change the existing <code>amigoscode-api</code> HTTPRoute's <code>backendRefs</code> to two entries with <code>weight: 90</code> and <code>weight: 10</code>, exactly as in Chapter 26's exercise. Edit the existing route; a second route with the same matches doesn't split traffic.</li>
+<li>Measure: <code>for i in $(seq 200); do curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8800/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"x","password":"y"}'; done | sort | uniq -c</code>. With the nginx stand-in, expect roughly 180 × 401 and 20 of nginx's status code; weights apply per request, so the numbers wobble.</li>
+<li>Promote: weights 0/100, then make the canary the new stable (update the main Deployment's image and set the weights back). Abort: weight 0 for the canary, then delete it. Keep a request loop running during both and check that every response comes from one of the two backends, never a 503 or 504.</li>
+</ol><p>Not run in this course; the weighted route shape was validated with kubeconform in Chapter 26. Write down your measured split and the time each transition took. Bonus mission: tune the HPA from measurements instead: run <code>load.sh</code> with different <code>WORKERS</code>, record CPU per pod and latency, and choose <code>averageUtilization</code> and <code>maxReplicas</code> from your own numbers, with a comment saying where they came from.</p></details></div>
+
+<h2 id="cleanup">Clean-up</h2>
+<p>When you're done, delete the cluster. Everything in it goes: pods, volumes (yes, the database too), and the images loaded into the nodes.</p>
+<figure class="code"><figcaption>k8s/scripts/down.sh (the whole script after the header comment)</figcaption>
+<pre><code class="language-bash">set -euo pipefail
+source "$(dirname "$0")/env.sh"
+
+if kind get clusters 2&gt;/dev/null | grep -qx "$CLUSTER_NAME"; then
+  log "deleting kind cluster '$CLUSTER_NAME'"
+  kind delete cluster --name "$CLUSTER_NAME" ${KIND_KUBECONFIG_ARGS[@]+"${KIND_KUBECONFIG_ARGS[@]}"}
+else
+  echo "no kind cluster named '$CLUSTER_NAME'"
+fi</code></pre></figure>
+<figure class="code"><figcaption>Terminal: delete the cluster, then optionally the images</figcaption>
+<pre><code class="language-bash">CLUSTER_NAME=fsp KUBECONFIG=$PWD/fsp.kubeconfig k8s/scripts/down.sh
+docker image rm amigoscode/amigoscode-api:local amigoscode/notification-service:local \
+  amigoscode/amigoscode-react:local amigoscode/amigoscode-angular:local   # optional
+rm fsp.kubeconfig                                                          # optional</code></pre></figure>
+<p>Pass the same <code>KUBECONFIG</code> you created the cluster with, so kind removes the entry from that file and not from your default one. The built images stay in your local Docker after <code>down.sh</code> (a later <code>SKIP_BUILD=1 up.sh</code> reuses them); remove them if you need the disk space. The VM's memory comes back as soon as the three node containers are gone. (The live run's cluster was deliberately left running while this chapter was written; it was created and is deleted with exactly these commands.)</p>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li><strong>Day 2</strong> is everything after the first deploy: scale, heal, change, maintain, protect, debug. Practise it on a cluster where nothing matters. The <code>local</code> overlay needs about 3.8 GB of Docker memory (plan 4 GB; 6 GB for <code>local-full</code>).</li>
+  <li><code>up.sh</code> does five things: kind cluster, add-ons (Envoy Gateway, metrics-server), images, <code>kind load</code>, apply and wait. 3 min 24 s with warm caches.</li>
+  <li><strong>Kubernetes has no <code>depends_on</code></strong>: the JVM pods crash-looped 3 times until Postgres was ready, and everything was Ready 80 s after the apply, with no help.</li>
+  <li>The smoke test proved the whole chain through the Gateway in under 3 seconds, and the <code>externalTrafficPolicy: Cluster</code> reasoning held.</li>
+  <li>Scaling: 2 → 5 in 15 s, 5 → 1 with endpoints marked unready before the pods left, 0 replicas gave Envoy's immediate 503. A Kafka consumer can't use more pods than partitions: 5 pods, 3 partitions, 2 idle members.</li>
+  <li>The HPA went 2 → 5 about 34 s after the load started (⌈2 × 155 / 70⌉ = 5) and came back one pod per 30 s after a 60 s window. It owns <code>replicas</code>, so it fights a manual scale.</li>
+  <li>Self-healing: a deleted pod gets a replacement (new name); a killed process gets a restart in the same pod (exit 143); a failed readiness probe removes pods from endpoints without restarts. With every pod unready, Envoy answered 504 after 15 s, not 503.</li>
+  <li>Rollouts with <code>maxSurge 1 / maxUnavailable 0</code>: 31 s for v2, undo creates a new revision, and a bad image stalled with <strong>0 failed requests out of 231</strong>.</li>
+  <li>Drain respects the PDB (one api pod always Ready), needs <code>--delete-emptydir-data</code> for our <code>/tmp</code>, and a local-path volume pins kafka-0 to its node. Nothing rebalances by itself; <code>rollout restart</code> does.</li>
+  <li>kindnet enforces NetworkPolicy (blocked without the label, allowed with it), but didn't cut established connections. Postgres data and Kafka offsets survived their pods.</li>
+  <li>Debugging: <code>logs --previous</code>, <code>exec</code> (uid 1000, read-only root), <code>port-forward</code>, events sorted by time, <code>kubectl debug</code>, <code>explain</code>, and the flowchart from Pending to the route. 137 = OOMKilled/SIGKILL, 143 = SIGTERM.</li>
+  <li>The live run found two bugs no offline check could: components in <code>default</code> (now a regression test, 8 in the suite) and the assistant at its memory limit (now measured: 1Gi/2Gi). Run the real thing.</li>
+</ul>
+<p>That's the end of Part F, and of the course. In <a href="26-kubernetes-basics.html">Chapter 26</a> you learned how Kubernetes thinks; here you made it move, broke it a dozen ways, and watched it recover or told it how. The same system now runs on Compose, on ECS through Terraform (<a href="25-link-it-all.html">Chapter 25</a>), and on Kubernetes, and you know the trade-offs of each from having run them. Head back to the <a href="index.html">course home</a> for the map, pick a graduation mission from <a href="25-link-it-all.html#missions">Chapter 25</a>, or try the canary above on your own cluster.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

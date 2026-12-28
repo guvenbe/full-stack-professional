@@ -1,0 +1,35 @@
+# Everything: base + all four components.
+#   COMPONENTS=full k8s/scripts/up.sh   (builds the extra images too)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Needed HERE too: base's `namespace:` only applies to base's own resources. Without it
+# everything the components add (Angular, HPA, PDB, ...) lands in "default".
+namespace: amigoscode
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/angular
+  - ../../components/autoscaling
+  - ../../components/assistant
+  - ../../components/realtime
+
+images:
+  - name: amigoscode/amigoscode-api
+    newTag: local
+  - name: amigoscode/notification-service
+    newTag: local
+  - name: amigoscode/amigoscode-react
+    newTag: local
+  - name: amigoscode/amigoscode-angular
+    newTag: local
+  - name: amigoscode/assistant-service
+    newTag: local
+  - name: amigoscode/assistant-corpus
+    newTag: local
+  - name: amigoscode/event-gateway
+    newTag: local
+  - name: amigoscode/event-analytics
+    newTag: local

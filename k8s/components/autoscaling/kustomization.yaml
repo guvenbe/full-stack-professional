@@ -1,0 +1,12 @@
+# Opt-in component: HorizontalPodAutoscaler + PodDisruptionBudget for the api.
+#
+# Needs metrics-server (the HPA reads CPU from the metrics.k8s.io API). kind doesn't
+# ship it; scripts/up.sh installs a pinned release with --kubelet-insecure-tls
+# (kind's kubelets use self-signed serving certificates).
+#   kubectl top pods -n amigoscode   # works once metrics-server is ready
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - hpa.yaml
+  - pdb.yaml

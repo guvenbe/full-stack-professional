@@ -1,0 +1,1621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chapter 26: Kubernetes from zero · Full Stack Greenfield</title>
+<meta name="claude:search" content="Kubernetes for beginners, taught on our own system: why Kubernetes (desired state and the reconcile loop, compared with Terraform), when not to use it (ECS or compose may be enough), the architecture (API server, etcd, scheduler, controller manager, kubelet, containerd, kube-proxy, CNI) with a harbour analogy, what happens step by step on kubectl apply, and every object we use: Pod, Deployment, ReplicaSet, labels and selectors, Service types and DNS, Namespace, ConfigMap, Secret (base64 is not encryption), startup, readiness and liveness probes, requests, limits and QoS classes, StatefulSet with PVC, PV and StorageClass, Gateway API instead of Ingress (ingress-nginx retired in 2026), HPA, PodDisruptionBudget, NetworkPolicy, Pod Security Standards restricted, Jobs and CronJobs. Then our k8s/ folder: the compose to Kubernetes translation, Kustomize base, components and overlays with hashed generators, Helm compared, a walk through the real manifests (api Deployment, Postgres and Kafka StatefulSets, the Kafka service-links gotcha, Envoy Gateway on kind), the images, and the tests: a Python policy test driven TDD-style, kubeconform, and a server-side dry run.">
+<link rel="stylesheet" href="assets/course.css">
+</head>
+<body>
+<section class="hero"><div class="in">
+  <div>
+    <p class="part-label">Part F · Kubernetes</p>
+    <p class="kicker">Chapter 26</p>
+    <h1>Kubernetes from zero: concepts, architecture and our manifests</h1>
+    <p class="lede">Compose runs our system on one machine. Kubernetes runs it on many machines that fail, and keeps it running. In this chapter you learn how it thinks, what its parts are, what every object in our <code>k8s/</code> folder does and why, and how we test YAML before it ever reaches a cluster.</p>
+    <div class="meta"><span>~2.5 h</span><span>Kubernetes v1.37</span><span>kind v0.33</span><span>Kustomize v5.8</span><span>Gateway API v1.6</span><span>no cluster needed</span></div>
+  </div>
+  <figure>
+    <svg viewBox="0 0 520 330" role="img" aria-label="The reconcile loop. On the left, the desired state written in YAML and stored by the API server: replicas 2. On the right, the actual state: the pods really running. In the middle a controller loops forever: observe the actual state, compare it with the desired state, act to close the gap. The loop is highlighted.">
+      <defs>
+        <marker id="g26h-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="g26h-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.6">
+        <rect x="14" y="40" width="160" height="110" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="346" y="40" width="160" height="110" rx="12" fill="rgb(255 255 255 / .35)"/>
+        <rect x="160" y="210" width="200" height="90" rx="14" fill="rgb(255 255 255 / .35)" stroke="#ff7a1a" stroke-width="2.6"/>
+        <path d="M94 150C94 200 120 240 156 250" marker-end="url(#g26h-a)"/>
+        <path d="M426 150C426 200 400 240 364 250" marker-start="url(#g26h-b)" stroke="#ff7a1a" stroke-width="2.4"/>
+        <path d="M300 210C340 180 380 170 400 154" stroke="#ff7a1a" stroke-width="2.4" marker-end="url(#g26h-b)"/>
+      </g>
+      <g fill="currentColor" font-family="Outfit,Inter,sans-serif">
+        <text x="94" y="70" font-size="15" font-weight="600" text-anchor="middle">desired state</text>
+        <text x="94" y="96" font-size="13" text-anchor="middle">kind: Deployment</text>
+        <text x="94" y="116" font-size="13" text-anchor="middle">replicas: 2</text>
+        <text x="94" y="138" font-size="11" text-anchor="middle">(what you wrote)</text>
+        <text x="426" y="70" font-size="15" font-weight="600" text-anchor="middle">actual state</text>
+        <text x="426" y="96" font-size="13" text-anchor="middle">api pod ✓</text>
+        <text x="426" y="116" font-size="13" text-anchor="middle">api pod ✗ (node died)</text>
+        <text x="426" y="138" font-size="11" text-anchor="middle">(what is running)</text>
+        <text x="260" y="242" font-size="15" font-weight="600" text-anchor="middle">controller</text>
+        <text x="260" y="264" font-size="12" text-anchor="middle">observe → compare → act</text>
+        <text x="260" y="284" font-size="12" text-anchor="middle">forever</text>
+        <text x="372" y="196" font-size="12">start a new pod</text>
+      </g>
+    </svg>
+  </figure>
+</div></section>
+<div class="wrap">
+<aside class="side" aria-label="On this page"></aside>
+<article class="lesson">
+
+<h2 id="why">What we're designing: from one machine to many</h2>
+<p>Let's start from where you are. In <a href="25-link-it-all.html#compose">Chapter 25</a> one <code>docker compose up</code> started the whole system on your laptop: Postgres, Kafka, the api, the notification service, the frontends. That's a wonderful developer experience, and it has one assumption baked in so deeply you probably never noticed it: <strong>there is exactly one machine, and it doesn't break.</strong></p>
+<p>Production breaks that assumption every day. You have more traffic than one machine can serve, so you need several. Machines get rebooted for kernel patches. A disk dies at 3 am. A new version of the api has a bug and you need the old one back in thirty seconds. Somebody has to decide which container runs on which machine, notice when one dies, start a replacement somewhere else, and tell the load balancer where the healthy copies are now. Compose doesn't do any of that across machines. You could write scripts. Everyone who tried ended up writing a worse Kubernetes.</p>
+<p><strong>Kubernetes</strong> is a system that runs containers on a group of machines (a <strong>cluster</strong>) and keeps them in the state you asked for. That last part is the whole idea, so let's slow down on it.</p>
+
+<h3 id="desired-state">Desired state and the reconcile loop</h3>
+<p>With Compose you give commands: "start these containers". With Kubernetes you write down a <strong>desired state</strong>: "there should be 2 copies of the api, each with 512 MiB of memory, reachable under the name <code>amigoscode-api</code>". You hand that description to the cluster and walk away. From then on, small programs called <strong>controllers</strong> run a loop, forever:</p>
+<ol>
+  <li><strong>Observe</strong> what is actually running.</li>
+  <li><strong>Compare</strong> it with what you asked for.</li>
+  <li><strong>Act</strong> to close the gap: start a pod, stop a pod, update a list of addresses.</li>
+</ol>
+<p>That's the <strong>reconcile loop</strong>, and it's the picture at the top of the page. A node dies and takes one api pod with it: the actual state is "1 pod", the desired state is "2", so the controller starts another one somewhere else. Nobody gets paged. You delete a pod by hand to "restart" it: same thing, a new one appears. You change the image tag in the YAML: the gap is now "pods with the old image", and the controller replaces them, carefully, one at a time.</p>
+<div class="callout theory"><p class="t">Theory: you've met this idea before, in Terraform</p><p>In <a href="08-terraform-foundations.html">Chapter 8</a> Terraform compared your <code>.tf</code> files (desired) with its state file and the real cloud (actual), made a plan, and applied it. Kubernetes uses the same declarative idea, with one big difference: <strong>Terraform reconciles once, when you run <code>apply</code>; Kubernetes reconciles all the time.</strong> If someone deletes a security group by hand, Terraform only notices on the next plan. If someone deletes a pod by hand, Kubernetes notices within seconds and fixes it. That's why people call Kubernetes "self-healing". It isn't magic; it's a loop that never stops running. (The two also work together: many teams create the cluster itself with Terraform, then let Kubernetes run what's inside it.)</p></div>
+
+<h3 id="when-not">When <em>not</em> to use Kubernetes</h3>
+<p>I want to be honest with you here, because a lot of tutorials aren't. Kubernetes is powerful and it is a lot to operate. In <a href="12-containers-ecs.html#why">Chapter 12</a> we chose <strong>ECS Fargate</strong> for AWS, and that is still the right call for this system on AWS. Kubernetes asks you to own things ECS gives you for free: upgrading the cluster (Kubernetes ships about three minor versions a year, and each is supported for roughly a year), picking and running a network plugin, an ingress or gateway controller, certificates, access control (RBAC), monitoring for the cluster itself. Managed offerings (<strong>EKS</strong> on AWS, <strong>GKE</strong> on Google Cloud, <strong>AKS</strong> on Azure) run the control plane for you, but everything inside the cluster is still yours.</p>
+<p>So when is it worth it? When you have many services and several teams, when you need to run on more than one cloud or on your own hardware, when you want one way of deploying everything (apps, databases for dev, batch jobs, ML workloads), or when your company already runs a platform team and a cluster. Kubernetes is the <strong>portable, more powerful, more-to-operate</strong> option. For two Spring Boot services and a small team, Compose on one VM or ECS is often enough, and that's a perfectly professional answer.</p>
+<p>Why learn it anyway? Because most of the industry runs on it, and because its ideas (desired state, controllers, labels, probes, resource limits) show up everywhere, ECS included. You'll read a task definition differently after this chapter.</p>
+
+<h3>Decisions</h3>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Question</th><th>Options</th><th>We pick</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Where to run Kubernetes while learning</td><td>Docker Desktop's built-in cluster, minikube, k3d, kind, a cloud cluster</td><td>kind (Kubernetes in Docker)</td><td>Each node is a Docker container, so a 3-node cluster costs no money and starts in a couple of minutes. The node image is pinned by digest, the cluster config is a file in the repo, and the Kubernetes project itself uses kind to test Kubernetes. CI can run the same thing.</td></tr>
+<tr><td>How to write and vary the YAML</td><td>Plain YAML copied per environment, Helm charts, Kustomize</td><td>Kustomize</td><td>Built into <code>kubectl</code> (no extra tool), plain YAML you can read, a base plus small patches per environment. Helm is compared in a senior's note below.</td></tr>
+<tr><td>How traffic gets in</td><td>NodePort per service, Ingress (ingress-nginx), Gateway API</td><td>Gateway API, implemented by Envoy Gateway</td><td>ingress-nginx was retired by the Kubernetes project in March 2026, and Gateway API is the recommended successor. Same path rules as our AWS ALB.</td></tr>
+<tr><td>Where the database lives</td><td>Inside the cluster (StatefulSet), managed (RDS)</td><td>StatefulSet locally, RDS in the cloud</td><td>A database in a laptop cluster is fine and teaches StatefulSets and volumes. In production we'd keep RDS (Chapter 8): backups, failover and patching are somebody else's pager.</td></tr>
+</tbody></table></div>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>"Kubernetes" comes from the Greek word for <strong>helmsman</strong> or pilot, the person who steers the ship (it shares a root with "cybernetics"). People shorten it to <strong>K8s</strong>: a K, the 8 letters "ubernete", and an s. It's the same trick as i18n for "internationalization".</p></div>
+
+<h2 id="plan">The plan</h2>
+<ul>
+  <li>Understand the architecture: what the control plane and the nodes are, and what happens, step by step, when you run <code>kubectl apply</code>.</li>
+  <li>Learn every object our manifests use, one at a time: the plain idea, an everyday analogy, the smallest YAML, and where it lives in <code>k8s/</code>.</li>
+  <li>See our whole system as one picture, and translate <code>docker-compose.yml</code> into Kubernetes concepts.</li>
+  <li>Understand Kustomize (base, components, overlays, generators), then walk through the real manifests and images.</li>
+  <li>Test the YAML without a cluster: a policy unit test (with one rule driven test-first), kubeconform, and a server-side dry run.</li>
+</ul>
+<p><strong>Done</strong> means: you can draw the architecture from memory and explain each object in our folder; <code>kubectl kustomize k8s/overlays/local</code> renders 24 objects; <code>python3 -m unittest discover -s k8s/tests</code> reports 8 tests OK; and <code>k8s/tests/validate.sh</code> reports 80 valid resources. Starting a cluster, deploying, scaling up and down, autoscaling, rollouts and debugging are <a href="27-kubernetes-operate.html">Chapter 27</a>, which ran all of it on a real cluster.</p>
+<div class="callout warn"><p class="t">Why this chapter needs no running cluster (and what to check before Chapter 27)</p><p>Everything here runs on your laptop without a cluster, on purpose. When the course's cluster was first created, the Docker Desktop VM had 8 GB and ~34 other containers already using ~6 GB, with swap full. A bare 3-node kind cluster tipped it over within two minutes. Real output from that moment:</p>
+<pre><code class="language-text">$ docker exec fsp-control-plane cat /proc/pressure/memory      # % of time tasks stalled on memory
+some avg10=74.74 avg60=84.85 avg300=50.93
+full avg10=58.62 avg60=68.09 avg300=41.07
+
+$ kubectl get pods -A
+Unable to connect to the server: net/http: TLS handshake timeout</code></pre>
+<p>Notice what you <em>don't</em> get: a clean "out of memory" error. kind's nodes are containers inside Docker's VM; when the VM thrashes, the API server simply stops answering. The cluster was deleted and the pressure dropped to almost zero within a minute. So before Chapter 27: check <code>docker info</code> (Total Memory) and <code>docker stats</code>. The cost was later measured on a 16 GB VM: with <code>overlays/local</code> running, the VM's used memory went from 1.4 GB to 5.2 GB, <strong>about 3.8 GB for the cluster</strong>, and <code>local-full</code> added about 1.5 GB more. <code>k8s/README.md</code> turns that into the budget: plan for <strong>4 GB free</strong> in the Docker VM for <code>overlays/local</code> and <strong>6 GB</strong> for <code>local-full</code> (details in <a href="27-kubernetes-operate.html#plan">Chapter 27's plan</a>).</p></div>
+
+<h2 id="architecture">The architecture, for beginners</h2>
+<p>A cluster has two halves. The <strong>control plane</strong> is the brain: it stores the desired state and makes decisions. The <strong>nodes</strong> (also called workers) are the muscle: machines that actually run your containers. Let me use a harbour, since the whole container world is nautical anyway.</p>
+<p>Picture a busy port. Ships bring containers. There's a <strong>harbour master's office</strong> (the control plane) and there are <strong>docks</strong> (the nodes). Nobody on the docks decides anything big on their own; they read the orders from the office and report back what happened.</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 900 480" role="img" aria-label="Kubernetes architecture. You use kubectl to talk to the API server, the only entrance to the control plane. The control plane holds the API server, etcd (the database of desired and actual state, only the API server talks to it), the scheduler (decides which node a new pod runs on) and the controller manager (runs the reconcile loops). Below, two worker nodes. Each runs a kubelet (talks to the API server and starts pods), a container runtime (containerd), kube-proxy (programs Service addresses) and a CNI plugin (gives pods IP addresses and connects them). Every component talks only to the API server.">
+  <defs>
+    <marker id="g26d1-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g26d1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="70" width="140" height="70" rx="10"/>
+  <text class="ttl" x="90" y="100" text-anchor="middle">you</text>
+  <text class="sm" x="90" y="120" text-anchor="middle">kubectl / CI</text>
+  <rect class="box" x="190" y="20" width="690" height="190" rx="14"/>
+  <text class="ttl" x="210" y="44">control plane: the harbour master's office</text>
+  <rect class="box hl" x="420" y="60" width="200" height="96" rx="10"/>
+  <text class="ttl" x="520" y="90" text-anchor="middle">API server</text>
+  <text class="sm" x="520" y="110" text-anchor="middle">the front desk: every request</text>
+  <text class="sm" x="520" y="126" text-anchor="middle">is checked here (auth, admission,</text>
+  <text class="sm" x="520" y="142" text-anchor="middle">validation), then stored</text>
+  <rect class="box sky" x="670" y="60" width="190" height="70" rx="10"/>
+  <text class="ttl" x="765" y="88" text-anchor="middle">etcd</text>
+  <text class="sm" x="765" y="108" text-anchor="middle">the ledger: all objects,</text>
+  <text class="sm" x="765" y="122" text-anchor="middle">a replicated key-value store</text>
+  <rect class="box" x="210" y="60" width="180" height="60" rx="10"/>
+  <text class="ttl" x="300" y="86" text-anchor="middle">scheduler</text>
+  <text class="sm" x="300" y="106" text-anchor="middle">berth planner: pod → node</text>
+  <rect class="box" x="210" y="134" width="180" height="62" rx="10"/>
+  <text class="ttl" x="300" y="160" text-anchor="middle">controller manager</text>
+  <text class="sm" x="300" y="180" text-anchor="middle">supervisors: the loops</text>
+  <path class="ln acc" d="M160 105H416" marker-end="url(#g26d1-b)"/>
+  <path class="ln" d="M620 95H666" marker-start="url(#g26d1-a)" marker-end="url(#g26d1-a)"/>
+  <path class="ln" d="M390 90H416" marker-start="url(#g26d1-a)" marker-end="url(#g26d1-a)"/>
+  <path class="ln" d="M390 165C405 165 410 150 420 145" marker-start="url(#g26d1-a)" marker-end="url(#g26d1-a)"/>
+  <rect class="box" x="190" y="250" width="330" height="210" rx="14"/>
+  <text class="ttl" x="210" y="274">node fsp-worker: a dock</text>
+  <rect class="box" x="560" y="250" width="320" height="210" rx="14"/>
+  <text class="ttl" x="580" y="274">node fsp-worker2: another dock</text>
+  <g>
+    <rect class="box hl" x="210" y="288" width="140" height="50" rx="8"/><text class="lbl" x="280" y="310" text-anchor="middle">kubelet</text><text class="sm" x="280" y="326" text-anchor="middle">the dock foreman</text>
+    <rect class="box" x="360" y="288" width="140" height="50" rx="8"/><text class="lbl" x="430" y="310" text-anchor="middle">containerd</text><text class="sm" x="430" y="326" text-anchor="middle">the cranes</text>
+    <rect class="box" x="210" y="348" width="140" height="50" rx="8"/><text class="lbl" x="280" y="370" text-anchor="middle">kube-proxy</text><text class="sm" x="280" y="386" text-anchor="middle">the road signs</text>
+    <rect class="box" x="360" y="348" width="140" height="50" rx="8"/><text class="lbl" x="430" y="370" text-anchor="middle">CNI (kindnet)</text><text class="sm" x="430" y="386" text-anchor="middle">the roads</text>
+    <rect class="box sky" x="210" y="408" width="290" height="40" rx="8"/><text class="lbl" x="355" y="433" text-anchor="middle">pods: api · kafka-0 · react</text>
+  </g>
+  <g>
+    <rect class="box hl" x="580" y="288" width="140" height="50" rx="8"/><text class="lbl" x="650" y="310" text-anchor="middle">kubelet</text><text class="sm" x="650" y="326" text-anchor="middle">the dock foreman</text>
+    <rect class="box" x="730" y="288" width="130" height="50" rx="8"/><text class="lbl" x="795" y="310" text-anchor="middle">containerd</text><text class="sm" x="795" y="326" text-anchor="middle">the cranes</text>
+    <rect class="box" x="580" y="348" width="140" height="50" rx="8"/><text class="lbl" x="650" y="370" text-anchor="middle">kube-proxy</text><text class="sm" x="650" y="386" text-anchor="middle">the road signs</text>
+    <rect class="box" x="730" y="348" width="130" height="50" rx="8"/><text class="lbl" x="795" y="370" text-anchor="middle">CNI (kindnet)</text><text class="sm" x="795" y="386" text-anchor="middle">the roads</text>
+    <rect class="box sky" x="580" y="408" width="280" height="40" rx="8"/><text class="lbl" x="720" y="433" text-anchor="middle">pods: api · postgres-0 · notification</text>
+  </g>
+  <path class="ln dash" d="M280 288C280 230 470 200 490 160" marker-end="url(#g26d1-a)"/>
+  <path class="ln dash" d="M650 288C650 230 570 200 550 160" marker-end="url(#g26d1-a)"/>
+  <text class="sm" x="380" y="236">watch + report</text>
+  <text class="sm" x="600" y="236">watch + report</text>
+</svg>
+<figcaption>Every arrow goes through the API server. The scheduler, the controllers and the kubelets never talk to each other or to etcd directly; they watch the API server for changes and write their results back to it. (The pod placement shown is only an example.)</figcaption>
+</figure>
+
+<div class="scroll"><table class="stack">
+<thead><tr><th>Component</th><th>Where</th><th>In the harbour</th><th>What it really does</th></tr></thead>
+<tbody>
+<tr><td><strong>API server</strong> (<code>kube-apiserver</code>)</td><td>control plane</td><td>the front desk</td><td>The only door. A REST API over HTTPS. Every request (from you, from controllers, from kubelets) is authenticated, authorized, run through <strong>admission</strong> (rules like Pod Security, defaults), validated against the schema, and then stored. Everything else <em>watches</em> it for changes.</td></tr>
+<tr><td><strong>etcd</strong></td><td>control plane</td><td>the ledger</td><td>A consistent, replicated key-value store holding every object. Only the API server talks to it. Lose etcd without a backup and you've lost the cluster's memory (your pods keep running, but nothing knows they should).</td></tr>
+<tr><td><strong>scheduler</strong></td><td>control plane</td><td>the berth planner</td><td>Watches for pods with no node yet, filters out nodes that can't take them (not enough requested CPU or memory free, taints, spread rules), scores the rest, and writes the choice back ("bind pod to node").</td></tr>
+<tr><td><strong>controller manager</strong></td><td>control plane</td><td>the supervisors</td><td>One process running dozens of reconcile loops: the Deployment controller, the ReplicaSet controller, the StatefulSet controller, the EndpointSlice controller, the node controller (notices dead nodes), the HPA controller, and more.</td></tr>
+<tr><td><strong>kubelet</strong></td><td>every node</td><td>the dock foreman</td><td>Watches for pods assigned to <em>its</em> node, asks the container runtime to start them, runs their probes, mounts their volumes, and reports their status back.</td></tr>
+<tr><td><strong>container runtime</strong> (containerd)</td><td>every node</td><td>the cranes</td><td>Pulls images and runs containers. Our kind nodes run <code>containerd://2.3.4</code>. Docker isn't involved inside the node; Kubernetes talks to runtimes through a standard interface (CRI).</td></tr>
+<tr><td><strong>kube-proxy</strong></td><td>every node</td><td>the road signs</td><td>Turns each Service's stable virtual IP into rules (iptables or nftables) that forward to a healthy pod. That's how "connect to <code>amigoscode-api:8080</code>" reaches a pod.</td></tr>
+<tr><td><strong>CNI plugin</strong> (kindnet on kind)</td><td>every node</td><td>the roads</td><td>Gives every pod its own IP and makes every pod reachable from every other pod, across nodes. Also the thing that enforces NetworkPolicies, if it supports them.</td></tr>
+</tbody></table></div>
+<p>These aren't abstract. Here's the course's real cluster, from its very first creation, before anything was deployed on it (<a href="27-kubernetes-operate.html#up">Chapter 27</a> starts it again and runs the whole system on it):</p>
+<figure class="code"><figcaption>Real run: kubectl get nodes -o wide on the kind cluster "fsp" (wide columns trimmed)</figcaption>
+<pre><code class="language-text">NAME                STATUS   ROLES           AGE     VERSION   INTERNAL-IP   CONTAINER-RUNTIME
+fsp-control-plane   Ready    control-plane   2m35s   v1.37.0   172.27.0.7    containerd://2.3.4
+fsp-worker          Ready    &lt;none&gt;          2m25s   v1.37.0   172.27.0.6    containerd://2.3.4
+fsp-worker2         Ready    &lt;none&gt;          2m25s   v1.37.0   172.27.0.5    containerd://2.3.4</code></pre></figure>
+<p>On kind, the control plane components themselves run as containers on <code>fsp-control-plane</code> (the images inside that node included <code>kube-apiserver</code>, <code>kube-controller-manager</code>, <code>kube-scheduler</code> and <code>kube-proxy</code> v1.37.0, <code>etcd 3.7.0-0</code>, <code>coredns v1.14.6</code> and kindnet). <strong>CoreDNS</strong> is the cluster's DNS server, which is how the name <code>postgres</code> turns into an IP; we'll get to that with Services.</p>
+<div class="callout senior"><p class="t">Senior's note</p><p>On EKS, GKE or AKS you never see the control plane: the provider runs the API server and etcd for you, across zones, and backs them up. You get an endpoint and a bill. That's the single biggest reason to use a managed cluster. What you <em>still</em> own is everything on the nodes and in the cluster: node upgrades, the CNI, the gateway controller, add-ons, RBAC, quotas. When someone says "we run Kubernetes", ask "who upgrades it?" The answer tells you how mature their setup is.</p></div>
+<div class="callout fact"><p class="t">Fun fact</p><p>etcd's name is <code>/etc</code>, the Unix folder where configuration lives, plus a "d" for <strong>distributed</strong>. It started at CoreOS and is now a CNCF project of its own; Kubernetes is just its most famous user.</p></div>
+
+<h2 id="apply-flow">What happens when you <code>kubectl apply</code> a Deployment</h2>
+<p>This is the most useful picture in the chapter. Once you can tell this story, you can debug almost anything in Kubernetes, because every failure is "the story stopped at step N".</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 540" role="img" aria-label="Sequence diagram of kubectl apply for a Deployment. Lanes: kubectl, API server, etcd, controller manager, scheduler, kubelet on a node. 1: kubectl sends the Deployment to the API server, which checks it and stores it in etcd. 2: the Deployment controller sees it and creates a ReplicaSet. 3: the ReplicaSet controller creates two Pods with no node; Pod Security admission judges them here. 4: the scheduler sees unscheduled pods and binds each to a node. 5: the kubelet on that node sees its pod, asks containerd to pull and start it, and the CNI gives it an IP. 6: the probes pass and the kubelet reports Ready. 7: the EndpointSlice controller adds the pod IP to the Service. 8: kubectl rollout status sees 2 of 2 ready.">
+  <defs>
+    <marker id="g26d2-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g26d2-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="16" width="120" height="44" rx="8"/><text class="ttl" x="80" y="44" text-anchor="middle">kubectl</text>
+  <rect class="box hl" x="170" y="16" width="120" height="44" rx="8"/><text class="ttl" x="230" y="44" text-anchor="middle">API server</text>
+  <rect class="box sky" x="320" y="16" width="120" height="44" rx="8"/><text class="ttl" x="380" y="44" text-anchor="middle">etcd</text>
+  <rect class="box" x="470" y="16" width="120" height="44" rx="8"/><text class="ttl" x="530" y="36" text-anchor="middle">controller</text><text class="ttl" x="530" y="54" text-anchor="middle">manager</text>
+  <rect class="box" x="620" y="16" width="120" height="44" rx="8"/><text class="ttl" x="680" y="44" text-anchor="middle">scheduler</text>
+  <rect class="box" x="770" y="16" width="120" height="44" rx="8"/><text class="ttl" x="830" y="44" text-anchor="middle">kubelet</text>
+  <path class="ln dash" d="M80 60V520M230 60V520M380 60V520M530 60V520M680 60V520M830 60V520"/>
+  <path class="ln acc" d="M80 92H226" marker-end="url(#g26d2-b)"/><text class="sm" x="88" y="86">1 apply Deployment</text>
+  <path class="ln" d="M230 112H376" marker-end="url(#g26d2-a)"/><text class="sm" x="240" y="106">checked, then stored</text>
+  <path class="ln" d="M230 150H526" marker-end="url(#g26d2-a)"/><text class="sm" x="300" y="144">watch: new Deployment</text>
+  <path class="ln acc" d="M530 172H234" marker-end="url(#g26d2-b)"/><text class="sm" x="300" y="190">2 create ReplicaSet</text>
+  <path class="ln acc" d="M530 222H234" marker-end="url(#g26d2-b)"/><text class="sm" x="290" y="216">3 create 2 Pods (no node yet)</text>
+  <text class="sm" x="240" y="240">Pod Security admission judges the Pods here</text>
+  <path class="ln" d="M230 272H676" marker-end="url(#g26d2-a)"/><text class="sm" x="400" y="266">watch: unscheduled pods</text>
+  <path class="ln acc" d="M680 296H234" marker-end="url(#g26d2-b)"/><text class="sm" x="420" y="314">4 bind pod → fsp-worker</text>
+  <path class="ln" d="M230 340H826" marker-end="url(#g26d2-a)"/><text class="sm" x="520" y="334">watch: a pod for my node</text>
+  <rect class="box" x="730" y="352" width="160" height="56" rx="8"/>
+  <text class="sm" x="810" y="372" text-anchor="middle">5 containerd pulls + starts,</text>
+  <text class="sm" x="810" y="388" text-anchor="middle">CNI gives it an IP,</text>
+  <text class="sm" x="810" y="402" text-anchor="middle">probes start</text>
+  <path class="ln acc" d="M830 430H234" marker-end="url(#g26d2-b)"/><text class="sm" x="460" y="424">6 status: Running, Ready</text>
+  <path class="ln acc" d="M530 466H234" marker-end="url(#g26d2-b)"/><text class="sm" x="270" y="460">7 add pod IP to the Service's EndpointSlice</text>
+  <path class="ln" d="M230 500H84" marker-end="url(#g26d2-a)"/><text class="sm" x="96" y="494">8 rollout status: 2/2</text>
+</svg>
+<figcaption>One <code>kubectl apply</code>, at least five components. None of them calls another directly: each one writes to the API server and the next one is watching.</figcaption>
+</figure>
+<ol>
+  <li><strong>kubectl sends the YAML</strong> to the API server over HTTPS. The API server checks who you are, whether you may do this, runs admission, validates the object against its schema, and stores it in etcd. At this point <em>nothing is running</em>; you've only written down a wish. <code>kubectl</code> prints <code>deployment.apps/amigoscode-api created</code> and returns.</li>
+  <li><strong>The Deployment controller</strong> (inside the controller manager) is watching Deployments. It sees a new one and creates a <strong>ReplicaSet</strong> for this exact pod template.</li>
+  <li><strong>The ReplicaSet controller</strong> sees a ReplicaSet that wants 2 pods and has 0, so it creates 2 Pod objects. They have no node yet. This is also when <strong>Pod Security admission</strong> judges them, which matters later: it judges Pods, not Deployments.</li>
+  <li><strong>The scheduler</strong> sees pods without a node, picks a node for each (enough free requested resources, our spread rule), and writes the binding.</li>
+  <li><strong>The kubelet</strong> on that node sees "a pod for me", asks containerd to pull the image (if it isn't there yet) and start the containers, the CNI plugin gives the pod an IP, and the kubelet starts running the probes.</li>
+  <li>When the startup and readiness probes pass, the kubelet <strong>reports the pod Ready</strong>.</li>
+  <li><strong>The EndpointSlice controller</strong> adds the pod's IP to the Service's list of endpoints; kube-proxy and the gateway pick it up, and traffic starts flowing to the new pod.</li>
+  <li><code>kubectl rollout status</code>, which was watching too, sees 2 of 2 ready and exits.</li>
+</ol>
+<p>Debugging becomes "which step stopped?". Pod stuck in <code>Pending</code>? Step 4: the scheduler couldn't find a node (look at the pod's events). <code>ImagePullBackOff</code>? Step 5, the pull. Running but never Ready? Step 6, the readiness probe. Ready, but the gateway returns 503? Step 7, the Service's selector doesn't match the pod's labels. Chapter 27 meets each of these on a real cluster and turns them into a <a href="27-kubernetes-operate.html#flowchart">troubleshooting flowchart</a>.</p>
+<div class="quiz" data-answer="b"><p class="q">A worker node loses power. One of the two api pods was on it. What brings the api back to two pods?</p><div class="opts">
+<button data-k="a" type="button">The kubelet on the dead node restarts the pod once power is back</button>
+<button data-k="b" type="button">Control-plane controllers: the node is marked unhealthy, its pods are removed, and the ReplicaSet controller creates a replacement that the scheduler puts on a healthy node</button>
+<button data-k="c" type="button">Nothing, until you run <code>kubectl apply</code> again</button>
+</div><p class="explain">A dead kubelet can't do anything; that's exactly why the decisions live in the control plane. The node controller notices the node stopped reporting, its pods get evicted after a timeout, the ReplicaSet sees 1 of 2 and creates a new Pod, and the scheduler binds it to a healthy node. Nobody re-applies anything: the desired state never changed. (<a href="27-kubernetes-operate.html#self-heal">Chapter 27</a> shows the softer version for real: a deleted api pod had a replacement within 3 seconds, Ready after 18.)</p></div>
+
+<h2 id="objects">The objects, one at a time</h2>
+<p>Everything you give Kubernetes is an <strong>object</strong>: a YAML document with four parts you'll see every single time.</p>
+<figure class="code"><figcaption>The shape of every Kubernetes object</figcaption>
+<pre><code class="language-yaml">apiVersion: apps/v1        # which API group and version defines this kind
+kind: Deployment           # what sort of thing it is
+metadata:                  # who it is: name, namespace, labels
+  name: amigoscode-api
+spec:                      # what you WANT (the desired state)
+  replicas: 2
+# status:                  # what IS (written by Kubernetes, never by you)</code></pre></figure>
+<p><code>spec</code> is yours; <code>status</code> belongs to the cluster. That split <em>is</em> the reconcile loop, written down. Now let's meet the kinds we use, smallest first. For each one: the plain idea, an analogy, the smallest useful YAML, and where it lives in our repo.</p>
+
+<h3 id="pod">Pod: the smallest thing that runs</h3>
+<p>A <strong>Pod</strong> is one or more containers that always run together on the same node, share one IP address and can share volumes. Most pods have one container. Think of a pod as <strong>a shipping container with its own address label</strong>: the cranes move it as one unit, and it doesn't matter what's packed inside.</p>
+<figure class="code"><figcaption>The smallest pod (an example, not in the repo)</figcaption>
+<pre><code class="language-yaml">apiVersion: v1
+kind: Pod
+metadata:
+  name: hello
+spec:
+  containers:
+    - name: web
+      image: nginxinc/nginx-unprivileged:1.31.7-alpine
+      ports:
+        - containerPort: 8080</code></pre></figure>
+<p>Two things surprise beginners. First, <strong>pods are mortal and disposable</strong>: if a pod's node dies, that pod is gone for good; something else has to create a new one, with a new name and a new IP. Second, <strong>you almost never write a Pod yourself</strong>. You write a Deployment or StatefulSet, and it writes the pods. In our repo, pods appear only as <em>templates</em> inside those objects (<code>spec.template</code>). A pod can also have <strong>init containers</strong> that run to completion before the main ones start: our assistant uses one to copy the course text into a shared folder (<code>k8s/components/assistant/deployment.yaml</code>).</p>
+
+<h3 id="deployment">Deployment and ReplicaSet: "keep N copies of this pod running"</h3>
+<p>A <strong>Deployment</strong> says: "I want N identical pods from this template, and when I change the template, replace them gradually." Under the hood it creates a <strong>ReplicaSet</strong>, whose only job is to keep exactly N pods alive. When you change the template (a new image, a new env var), the Deployment creates a <em>second</em> ReplicaSet for the new template and shifts pods from old to new step by step. That's a <strong>rolling update</strong>. The old ReplicaSet stays around with 0 pods, which is what makes a rollback instant: scale the old one back up.</p>
+<p>Analogy: the ReplicaSet is a <strong>shift supervisor</strong> who makes sure 2 cashiers are always at the tills. The Deployment is the <strong>store manager</strong> who, when the uniform changes, brings in a cashier in the new uniform before sending one in the old uniform home.</p>
+<figure class="code"><figcaption>A minimal Deployment (an example; ours is walked through below)</figcaption>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hello            # "the pods I own are the ones labelled app=hello"
+  template:                 # the pod to stamp out
+    metadata:
+      labels:
+        app: hello          # must match the selector
+    spec:
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.31.7-alpine</code></pre></figure>
+<p>In our repo: <code>k8s/base/api/deployment.yaml</code> (2 replicas), <code>notification/</code>, <code>react/</code>, and the components (angular, assistant, realtime). Deployments are for <strong>stateless</strong> things: any pod can be killed and replaced by an identical one, because the state lives somewhere else (Postgres, Kafka).</p>
+
+<h3 id="labels">Labels and selectors: how objects find each other</h3>
+<p>A <strong>label</strong> is a key/value sticker on an object: <code>app.kubernetes.io/name: amigoscode-api</code>. A <strong>selector</strong> is a query over labels: "all pods where <code>app.kubernetes.io/name</code> is <code>amigoscode-api</code>". This is the glue of Kubernetes, and it's loose on purpose: a Deployment doesn't hold a list of its pods, and a Service doesn't hold a list of its pods. They both <em>ask</em>, continuously, "which pods carry my sticker right now?"</p>
+<p>Analogy: colour-coded wristbands at a festival. The bar staff don't know your name; they serve anyone with a green band. New guests with green bands get served without anyone updating a list.</p>
+<p>We use the recommended <code>app.kubernetes.io/*</code> keys (<code>name</code>, <code>component</code>, <code>part-of</code>) plus one of our own: <code>amigoscode.dev/db-client: "true"</code>, which the Postgres NetworkPolicy selects on. Two rules worth tattooing somewhere:</p>
+<ul>
+  <li><strong>A Deployment's selector is immutable.</strong> Choose it once. That's why <code>k8s/base/kustomization.yaml</code> adds <code>app.kubernetes.io/part-of</code> with <code>includeSelectors: false</code>: the label goes on every object's metadata, but never into a selector, so adding it later can't break anything.</li>
+  <li><strong>A typo in a label is silent.</strong> If a Service selects <code>app: api</code> and the pods say <code>app: amigoscode-api</code>, nothing errors. The Service just has zero endpoints and the gateway answers 503. When traffic doesn't arrive, compare the labels first.</li>
+</ul>
+
+<h3 id="service">Service: a stable name and address in front of moving pods</h3>
+<p>Pods come and go with new IPs. Clients need something that stays put. A <strong>Service</strong> gives a set of pods (chosen by a label selector) <strong>one stable name, one stable virtual IP and a port</strong>, and spreads connections across whichever matching pods are Ready right now. Analogy: a <strong>company's main phone number</strong>. Staff change desks and phones every day; you keep calling the same number and someone available picks up.</p>
+<figure class="code"><figcaption>k8s/base/api/service.yaml (the whole file)</figcaption>
+<pre><code class="language-yaml">apiVersion: v1
+kind: Service
+metadata:
+  name: amigoscode-api
+  labels:
+    app.kubernetes.io/name: amigoscode-api
+spec:
+  selector:
+    app.kubernetes.io/name: amigoscode-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http</code></pre></figure>
+<p><code>port</code> is what clients connect to; <code>targetPort: http</code> refers to the container port <em>named</em> <code>http</code> in the pod template, so if the app ever moves to another port, only the Deployment changes. Behind the scenes the EndpointSlice controller keeps a list of the Ready pod IPs, and kube-proxy programs every node to forward the Service IP to them. A pod whose readiness probe fails drops out of that list; that's the mechanism the probes section relies on.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Type</th><th>What you get</th><th>Where we use it</th></tr></thead>
+<tbody>
+<tr><td><code>ClusterIP</code> (the default)</td><td>A virtual IP reachable only inside the cluster.</td><td>Every app Service: <code>amigoscode-api</code>, <code>notification-service</code>, <code>amigoscode-react</code>, <code>event-analytics-grpc</code>...</td></tr>
+<tr><td><code>NodePort</code></td><td>ClusterIP plus a port (30000–32767) opened on <em>every</em> node.</td><td>The Envoy proxy on kind: fixed NodePort 30080, which <code>kind-config.yaml</code> maps to <code>127.0.0.1:8800</code> on your laptop.</td></tr>
+<tr><td><code>LoadBalancer</code></td><td>NodePort plus a cloud load balancer created for you (an NLB on EKS, for example).</td><td>Not on kind: there's no cloud, so it would stay <code>&lt;pending&gt;</code> forever. That's why we use NodePort locally.</td></tr>
+<tr><td>Headless (<code>clusterIP: None</code>)</td><td>No virtual IP; DNS returns the pod IPs directly, and StatefulSet pods get their own names.</td><td><code>postgres</code> and <code>kafka</code>. Kafka needs it: the broker advertises <code>kafka-0.kafka.amigoscode.svc.cluster.local</code>.</td></tr>
+</tbody></table></div>
+<p><strong>DNS names.</strong> CoreDNS gives every Service a name. From a pod in the same namespace, <code>postgres</code> is enough; from another namespace you write <code>postgres.amigoscode</code>; the fully qualified name is <code>postgres.amigoscode.svc.cluster.local</code>. That's why our JDBC URL is simply <code>jdbc:postgresql://postgres:5432/customer</code>, exactly like in Compose, where the service name was also the host name.</p>
+<div class="exercise"><p class="t">Exercise: a Service for kafka-ui</p>
+<p><code>docker-compose.yml</code> has a <code>kafka-ui</code> container on port 8080 inside the container. Suppose you deploy it with pods labelled <code>app.kubernetes.io/name: kafka-ui</code> and a container port named <code>http</code>. Write its Service so other pods can reach it as <code>kafka-ui:8080</code>.</p>
+<details><summary>Hint</summary><p>Copy the shape of <code>k8s/base/api/service.yaml</code>. Three things must line up: the selector with the pod labels, <code>targetPort</code> with the container port's name, and <code>port</code> with what clients will use.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml">apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-ui
+  labels:
+    app.kubernetes.io/name: kafka-ui
+spec:
+  selector:
+    app.kubernetes.io/name: kafka-ui
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http</code></pre>
+<p>I ran this through kubeconform in strict mode against the Kubernetes 1.37 schema: <code>Valid: 1</code> (it was checked together with Exercise 4's route, which reported <code>Summary: 2 resources found in 1 file - Valid: 2, Invalid: 0</code>). Note what the schema check <em>can't</em> tell you: whether any pod actually carries that label. That's a runtime question: <code>kubectl get endpointslices -l kubernetes.io/service-name=kafka-ui</code> on a cluster. And a production note: compose runs <code>kafbat/kafka-ui:latest</code>, which our policy test would reject in Kubernetes; pin a version tag first.</p>
+</details></div>
+
+<h3 id="namespace">Namespace: a folder for objects</h3>
+<p>A <strong>Namespace</strong> groups objects and scopes their names: two teams can each have a Service called <code>api</code> in different namespaces. It's also where you hang policies: quotas, access rules, Pod Security levels. Analogy: <strong>floors in an office building</strong>. Same room numbers on every floor, a different badge reader per floor.</p>
+<p>Everything of ours lives in <code>amigoscode</code>; Envoy Gateway lives in <code>envoy-gateway-system</code>; Kubernetes' own parts in <code>kube-system</code>. Our namespace file is short, and its labels matter more than its name:</p>
+<figure class="code"><figcaption>k8s/base/namespace.yaml (the whole file)</figcaption>
+<pre><code class="language-yaml">apiVersion: v1
+kind: Namespace
+metadata:
+  name: amigoscode
+  labels:
+    # Pod Security Admission: reject pods that run privileged, as root without saying so, etc.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    # ... and warn at `kubectl apply` time when a Deployment's pod template would be rejected
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest</code></pre></figure>
+<p>We'll come back to those labels in the Pod Security section. A namespace is <em>not</em> a security boundary on its own, by the way: by default, pods in different namespaces can still talk to each other. NetworkPolicies change that.</p>
+
+<h3 id="config">ConfigMap and Secret: configuration outside the image</h3>
+<p>Same idea as Chapter 12: one image, many environments, configuration from outside. A <strong>ConfigMap</strong> holds non-secret key/values or files; a <strong>Secret</strong> holds sensitive ones. Pods read them as environment variables or as files in a volume. Analogy: the image is a <strong>new phone</strong>; the ConfigMap is your settings and the Secret is your SIM PIN, kept in a separate envelope.</p>
+<p>Our api reads them like this (from <code>k8s/base/api/deployment.yaml</code>, trimmed):</p>
+<figure class="code"><figcaption>k8s/base/api/deployment.yaml (excerpt: two env vars)</figcaption>
+<pre><code class="language-yaml">            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom:
+                configMapKeyRef:
+                  name: amigoscode-config
+                  key: SPRING_DATASOURCE_USERNAME
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: amigoscode-secrets
+                  key: SPRING_DATASOURCE_PASSWORD</code></pre></figure>
+<p>And Postgres gets its <code>init.sql</code> as a <em>file</em>: the ConfigMap <code>postgres-init</code> is mounted at <code>/docker-entrypoint-initdb.d</code>, the same job the bind mount <code>./docker/postgres/init.sql</code> does in Compose.</p>
+<div class="callout warn"><p class="t">base64 is not encryption</p><p>Here is the Secret our base renders (real output of <code>kubectl kustomize k8s/overlays/local</code>, trimmed to one key):</p>
+<pre><code class="language-text">apiVersion: v1
+data:
+  POSTGRES_PASSWORD: cGFzc3dvcmQ=
+kind: Secret</code></pre>
+<p>And here's how "secret" that is:</p>
+<pre><code class="language-text">$ echo cGFzc3dvcmQ= | base64 -d
+password</code></pre>
+<p>Secret values are base64-<em>encoded</em> so that binary data fits in YAML, not to hide them. What makes a Secret different from a ConfigMap is how the cluster treats it: separate access rules (RBAC can let someone read ConfigMaps but not Secrets), kept out of most logs and <code>describe</code> output, and optionally encrypted at rest in etcd by the cluster admin. The value in our repo is fine only because it's the dev default that <code>docker-compose.yml</code> already commits (the file has a loud banner saying so, and a unit test enforces it). For a real cluster you create the Secret out of band: External Secrets Operator (which can read AWS Secrets Manager, as our ECS tasks do), Sealed Secrets, or SOPS.</p></div>
+<div class="quiz" data-answer="c"><p class="q">A teammate says: "It's fine to commit our production database password in a Secret manifest, because Kubernetes Secrets are encoded." What do you tell them?</p><div class="opts">
+<button data-k="a" type="button">Fine, as long as the repo is private</button>
+<button data-k="b" type="button">Fine, because etcd encrypts all Secrets by default</button>
+<button data-k="c" type="button">No: base64 decodes in one command, so the password would be in git history for anyone with read access. Keep real values out of git and inject them from a secret store</button>
+</div><p class="explain">Encoding is reversible by design; anyone who can read the repo (today or after it's forked, leaked or open-sourced) can read the password, and git history keeps it after you "remove" it. Encryption at rest in etcd is something an admin turns on, and it only protects the copy inside the cluster, never the one in git.</p></div>
+
+<h3 id="probes">Probes: startup, readiness and liveness</h3>
+<p>The kubelet can ask your container three different questions, each with a different consequence. This is the topic I see misconfigured most often in real clusters, so let's be precise.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Probe</th><th>The question</th><th>If it fails</th><th>Ours (api)</th></tr></thead>
+<tbody>
+<tr><td><strong>startupProbe</strong></td><td>"Have you finished starting?"</td><td>Keep waiting, up to <code>periodSeconds × failureThreshold</code>; then restart the container. The other two probes don't run until this one has passed once.</td><td><code>/actuator/health/liveness</code> every 5 s, 60 tries: up to 5 minutes for a slow JVM start.</td></tr>
+<tr><td><strong>readinessProbe</strong></td><td>"Should I send you traffic right now?"</td><td>The pod is taken <strong>out of the Service endpoints</strong>. Not restarted. When it passes again, it's put back.</td><td><code>/actuator/health/readiness</code> every 5 s; it includes the database.</td></tr>
+<tr><td><strong>livenessProbe</strong></td><td>"Are you stuck beyond repair?"</td><td>The container is <strong>restarted</strong>.</td><td><code>/actuator/health/liveness</code> every 10 s; never includes the database.</td></tr>
+</tbody></table></div>
+<p>Analogy: a restaurant. <strong>Startup</strong>: the cook is still putting on the apron; don't judge them yet. <strong>Readiness</strong>: the kitchen has run out of gas; stop seating new guests at this cook's tables, but don't fire the cook. <strong>Liveness</strong>: the cook has frozen and doesn't respond to anything; send them home and get a fresh one.</p>
+<p>The key rule from <a href="12-containers-ecs.html#compose">Chapter 12</a> comes back: <strong>liveness should only fail if a restart would help</strong>. The database being down is not fixed by restarting the api; it would just restart every api pod at the same moment, which makes things worse. So the database goes into readiness only. Here's the proof, and it's real: the course ran the api image with exactly the pod's settings (uid 1000, read-only root filesystem, all capabilities dropped, 512 MiB / 1 CPU, the pod's env vars including <code>MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE=readinessState,db</code>) next to Postgres, using plain Docker, then stopped Postgres:</p>
+<figure class="code"><figcaption>Real run: plain docker with the pod's settings (no cluster)</figcaption>
+<pre><code class="language-text">Picked up JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=60 -XX:+UseSerialGC -Xss512k -XX:ReservedCodeCacheSize=64m -XX:+ExitOnOutOfMemoryError
+... Tomcat started on port 8080 (http)
+... Started Main in 10.666 seconds
+
+GET /actuator/health/liveness  -&gt; {"status":"UP"} HTTP 200
+GET /actuator/health/readiness -&gt; {"status":"UP"} HTTP 200
+--- stop postgres
+GET /actuator/health/liveness  -&gt; {"status":"UP"} HTTP 200       &lt;- don't restart me
+GET /actuator/health/readiness -&gt; {"status":"DOWN"} HTTP 503     &lt;- but stop sending me traffic
+--- start postgres
+GET /actuator/health/liveness  -&gt; {"status":"UP"} HTTP 200
+GET /actuator/health/readiness -&gt; {"status":"UP"} HTTP 200</code></pre></figure>
+<p>That 503 is what, on a cluster, takes the pod out of the Service; when Postgres returns, readiness goes back to 200 and the pod is put back, with no restart. (<a href="27-kubernetes-operate.html#readiness">Chapter 27</a> watched it happen on the cluster: with Postgres stopped, both api pods went <code>0/1</code> and left the endpoints within about 20 seconds, with zero restarts, and came back on their own.) The same run showed that the app <strong>started without Kafka</strong>: the log said <code>KafkaAdmin: Could not create admin ... No resolvable bootstrap urls</code> and the app carried on; the outbox simply keeps its rows until Kafka is reachable. Remember that when we get to "Kubernetes has no <code>depends_on</code>".</p>
+<div class="callout senior"><p class="t">Senior's note: an out-of-date fact you'll find on the internet</p><p>Many guides say "Spring Boot turns on the liveness and readiness groups when it detects Kubernetes". That's out of date for Boot 4.2. The course ran the same image <em>without</em> <code>KUBERNETES_SERVICE_HOST</code> and still got <code>{"groups":["liveness","readiness"],"status":"UP"}</code>; the jar's metadata says <code>management.endpoint.health.probes.enabled</code> now defaults to <code>true</code>. Older versions only did it on Kubernetes. The lesson isn't really about Spring: when a blog post and the running software disagree, the running software wins. Check it.</p></div>
+<p>Not every container speaks HTTP. Postgres uses an <code>exec</code> probe (<code>pg_isready -h 127.0.0.1</code>, which also stays red during first-time initialization, because the temporary init server only listens on a socket), and Kafka uses <code>tcpSocket</code>, because a "real" Kafka health check would start a whole JVM every few seconds.</p>
+
+<h3 id="resources">Requests and limits: how much CPU and memory</h3>
+<p>Every container in our repo declares two numbers for CPU and two for memory:</p>
+<figure class="code"><figcaption>k8s/base/api/deployment.yaml (excerpt)</figcaption>
+<pre><code class="language-yaml">          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi</code></pre></figure>
+<ul>
+  <li>A <strong>request</strong> is a reservation. The scheduler only places the pod on a node with that much <em>unreserved</em> capacity. <code>250m</code> means 250 millicores, a quarter of a CPU. Analogy: <strong>booking a table</strong>; the restaurant won't double-book it.</li>
+  <li>A <strong>limit</strong> is a ceiling enforced by the Linux kernel (cgroups). What happens at the ceiling depends on the resource. <strong>CPU is compressible</strong>: a container that wants more than its limit is <strong>throttled</strong> (made to wait), and it gets slower but survives. <strong>Memory isn't</strong>: a container that goes over its memory limit is killed by the kernel, and the pod shows <code>OOMKilled</code>, then restarts.</li>
+</ul>
+<p>That's why the JVM settings matter. <code>-XX:MaxRAMPercentage=60</code> sizes the heap at 60% of the container's 512 MiB limit, leaving room for the rest of the JVM (metaspace, threads, code cache). In the plain-docker run above, the api sat at <code>294MiB / 512MiB</code> at idle. And <code>-XX:+ExitOnOutOfMemoryError</code> makes a JVM that runs out of <em>heap</em> exit cleanly so the kubelet restarts it, instead of limping on half-broken.</p>
+<p>From the two numbers, Kubernetes gives every pod a <strong>QoS class</strong>, which decides who gets killed first when a node runs short of memory:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>QoS class</th><th>Rule</th><th>Under memory pressure</th></tr></thead>
+<tbody>
+<tr><td><strong>Guaranteed</strong></td><td>Every container has CPU and memory limits, and requests equal to them.</td><td>Killed last.</td></tr>
+<tr><td><strong>Burstable</strong></td><td>At least one request or limit set, but not Guaranteed.</td><td>In between. All our pods are Burstable (requests lower than limits).</td></tr>
+<tr><td><strong>BestEffort</strong></td><td>No requests or limits at all.</td><td>Killed first. Our policy test forbids this.</td></tr>
+</tbody></table></div>
+<div class="callout theory"><p class="t">Theory: why kind's pods die before your other containers</p><p>The kubelet tells the Linux kernel how "killable" each container is through <code>oom_score_adj</code>. Burstable pods with small requests get a high value (close to 1000), while plain <code>docker run</code> containers get 0. So when the Docker VM runs out of memory, the kernel's OOM killer picks kind's pods before your other containers. That protects your other containers, but it doesn't prevent the swap thrashing that makes everything slow, which is what happened on the course machine.</p></div>
+<div class="exercise"><p class="t">Exercise: predict the QoS class</p>
+<p>Give the QoS class of each pod: (1) our api pod as it is in the repo; (2) a pod whose only container has <code>requests: {cpu: 500m, memory: 512Mi}</code> and <code>limits: {cpu: 500m, memory: 512Mi}</code>; (3) our assistant pod, whose main container has requests and limits, and whose init container has requests 10m/16Mi and limits 100m/32Mi; (4) the "smallest pod" from the Pod section above.</p>
+<details><summary>Hint</summary><p>Guaranteed needs requests equal to limits for both CPU and memory in <em>every</em> container. Any resources at all, anywhere, rules out BestEffort.</p></details>
+<details><summary>Solution</summary><ol>
+<li><strong>Burstable</strong>: requests 250m/384Mi are lower than limits 1/512Mi.</li>
+<li><strong>Guaranteed</strong>: requests equal limits for CPU and memory, and it's the only container.</li>
+<li><strong>Burstable</strong>: requests and limits differ in both containers (assistant 250m/1Gi vs 2/2Gi, raised after <a href="27-kubernetes-operate.html#local-full">Chapter 27</a> measured it at its old limit). Init containers count too: one init container with requests lower than its limits is enough to make a pod Burstable.</li>
+<li><strong>BestEffort</strong>: no resources at all. It's first in line for the OOM killer, and the scheduler places it as if it needed nothing.</li>
+</ol><p>On a cluster you'd check with <code>kubectl get pod &lt;name&gt; -o jsonpath='{.status.qosClass}'</code>. Should the api be Guaranteed in production? Some teams do it for latency-critical services (memory request = limit is a popular middle ground, because memory is what gets you killed). For a laptop cluster, Burstable lets us pack more onto small nodes.</p>
+</details></div>
+
+<h3 id="statefulset">StatefulSet, PVC, PV and StorageClass: things that must remember</h3>
+<p>Deployments treat pods like cattle: identical, replaceable, random names (<code>amigoscode-api-7d9f...-x2k4q</code>). A database can't work like that. It needs <strong>the same name</strong> every time and <strong>the same disk</strong> every time, even when it's rescheduled to another node. That's a <strong>StatefulSet</strong>: pods get ordinal names (<code>postgres-0</code>, <code>kafka-0</code>), are created and stopped in order, and each gets its own volume that follows it around.</p>
+<p>Analogy: a hotel. Deployment pods are walk-in guests in any free room. StatefulSet pods are long-term residents: <strong>room 0 is always Postgres's room</strong>, and its luggage locker (the volume) is kept for it even when it's out.</p>
+<p>The storage pieces come in three layers:</p>
+<ul>
+  <li>A <strong>PersistentVolumeClaim</strong> (PVC) is a request: "I need 1 GiB, read-write by one node". The app's side.</li>
+  <li>A <strong>PersistentVolume</strong> (PV) is the actual piece of disk that satisfies it. The cluster's side.</li>
+  <li>A <strong>StorageClass</strong> says <em>how</em> to create PVs on demand: EBS volumes on EKS, a folder on the node with kind's <code>standard</code> class (the rancher local-path provisioner, installed by kind). You saw it in the cluster creation log: <code>✓ Installing StorageClass</code>.</li>
+</ul>
+<p>A StatefulSet doesn't take a PVC directly; it takes a <strong>template</strong> for one, and creates <code>data-postgres-0</code> for pod <code>postgres-0</code>:</p>
+<figure class="code"><figcaption>k8s/base/postgres/statefulset.yaml (excerpt: the end of the file)</figcaption>
+<pre><code class="language-yaml">  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # no storageClassName -&gt; the cluster default (kind: "standard", rancher local-path)
+        resources:
+          requests:
+            storage: 1Gi</code></pre></figure>
+<p>Delete the pod and the new <code>postgres-0</code> mounts the same claim. Even deleting the whole StatefulSet keeps the PVCs by default, so you can't wipe a database with one careless command. (<a href="27-kubernetes-operate.html#pvc">Chapter 27</a> proved it: after deleting <code>postgres-0</code>, the new pod was Ready in 4 seconds with the same 20 customers.)</p>
+
+<h3 id="gateway">Gateway API: how traffic gets in from outside</h3>
+<p>Services are reachable inside the cluster. To let a browser in, you need something at the edge that looks at the HTTP request (host, path) and picks a Service: the same job our ALB does on AWS. For years that was the <strong>Ingress</strong> object, most often implemented by <strong>ingress-nginx</strong>. The Kubernetes project announced ingress-nginx's retirement in November 2025, retired it in March 2026, and points to <strong>Gateway API</strong> as the successor. Gateway API is also more expressive (header matching, traffic splitting, timeouts, cross-namespace rules) and splits the job into three roles:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Object</th><th>Owned by</th><th>Says</th><th>Ours</th></tr></thead>
+<tbody>
+<tr><td><strong>GatewayClass</strong></td><td>the cluster operator</td><td>"Gateways of this class are implemented by this controller."</td><td><code>eg</code> = Envoy Gateway, in <code>k8s/platform/</code> (cluster-scoped, not part of the app)</td></tr>
+<tr><td><strong>Gateway</strong></td><td>the platform team</td><td>"Listen on port 80 for HTTP, accept routes from this namespace."</td><td><code>amigoscode</code>, in <code>k8s/base/gateway/gateway.yaml</code></td></tr>
+<tr><td><strong>HTTPRoute</strong></td><td>the app teams</td><td>"Requests to this path go to that Service."</td><td>one per app: <code>amigoscode-api</code>, <code>notification-service</code>, <code>amigoscode-react</code>, plus the components'</td></tr>
+</tbody></table></div>
+<p>Analogy: the GatewayClass is the <strong>brand of the building's reception desk</strong>, the Gateway is the <strong>reception desk itself</strong> with its opening hours, and the HTTPRoutes are the <strong>directory board</strong> saying which company is on which floor. Each company updates its own line on the board.</p>
+<p>It maps neatly onto the AWS setup from Chapters 12 and 18:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>AWS (Terraform)</th><th>Kubernetes (k8s/)</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td>ALB + listener :80</td><td>Gateway <code>amigoscode</code>, listener <code>http</code> on 80</td><td>Implemented by an Envoy proxy pod; reached on <code>localhost:8800</code> on kind</td></tr>
+<tr><td>listener rule, priority 10, <code>/api/v1/customers*</code>, <code>/api/v1/auth*</code></td><td>HTTPRoute <code>amigoscode-api</code>, <code>PathPrefix</code> matches</td><td>No priorities: the most specific match wins. <code>PathPrefix</code> matches whole segments, so <code>/api/v1/customersXYZ</code> doesn't match (the ALB glob would).</td></tr>
+<tr><td>target group (type ip) + health check</td><td><code>backendRefs</code> → Service → Ready endpoints</td><td>Readiness probes play the role of target health checks.</td></tr>
+<tr><td>default action: fixed 404</td><td>HTTPRoute <code>/</code> → React</td><td>The SPA owns everything no other route claims.</td></tr>
+</tbody></table></div>
+
+<h3 id="hpa-pdb">HPA and PDB: scaling and staying up during maintenance</h3>
+<p>Two objects in the <code>autoscaling</code> component. I'll introduce them here; Chapter 27 runs them (<a href="27-kubernetes-operate.html#hpa">the HPA under load</a>, <a href="27-kubernetes-operate.html#pdb">the PDB during a drain</a>).</p>
+<p>A <strong>HorizontalPodAutoscaler</strong> (HPA) changes a Deployment's <code>replicas</code> based on a metric. Ours keeps the api's average CPU around 70% of its <em>request</em> (250m, so about 175m per pod), between 2 and 5 pods. Analogy: a supermarket that <strong>opens another till when the queues get long</strong>, and closes one again a while after they shrink. It reads CPU from <strong>metrics-server</strong>, which kind doesn't ship, so <code>up.sh</code> installs it.</p>
+<figure class="code"><figcaption>k8s/components/autoscaling/hpa.yaml (trimmed: the comments)</figcaption>
+<pre><code class="language-yaml">apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: amigoscode-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: amigoscode-api
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 30</code></pre></figure>
+<p>The default scale-down stabilization window is 300 seconds (the HPA waits 5 minutes after the load drops, to avoid flapping); the demo uses 60 s and removes at most 1 pod per 30 s so you don't wait forever. Keep the default or longer in production. One gotcha before you even start: <strong>once an HPA exists, it owns <code>spec.replicas</code></strong>. A manual <code>kubectl scale</code> gets overridden at the next sync. Chapter 27 deletes the HPA before scaling by hand, for exactly that reason, and re-applies the overlay to bring it back.</p>
+<p>A <strong>PodDisruptionBudget</strong> (PDB) protects against <em>voluntary</em> disruptions: <code>kubectl drain</code> during a node upgrade, or the cluster autoscaler removing a node. Ours says <code>minAvailable: 1</code> for the api, so a drain that would take away the last Ready api pod is refused and retried until a replacement is Ready elsewhere. It doesn't help when a node crashes; crashes don't ask permission.</p>
+
+<h3 id="networkpolicy">NetworkPolicy: who may talk to whom</h3>
+<p>By default every pod can reach every other pod in the cluster, in any namespace. A <strong>NetworkPolicy</strong> selects some pods and says which traffic may reach them; once a pod is selected by a policy with <code>Ingress</code>, everything not explicitly allowed is dropped. Analogy: a <strong>guest list at the door</strong>, but only for the rooms that have a bouncer.</p>
+<figure class="code"><figcaption>k8s/base/postgres/networkpolicy.yaml (trimmed: the header comment)</figcaption>
+<pre><code class="language-yaml">apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-app-pods-only
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              amigoscode.dev/db-client: "true"
+      ports:
+        - protocol: TCP
+          port: 5432</code></pre></figure>
+<p>Read it as: "Postgres pods accept TCP 5432 only from pods labelled <code>amigoscode.dev/db-client=true</code>." The api, notification and assistant pod templates carry that label; nothing else does. It's the Kubernetes version of our AWS security group rule "5432 from the app SG only" (Chapter 8). The realtime component has a second policy: event-analytics' HTTP port is open, but its gRPC port 50051 only accepts event-gateway pods.</p>
+<div class="callout warn"><p class="t">Gotcha: a NetworkPolicy is a wish, the CNI makes it real</p><p>The API server accepts NetworkPolicies even if nothing enforces them. Enforcement is the CNI plugin's job. kind's default kindnet enforces them since kind v0.24; Calico and Cilium do too; Flannel alone does not, and the policy is silently ignored. Always <em>test</em> a policy from a pod that should be refused. <a href="27-kubernetes-operate.html#netpol">Chapter 27</a> did: a pod without the <code>db-client</code> label got <code>no response</code> from Postgres, the same pod with it got <code>accepting connections</code>. kindnet enforces it.</p></div>
+
+<h3 id="pss">Pod Security Standards: no root, no privileges</h3>
+<p>Kubernetes defines three <strong>Pod Security Standards</strong>: <code>privileged</code> (anything goes), <code>baseline</code> (blocks the known-dangerous things) and <code>restricted</code> (current hardening best practice). The built-in <strong>Pod Security Admission</strong> enforces one per namespace, from the namespace labels you saw earlier. Ours is <code>restricted</code>, which requires, among other things: <code>runAsNonRoot: true</code>, <code>allowPrivilegeEscalation: false</code>, <code>capabilities.drop: ["ALL"]</code> and a <code>seccompProfile</code> of <code>RuntimeDefault</code>. Analogy: <strong>building regulations</strong>. The inspector doesn't care how pretty the house is; no fire exits, no occupancy permit.</p>
+<p>Here's a plain nginx pod meeting our namespace. This is real output, from a server-side dry run against a real v1.37.0 API server (more on how in the testing section):</p>
+<figure class="code"><figcaption>Real run: server-side dry run of a pod with no security settings (wrapped to fit)</figcaption>
+<pre><code class="language-text">$ kubectl -n amigoscode run psa-bad --image=nginx:1.31.7 --dry-run=server
+Error from server (Forbidden): pods "psa-bad" is forbidden: violates PodSecurity "restricted:latest":
+allowPrivilegeEscalation != false (container "psa-bad" must set securityContext.allowPrivilegeEscalation=false),
+unrestricted capabilities (container "psa-bad" must set securityContext.capabilities.drop=["ALL"]),
+runAsNonRoot != true (pod or container "psa-bad" must set securityContext.runAsNonRoot=true),
+seccompProfile (pod or container "psa-bad" must set securityContext.seccompProfile.type to "RuntimeDefault" or "Localhost")</code></pre></figure>
+<p>Two lessons came out of this for our manifests:</p>
+<ul>
+  <li><strong>PSA judges Pods, not Deployments.</strong> Remember step 3 of the apply story. With only <code>enforce</code> set, a bad Deployment is accepted, and then its ReplicaSet quietly fails to create pods. That's why our namespace <em>also</em> sets <code>warn: restricted</code>: <code>kubectl apply</code> prints a warning for a Deployment whose pod template would be rejected, at the moment you can still do something about it.</li>
+  <li><strong>Jib images run as root unless told otherwise.</strong> The image config has no user (<code>user=</code> in <code>docker image inspect</code>), so <code>runAsNonRoot: true</code> alone isn't enough: the kubelet refuses to start a container that would run as root under that setting. The image does contain an unprivileged user (<code>uid=1000(ubuntu)</code> in <code>eclipse-temurin</code>), and the app only needs <code>/tmp</code>, so our pods set <code>runAsUser: 1000</code>, a read-only root filesystem, and an <code>emptyDir</code> at <code>/tmp</code>. The plain-docker run above used exactly that, including Flyway migrations and a sign-up, so we know it works.</li>
+</ul>
+
+<h3 id="jobs">Jobs and CronJobs (just so you know)</h3>
+<p>A <strong>Job</strong> runs pods until they finish successfully (a migration, a backfill); a <strong>CronJob</strong> creates a Job on a schedule (a nightly report). We don't use either; Flyway runs inside the app at start-up. Our policy test still knows about them (<code>WORKLOAD_KINDS</code> includes <code>Job</code> and <code>CronJob</code>), so the day you add one, it gets the same checks. The policy test does insist on all three probes, though, and a run-to-completion Job rarely wants a liveness probe, so you'd have to relax that rule for Jobs first.</p>
+
+<div class="callout fact"><p class="t">Fun fact</p><p>Kubernetes was open-sourced by Google in 2014, built on lessons from <strong>Borg</strong>, Google's internal cluster manager. The internal code name was "Project Seven of Nine", after the Star Trek character who escaped the Borg, which is why the logo, a ship's wheel, has <strong>seven spokes</strong>. Version 1.0 came out in 2015, and Kubernetes was the first project donated to the then-new Cloud Native Computing Foundation (CNCF).</p></div>
+
+<h2 id="our-system">Our system on Kubernetes</h2>
+<p>Now put the objects together. This is the <code>local</code> overlay (base plus the angular and autoscaling components), with the opt-in components drawn dashed.</p>
+<figure class="diagram">
+<svg viewBox="0 0 900 530" role="img" aria-label="Our system on the kind cluster. The browser calls 127.0.0.1:8800, which kind maps to NodePort 30080 on the control-plane node, which reaches the Envoy proxy in the envoy-gateway-system namespace, configured by GatewayClass eg. Inside the amigoscode namespace: the Gateway amigoscode with HTTPRoutes for /api/v1/customers and /api/v1/auth, /api/v1/notifications, / and /angular. Each route points to a Service: amigoscode-api 8080, notification-service 8081, amigoscode-react 80 and amigoscode-angular 80. Each Service selects the pods of a Deployment: api with 2 replicas and an HPA from 2 to 5 plus a PDB, notification with 1, react with 1 and angular with 1. The api and notification pods use the Postgres StatefulSet on 5432, protected by a NetworkPolicy, and the Kafka StatefulSet on 9092; each StatefulSet has its own PersistentVolumeClaim. Configuration comes from hashed ConfigMaps and a Secret. Dashed: the opt-in components angular, autoscaling, assistant and realtime.">
+  <defs>
+    <marker id="g26d3-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+    <marker id="g26d3-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#ff7a1a"/></marker>
+  </defs>
+  <rect class="box" x="20" y="30" width="160" height="56" rx="10"/><text class="ttl" x="100" y="54" text-anchor="middle">browser</text><text class="sm" x="100" y="74" text-anchor="middle">127.0.0.1:8800</text>
+  <rect class="box" x="20" y="120" width="160" height="56" rx="10"/><text class="lbl" x="100" y="144" text-anchor="middle">kind control-plane</text><text class="sm" x="100" y="164" text-anchor="middle">NodePort 30080</text>
+  <rect class="box sky" x="20" y="210" width="160" height="72" rx="10"/><text class="ttl" x="100" y="236" text-anchor="middle">Envoy proxy</text><text class="sm" x="100" y="256" text-anchor="middle">ns envoy-gateway-system</text><text class="sm" x="100" y="272" text-anchor="middle">(Envoy Gateway v1.10.1)</text>
+  <rect class="box sky" x="20" y="316" width="160" height="56" rx="10"/><text class="lbl" x="100" y="340" text-anchor="middle">GatewayClass eg</text><text class="sm" x="100" y="360" text-anchor="middle">k8s/platform/</text>
+  <path class="ln acc" d="M100 86V116" marker-end="url(#g26d3-b)"/>
+  <path class="ln acc" d="M100 176V206" marker-end="url(#g26d3-b)"/>
+  <path class="ln dash" d="M100 316V286" marker-end="url(#g26d3-a)"/>
+  <rect class="box" x="200" y="16" width="680" height="500" rx="16"/>
+  <text class="ttl" x="220" y="40">namespace amigoscode · Pod Security: restricted</text>
+  <rect class="box hl" x="220" y="56" width="200" height="214" rx="10"/>
+  <text class="ttl" x="320" y="80" text-anchor="middle">Gateway amigoscode</text>
+  <text class="sm" x="320" y="98" text-anchor="middle">listener http :80</text>
+  <text class="lbl" x="232" y="124">HTTPRoutes</text>
+  <text class="sm" x="232" y="146">/api/v1/customers, /auth</text>
+  <text class="sm" x="232" y="198">/api/v1/notifications</text>
+  <text class="sm" x="232" y="226">/  → React</text>
+  <text class="sm" x="232" y="254">/angular (component)</text>
+  <path class="ln acc" d="M180 246C200 246 200 160 216 160" marker-end="url(#g26d3-b)"/>
+  <rect class="box" x="450" y="56" width="180" height="44" rx="8"/><text class="lbl" x="540" y="76" text-anchor="middle">svc amigoscode-api</text><text class="sm" x="540" y="92" text-anchor="middle">ClusterIP :8080</text>
+  <rect class="box" x="450" y="112" width="180" height="44" rx="8"/><text class="lbl" x="540" y="132" text-anchor="middle">svc notification-service</text><text class="sm" x="540" y="148" text-anchor="middle">ClusterIP :8081</text>
+  <rect class="box" x="450" y="168" width="180" height="44" rx="8"/><text class="lbl" x="540" y="188" text-anchor="middle">svc amigoscode-react</text><text class="sm" x="540" y="204" text-anchor="middle">ClusterIP :80</text>
+  <rect class="box" x="450" y="224" width="180" height="44" rx="8" style="stroke-dasharray:5 4"/><text class="lbl" x="540" y="244" text-anchor="middle">svc amigoscode-angular</text><text class="sm" x="540" y="260" text-anchor="middle">ClusterIP :80</text>
+  <rect class="box sky" x="660" y="56" width="200" height="44" rx="8"/><text class="lbl" x="760" y="76" text-anchor="middle">Deployment api ×2</text><text class="sm" x="760" y="92" text-anchor="middle">HPA 2–5 + PDB (component)</text>
+  <rect class="box sky" x="660" y="112" width="200" height="44" rx="8"/><text class="lbl" x="760" y="132" text-anchor="middle">Deployment notification ×1</text><text class="sm" x="760" y="148" text-anchor="middle">Kafka consumer</text>
+  <rect class="box sky" x="660" y="168" width="200" height="44" rx="8"/><text class="lbl" x="760" y="188" text-anchor="middle">Deployment react ×1</text><text class="sm" x="760" y="204" text-anchor="middle">static files, nginx</text>
+  <rect class="box sky" x="660" y="224" width="200" height="44" rx="8" style="stroke-dasharray:5 4"/><text class="lbl" x="760" y="244" text-anchor="middle">Deployment angular ×1</text><text class="sm" x="760" y="260" text-anchor="middle">static files, nginx</text>
+  <path class="ln" d="M420 140C436 140 436 78 446 78" marker-end="url(#g26d3-a)"/>
+  <path class="ln" d="M420 194C436 194 436 134 446 134" marker-end="url(#g26d3-a)"/>
+  <path class="ln" d="M420 222C436 222 436 190 446 190" marker-end="url(#g26d3-a)"/>
+  <path class="ln dash" d="M420 250H446" marker-end="url(#g26d3-a)"/>
+  <path class="ln" d="M630 78H656M630 134H656M630 190H656" />
+  <path class="ln dash" d="M630 246H656"/>
+  <rect class="box sky" x="450" y="320" width="190" height="76" rx="10"/>
+  <text class="ttl" x="545" y="344" text-anchor="middle">StatefulSet postgres-0</text>
+  <text class="sm" x="545" y="364" text-anchor="middle">headless svc :5432</text>
+  <text class="sm" x="545" y="382" text-anchor="middle">PVC data-postgres-0 · 1Gi</text>
+  <rect class="box sky" x="670" y="320" width="190" height="76" rx="10"/>
+  <text class="ttl" x="765" y="344" text-anchor="middle">StatefulSet kafka-0</text>
+  <text class="sm" x="765" y="364" text-anchor="middle">headless svc :9092 · KRaft</text>
+  <text class="sm" x="765" y="382" text-anchor="middle">PVC data-kafka-0 · 1Gi</text>
+  <path class="ln" d="M700 268C700 296 600 296 580 316" marker-end="url(#g26d3-a)"/><text class="sm" x="610" y="300">5432</text>
+  <path class="ln" d="M800 268V316" marker-end="url(#g26d3-a)"/><text class="sm" x="806" y="300">9092</text>
+  <text class="sm" x="450" y="414">NetworkPolicy: only db-client pods on 5432</text>
+  <rect class="box" x="220" y="296" width="200" height="56" rx="10" style="stroke-dasharray:5 4"/><text class="lbl" x="320" y="320" text-anchor="middle">assistant (component)</text><text class="sm" x="320" y="338" text-anchor="middle">/api/v1/assistant · :8082</text>
+  <rect class="box" x="220" y="366" width="200" height="66" rx="10" style="stroke-dasharray:5 4"/><text class="lbl" x="320" y="390" text-anchor="middle">realtime (component)</text><text class="sm" x="320" y="408" text-anchor="middle">event-gateway :8083</text><text class="sm" x="320" y="424" text-anchor="middle">event-analytics :8084 + gRPC</text>
+  <rect class="box" x="220" y="446" width="640" height="56" rx="10"/>
+  <text class="lbl" x="540" y="470" text-anchor="middle">ConfigMap amigoscode-config-&lt;hash&gt; · ConfigMap postgres-init-&lt;hash&gt; · Secret amigoscode-secrets-&lt;hash&gt;</text>
+  <text class="sm" x="540" y="490" text-anchor="middle">generated by Kustomize; the hash changes when a value changes, which rolls the Deployments</text>
+</svg>
+<figcaption>The <code>local</code> overlay. Orange: the path of a request. Blue: pods and the Envoy side. Dashed: opt-in Kustomize components (angular and autoscaling are in <code>local</code>; assistant and realtime only in <code>local-full</code>). Arrows from api and notification to Postgres and Kafka are drawn once for both.</figcaption>
+</figure>
+<p>Follow one request: the browser asks <code>localhost:8800/api/v1/customers</code>; kind forwards host port 8800 to NodePort 30080 on the control-plane node; kube-proxy delivers it to the Envoy pod; Envoy matches the <code>amigoscode-api</code> HTTPRoute and sends it to one of the Ready pods behind the <code>amigoscode-api</code> Service; the api talks to <code>postgres:5432</code> (allowed by the NetworkPolicy because its pods carry the db-client label) and writes outbox rows that end up on <code>kafka:9092</code>, where notification-service consumes them. Same system as Chapter 25, different plumbing.</p>
+
+<h3 id="compose-to-k8s">From docker-compose.yml to Kubernetes</h3>
+<p>If you know our compose file, you already know most of the shape. Here's the translation, line for line:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>docker-compose.yml</th><th>Kubernetes</th><th>What changes</th></tr></thead>
+<tbody>
+<tr><td>a service (<code>amigoscode-api:</code>)</td><td>Deployment (stateless) or StatefulSet (stateful) + Service</td><td>Running the containers and naming them are two separate objects.</td></tr>
+<tr><td><code>image: amigoscode/amigoscode-api</code></td><td><code>image: amigoscode/amigoscode-api:1.0.0</code> (<code>:local</code> in the overlay)</td><td>Always a pinned tag; the policy test rejects <code>latest</code> and missing tags.</td></tr>
+<tr><td><code>container_name: postgres</code></td><td>generated pod names; stable only in a StatefulSet (<code>postgres-0</code>)</td><td>Clients use the Service name, never a pod name.</td></tr>
+<tr><td><code>ports: "8088:8080"</code></td><td>Service (<code>port: 8080</code>) + HTTPRoute at the Gateway</td><td>No per-service host ports. Everything enters through one port, 8800. For debugging: <code>kubectl port-forward</code>.</td></tr>
+<tr><td><code>environment:</code></td><td><code>env</code> with values, <code>configMapKeyRef</code>, <code>secretKeyRef</code></td><td>Shared values live once, in the generated ConfigMap and Secret.</td></tr>
+<tr><td><code>depends_on: condition: service_healthy</code></td><td><em>nothing</em>: probes + apps that retry</td><td>Kubernetes has no start order. Pods start in any order; readiness keeps traffic away until each one is ready, and the apps retry (the api started without Kafka, as we saw).</td></tr>
+<tr><td><code>healthcheck:</code></td><td><code>startupProbe</code>, <code>readinessProbe</code>, <code>livenessProbe</code></td><td>Three questions instead of one, with different consequences.</td></tr>
+<tr><td><code>restart: unless-stopped</code></td><td>the pod's <code>restartPolicy: Always</code> (the default) + controllers</td><td>The kubelet restarts containers; controllers recreate whole pods, even on another node.</td></tr>
+<tr><td>named volume <code>db:/var/lib/postgresql</code></td><td><code>volumeClaimTemplates</code> → PVC → PV</td><td>Same mount path; the disk follows the pod.</td></tr>
+<tr><td>bind mount <code>./docker/postgres/init.sql</code></td><td>ConfigMap <code>postgres-init</code> mounted as a volume</td><td>Kustomize can only read files inside its folder, so the file is copied to <code>k8s/base/postgres/init.sql</code>.</td></tr>
+<tr><td><code>networks: backend</code></td><td>one flat pod network + DNS + NetworkPolicy</td><td>Everything can talk unless a policy says otherwise.</td></tr>
+<tr><td>(not possible)</td><td><code>replicas: 2</code>, HPA, PDB, rolling updates</td><td>The reasons we're here.</td></tr>
+<tr><td><code>docker compose up -d</code> / <code>logs</code> / <code>down</code></td><td><code>kubectl apply -k</code> / <code>kubectl logs</code> / <code>kubectl delete -k</code></td><td>Chapter 27.</td></tr>
+</tbody></table></div>
+<div class="callout senior"><p class="t">Senior's note: "no depends_on" is a feature</p><p>Beginners always ask how to make the api wait for Postgres in Kubernetes. You can (an init container that loops until the port answers), but think about why you'd stop there: in production, Postgres will also go away <em>after</em> the api has started, during a failover or a network blip. An app that only works if its dependencies were up first is fragile everywhere. An app that retries and reports "not ready" until its dependencies are back works in any order, on any platform. Our api already does this (Hikari reconnects, the outbox waits for Kafka), and readiness tells the cluster the truth. That's the design to aim for.</p></div>
+
+<h2 id="kustomize">Kustomize: one base, small differences</h2>
+<p>You'll want the same app on a laptop cluster, in CI and in production, with small differences: image tags, replica counts, which optional pieces are on. Copying the YAML per environment drifts within a week. <strong>Kustomize</strong> (built into <code>kubectl</code> as <code>kubectl kustomize</code> and <code>kubectl apply -k</code>) solves it with plain YAML in three layers:</p>
+<figure class="code"><figcaption>k8s/ (layout, from k8s/README.md, trimmed)</figcaption>
+<pre><code class="language-text">k8s/
+├── kind-config.yaml        1 control-plane + 2 workers, localhost:8800 -&gt; the Gateway
+├── base/                   what every cluster gets
+├── components/             opt-in pieces (Kustomize components)
+│   ├── angular/            Angular app at /angular/
+│   ├── autoscaling/        HPA for the api (CPU) + PodDisruptionBudget
+│   ├── assistant/          assistant-service (retrieval-only without an API key) + corpus image
+│   └── realtime/           event-gateway + event-analytics (gRPC 50051 internal only)
+├── overlays/
+│   ├── local/              base + angular + autoscaling  (default)
+│   └── local-full/         base + all four components     (needs ~1.5-2 GB more memory)
+├── platform/               GatewayClass + EnvoyProxy settings for kind (cluster-level)
+├── scripts/                up.sh, down.sh, smoke.sh, load.sh, build-images.sh
+└── tests/                  policy test (probes, limits, pinned images, non-root) + validate.sh</code></pre></figure>
+<ul>
+  <li>The <strong>base</strong> is the app on <em>any</em> cluster: namespace, Postgres, Kafka, api, notification, React, the Gateway and routes.</li>
+  <li>A <strong>component</strong> (<code>kind: Component</code>) is an optional slice you can mix into any overlay: Angular, autoscaling, the assistant, the Rust pipeline.</li>
+  <li>An <strong>overlay</strong> is one environment: "base, plus these components, with these tweaks". You apply overlays, never the base directly.</li>
+</ul>
+<p>Analogy: a <strong>pizza</strong>. The base is the dough, sauce and cheese. Components are toppings you can add to any pizza. An overlay is one order: "a margherita with mushrooms, extra large".</p>
+<figure class="code"><figcaption>k8s/base/kustomization.yaml (trimmed: the long warning banner above the secretGenerator is shortened)</figcaption>
+<pre><code class="language-yaml">apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: amigoscode
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: amigoscode
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - postgres/statefulset.yaml
+  - postgres/service.yaml
+  - postgres/networkpolicy.yaml
+  - kafka/statefulset.yaml
+  - kafka/service.yaml
+  - api/deployment.yaml
+  - api/service.yaml
+  - notification/deployment.yaml
+  - notification/service.yaml
+  - react/deployment.yaml
+  - react/service.yaml
+  - gateway/gateway.yaml
+  - gateway/httproutes.yaml
+
+# Non-secret settings shared by the services (the same values docker-compose.yml uses).
+configMapGenerator:
+  - name: amigoscode-config
+    literals:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - SPRING_DATASOURCE_USERNAME=amigoscode
+      - DEPLOYMENT_ENVIRONMENT=kubernetes
+      - OBSERVABILITY_ENABLED=false
+  # same file as docker/postgres/init.sql (Kustomize can't read files outside this folder)
+  - name: postgres-init
+    files:
+      - postgres/init.sql
+
+# !!!  DEV-ONLY VALUES. NOT SECRET. DO NOT REUSE OUTSIDE A LAPTOP CLUSTER.  !!!
+# ... (the banner explains: exactly the defaults docker-compose.yml already commits)
+secretGenerator:
+  - name: amigoscode-secrets
+    literals:
+      - POSTGRES_PASSWORD=password
+      - SPRING_DATASOURCE_PASSWORD=password
+      - JWT_SECRET=foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789</code></pre></figure>
+<p><code>namespace:</code> stamps <code>amigoscode</code> on every object <em>of this kustomization</em>, so the individual files don't repeat it. That "of this kustomization" bit us: the components are added by the overlay, not the base, so the overlay needs its own <code>namespace:</code> line (you'll see it below). Without it, Angular, the HPA and the PDB quietly landed in <code>default</code>; every offline check passed, and only the real cluster showed it (<a href="27-kubernetes-operate.html#namespace-bug">Chapter 27</a>, which also added a regression test). The <strong>generators</strong> build the ConfigMaps and the Secret, and that's where Kustomize's cleverest trick lives:</p>
+<figure class="code"><figcaption>k8s/overlays/local/kustomization.yaml (the whole file)</figcaption>
+<pre><code class="language-yaml"># Local kind cluster: base + the light components.
+#   kubectl apply -k k8s/overlays/local
+# Want the AI assistant and the Rust pipeline too? Use overlays/local-full
+# (needs ~1.5-2 GB more memory in Docker).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Needed HERE too: base's `namespace:` only applies to base's own resources. Without it
+# everything the components add (Angular, HPA, PDB, ...) lands in "default".
+namespace: amigoscode
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/angular
+  - ../../components/autoscaling
+
+# scripts/up.sh builds and `kind load`s every image with the tag "local"
+images:
+  - name: amigoscode/amigoscode-api
+    newTag: local
+  - name: amigoscode/notification-service
+    newTag: local
+  - name: amigoscode/amigoscode-react
+    newTag: local
+  - name: amigoscode/amigoscode-angular
+    newTag: local</code></pre></figure>
+
+<h3 id="hash">Generators and the hash suffix</h3>
+<p>Render the overlay and look at the names:</p>
+<figure class="code"><figcaption>Real run: kubectl kustomize k8s/overlays/local (kubectl v1.37.0, Kustomize v5.8.1), counted by kind</figcaption>
+<pre><code class="language-text">$ kubectl kustomize k8s/overlays/local | grep '^kind:' | sort | uniq -c
+   2 kind: ConfigMap
+   4 kind: Deployment
+   1 kind: Gateway
+   1 kind: HorizontalPodAutoscaler
+   4 kind: HTTPRoute
+   1 kind: Namespace
+   1 kind: NetworkPolicy
+   1 kind: PodDisruptionBudget
+   1 kind: Secret
+   6 kind: Service
+   2 kind: StatefulSet
+
+$ kubectl kustomize k8s/overlays/local | grep -E 'name: (amigoscode-config|amigoscode-secrets|postgres-init)-' | sort -u
+  name: amigoscode-config-9c6ff624bb
+  name: amigoscode-secrets-k2fb7c6dgd
+  name: postgres-init-kdffm7f7k5</code></pre></figure>
+<p>24 objects, and the generated names carry a <strong>hash of their content</strong>. Kustomize also rewrites every reference: the api Deployment's <code>configMapKeyRef: name: amigoscode-config</code> becomes <code>amigoscode-config-9c6ff624bb</code> in the output. Now watch what happens when a value changes. I flipped <code>OBSERVABILITY_ENABLED=false</code> to <code>true</code> in a scratch copy of the folder and rendered again:</p>
+<figure class="code"><figcaption>Real run: the same overlay with one ConfigMap literal changed (scratch copy, not the repo)</figcaption>
+<pre><code class="language-text">              name: amigoscode-config-b624cb8m8g
+  name: amigoscode-config-b624cb8m8g</code></pre></figure>
+<p>A new name. That means the <em>pod template</em> of every Deployment that references it has changed, and a changed pod template is exactly what triggers a rolling update. Without the hash, you'd change a ConfigMap, apply, and nothing would happen: running pods read their env vars once at start and never notice. With it, <strong>config changes roll out like code changes</strong>, and roll back like them too. (The old ConfigMap is left behind; <code>kubectl apply --prune</code> or a GitOps tool cleans those up.)</p>
+<div class="callout senior"><p class="t">Senior's note: why Kustomize and not Helm</p><p><strong>Helm</strong> is the other big option: a package manager whose charts are YAML <em>templates</em> (Go templating) plus a <code>values.yaml</code>, installed as versioned "releases" you can upgrade and roll back. It's brilliant for <em>distributing</em> software to strangers: Envoy Gateway itself ships an OCI Helm chart, and most third-party software you install will come as one. For your own app, I prefer Kustomize: the files are valid Kubernetes YAML you can read and validate as they are, there's no template language to debug (<code>{{ if .Values.x }}</code> with indentation bugs is a rite of passage), and it's already inside <code>kubectl</code>. Helm isn't installed on the course machine and nothing here needs it. Plenty of teams combine them: Helm for third-party things, Kustomize for their own. Pick one per thing, not both on the same thing.</p></div>
+<div class="callout vim"><p class="t">In nvim</p><ul>
+  <li><kbd>Space</kbd><kbd>f</kbd><kbd>f</kbd>, type <code>k8s/base/api/dep</code>, Enter, to open the api Deployment without leaving the keyboard</li>
+  <li><kbd>z</kbd><kbd>a</kbd> folds and unfolds a block (fold on <code>env:</code> to see the shape of the container); <kbd>z</kbd><kbd>M</kbd> closes all folds, <kbd>z</kbd><kbd>R</kbd> opens them all</li>
+  <li><kbd>*</kbd> on <code>amigoscode-config</code> jumps to the next use of the name in the file; <kbd>Space</kbd><kbd>s</kbd><kbd>g</kbd> greps the whole repo for it</li>
+  <li>YAML is indentation: select lines with <kbd>V</kbd>, then <kbd>&gt;</kbd> or <kbd>&lt;</kbd> to shift them one level, and <kbd>.</kbd> to repeat</li>
+  <li>With LazyVim's <code>lang.yaml</code> extra, yaml-language-server underlines syntax errors as you type; <kbd>]</kbd><kbd>d</kbd> jumps to the next diagnostic</li>
+</ul></div>
+
+<h2 id="manifests">A walk through the real manifests</h2>
+<p>You know the objects. Now read ours the way a reviewer would. Every excerpt below matches the file in the repo; where I trimmed, the caption says so.</p>
+<ol class="steps">
+<li><h4 id="m-api">The api Deployment</h4>
+<figure class="code"><figcaption>k8s/base/api/deployment.yaml (trimmed: most env vars, and some comments, are left out)</figcaption>
+<pre><code class="language-yaml"># amigoscode-api (backend/): stateless, so a Deployment with 2 replicas.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amigoscode-api
+  labels:
+    app.kubernetes.io/name: amigoscode-api
+    app.kubernetes.io/component: api
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: amigoscode-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # start one new pod at a time ...
+      maxUnavailable: 0  # ... and never drop below the desired count while doing it
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: amigoscode-api
+        app.kubernetes.io/component: api
+        amigoscode.dev/db-client: "true"   # allowed through the Postgres NetworkPolicy
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      # spread the replicas over the nodes (best effort, never blocks scheduling)
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: amigoscode-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: amigoscode/amigoscode-api:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/customer
+            # ... SPRING_DATASOURCE_USERNAME/PASSWORD, JWT_SECRET, KAFKA_BOOTSTRAP_SERVERS,
+            # ... DEPLOYMENT_ENVIRONMENT, OBSERVABILITY_ENABLED from the ConfigMap and Secret
+            - name: MANAGEMENT_ENDPOINT_HEALTH_GROUP_READINESS_INCLUDE
+              value: readinessState,db
+            - name: JAVA_TOOL_OPTIONS
+              value: &gt;-
+                -XX:MaxRAMPercentage=60 -XX:+UseSerialGC -Xss512k
+                -XX:ReservedCodeCacheSize=64m -XX:+ExitOnOutOfMemoryError
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:          # slow JVM start: up to 5 minutes before liveness takes over
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:        # "send me traffic?" -&gt; failing removes the pod from the Service
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:         # "am I stuck?" -&gt; failing restarts the container
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # give the gateway a moment to stop routing to us before Spring starts its
+            # graceful shutdown (native sleep action: no shell needed in the image)
+            preStop:
+              sleep:
+                seconds: 5
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi</code></pre></figure>
+<p>Most of this you've met. The parts that deserve a second look:</p>
+<ul>
+  <li><strong>The strategy.</strong> <code>maxSurge: 1, maxUnavailable: 0</code> means: during a rollout, first start one extra pod with the new version, wait until it's Ready, then stop an old one, and repeat. Capacity never drops below 2. The price is needing room for a third pod for a moment. If the new version never becomes Ready (a bad image, a crash at start), the rollout just stalls with the two old pods still serving. That's our ECS circuit breaker from Chapter 12, in a different shape.</li>
+  <li><strong><code>topologySpreadConstraints</code></strong>: try to put the replicas on different nodes, so one node dying doesn't take both. <code>ScheduleAnyway</code> makes it a preference, not a requirement: on a one-node cluster the pods still start.</li>
+  <li><strong>The shutdown sequence.</strong> When a pod is deleted, two things happen in parallel: it's removed from the endpoints, and the kubelet starts stopping it. If the app stops instantly, requests already on their way to it fail. The <code>preStop</code> sleep of 5 seconds gives the gateway time to stop routing to the pod; then the container gets SIGTERM and Spring's graceful shutdown finishes in-flight requests; <code>terminationGracePeriodSeconds: 30</code> is the hard deadline before SIGKILL. The native <code>sleep</code> action means no <code>sleep</code> binary is needed in the image.</li>
+  <li><strong><code>enableServiceLinks: false</code></strong>: by default Kubernetes injects <code>&lt;SERVICE&gt;_SERVICE_HOST</code> and <code>&lt;SERVICE&gt;_PORT</code> env vars for every Service in the namespace into every pod, a leftover from Docker links. We use DNS, so we turn that off everywhere. For Kafka it's more than tidiness, as you'll see in a moment.</li>
+  <li><strong><code>imagePullPolicy: IfNotPresent</code></strong>: on kind the images are copied into the nodes with <code>kind load</code>; there's no registry to pull from. <code>Always</code> would fail.</li>
+</ul>
+</li>
+
+<li><h4 id="m-postgres">Postgres: a StatefulSet that runs as non-root</h4>
+<figure class="code"><figcaption>k8s/base/postgres/statefulset.yaml (trimmed: the header comment, labels, env and resources)</figcaption>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        # the official image's "postgres" user; the entrypoint skips its chown/gosu dance when not root
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:1.0.0-pg19
+          # ...
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # pg_isready only asks "do you accept connections?": cheap and needs no password
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "amigoscode", "-d", "notification"]
+            periodSeconds: 2
+            failureThreshold: 60
+          # ... readinessProbe (same command), livenessProbe (without -d)
+          volumeMounts:
+            # Postgres 18+ images keep data in /var/lib/postgresql/&lt;major&gt;/docker -&gt; mount the parent dir
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            # read-only root filesystem: give Postgres the two places it writes besides its data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  # volumeClaimTemplates: data, ReadWriteOnce, 1Gi (shown earlier)</code></pre></figure>
+<p><code>serviceName: postgres</code> ties the StatefulSet to the headless Service, which gives the pod its stable DNS name. <code>fsGroup: 999</code> makes the kubelet give the mounted volume to group 999, so the non-root Postgres can write to it. The probe checks the <code>notification</code> database on purpose: <code>init.sql</code> creates it, so "ready" means "initialization has finished", not just "a server answers".</p>
+<p>Would Postgres really start as uid 999 on a read-only root filesystem? The course checked with plain Docker using the same settings (no cluster):</p>
+<figure class="code"><figcaption>Real run: docker with the StatefulSet's security settings (trimmed)</figcaption>
+<pre><code class="language-text">$ docker run -d --user 999:999 --read-only --tmpfs /var/run/postgresql --tmpfs /tmp --cap-drop ALL \
+    --security-opt no-new-privileges -e POSTGRES_USER=amigoscode -e POSTGRES_PASSWORD=password \
+    -v &lt;vol&gt;:/var/lib/postgresql -v k8s/base/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro \
+    pgvector/pgvector:1.0.0-pg19
+127.0.0.1:5432 - no response          &lt;- pg_isready during initdb (temp server listens on the socket only)
+127.0.0.1:5432 - accepting connections
+ assistant    | amigoscode | UTF8 ...
+ customer     | amigoscode | UTF8 ...
+ notification | amigoscode | UTF8 ...
+uid=999(postgres) gid=999(postgres) groups=999(postgres)
+chmod: changing permissions of '/run/postgresql': Operation not permitted     &lt;- harmless warning when not root
+LOG:  database system is ready to accept connections
+memory: 64 MiB</code></pre></figure>
+<p>Three databases, running as <code>postgres</code>, 64 MiB of memory. The NetworkPolicy next to it (shown earlier) then makes sure only the Spring services can connect.</p>
+</li>
+
+<li><h4 id="m-kafka">Kafka: a StatefulSet, and the env-var gotcha</h4>
+<figure class="code"><figcaption>k8s/base/kafka/statefulset.yaml (excerpt: pod spec start and some env vars)</figcaption>
+<pre><code class="language-yaml">    spec:
+      # IMPORTANT for apache/kafka: the image turns EVERY KAFKA_* env var into a broker
+      # setting. With service links on, Kubernetes injects KAFKA_PORT=tcp://10.96.x.x:9092,
+      # KAFKA_SERVICE_HOST=... (from the Service named "kafka"), and they end up in
+      # server.properties as port=tcp://..., service.host=... Kafka 4.4 ignores those
+      # unknown keys, older brokers choked on "port"; either way: keep the env clean.
+      enableServiceLinks: false
+      # ...
+          env:
+            - name: KAFKA_NODE_ID
+              value: "1"
+            - name: KAFKA_PROCESS_ROLES
+              value: broker,controller
+            # the controller only talks to itself: localhost avoids waiting for DNS
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: 1@localhost:9093
+            # ...
+            # what clients are told to connect to after bootstrapping via "kafka:9092"
+            - name: KAFKA_ADVERTISED_LISTENERS
+              value: PLAINTEXT://kafka-0.kafka.amigoscode.svc.cluster.local:9092
+            # ...
+            - name: KAFKA_NUM_PARTITIONS
+              value: "3"
+            # write the log segments to the PersistentVolume. Without this the broker uses
+            # log.dir=/tmp/kafka-logs inside the container and the volume stays empty.
+            - name: KAFKA_LOG_DIRS
+              value: /var/lib/kafka/data</code></pre></figure>
+<p>Kafka is a lovely example of an app that fights its platform a little. Three things to see:</p>
+<ul>
+  <li><strong>Advertised listeners.</strong> A Kafka client connects to a bootstrap address (<code>kafka:9092</code>), asks "who are the brokers?", and is told the <em>advertised</em> address. That address has to be resolvable and stable from every pod, which is why Kafka is a StatefulSet behind a headless Service: <code>kafka-0.kafka.amigoscode.svc.cluster.local</code> always means this broker.</li>
+  <li><strong>Service links.</strong> The apache/kafka image turns every <code>KAFKA_*</code> env var into a broker setting. Kubernetes' service links inject <code>KAFKA_PORT</code>, <code>KAFKA_SERVICE_HOST</code> and friends for a Service named <code>kafka</code>. The course simulated that with plain Docker, and here's what landed in the broker's config:</li>
+</ul>
+<figure class="code"><figcaption>Real run: apache/kafka:4.4.0 with the env vars Kubernetes would inject (plain docker, uid 1000)</figcaption>
+<pre><code class="language-text">$ grep -hE '^(port|service\.)' /opt/kafka/config/server.properties
+service.port.kafka=9092
+service.host=10.96.12.34
+service.port=9092
+port.9092.tcp.proto=tcp
+port.9092.tcp.addr=10.96.12.34
+port.9092.tcp=tcp://10.96.12.34:9092
+port.9092.tcp.port=9092
+port=tcp://10.96.12.34:9092</code></pre></figure>
+<p>Kafka 4.4 ignores those unknown keys and starts (older brokers, where <code>port</code> was a real setting, crashed on it). We turn service links off anyway, and the comment in the file says honestly why.</p>
+<ul>
+  <li><strong>The data directory.</strong> Without <code>KAFKA_LOG_DIRS</code> the broker writes to its default, <code>log.dir = [/tmp/kafka-logs]</code>, inside the container, and the PVC stays empty. Losing every topic on a pod restart would be a nasty surprise. While checking this, the course found the same bug in <code>docker-compose.yml</code>: it mounts the <code>kafka</code> volume at <code>/var/lib/kafka/data</code> but never sets <code>KAFKA_LOG_DIRS</code>, so in Compose the topics lived in the container layer and recreating the container lost them. That's now fixed with the same one line (a throwaway test showed a topic surviving a recreated container), and the compose listing in <a href="17-kafka-outbox.html">Chapter 17</a> shows it.</li>
+</ul>
+</li>
+
+<li><h4 id="m-gateway">The Gateway, the routes and the kind plumbing</h4>
+<figure class="code"><figcaption>k8s/base/gateway/gateway.yaml (trimmed: the header comment) and the first route of httproutes.yaml</figcaption>
+<pre><code class="language-yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: amigoscode
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: amigoscode-api
+spec:
+  parentRefs:
+    - name: amigoscode
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/customers
+        - path:
+            type: PathPrefix
+            value: /api/v1/auth
+      backendRefs:
+        - name: amigoscode-api
+          port: 8080</code></pre></figure>
+<p><code>gatewayClassName: eg</code> is the only line that knows about Envoy. Swap it for another implementation's class (NGINX Gateway Fabric, Traefik, Istio, Cilium, a cloud controller) and the routes stay the same. <code>parentRefs</code> attaches each route to our Gateway; <code>allowedRoutes: from: Same</code> means only routes in our namespace may attach. The realtime routes add <code>timeouts: request: 0s</code> because WebSocket and SSE connections stay open; the assistant's route allows 300 s for streamed answers.</p>
+<p>The cluster-level half lives in <code>k8s/platform/envoy-gateway-kind.yaml</code>, applied by <code>up.sh</code> after Envoy Gateway itself. It's not in the Kustomize tree, because a GatewayClass is cluster-scoped and belongs to whoever runs the cluster (and Kustomize's <code>namespace:</code> would stamp a namespace onto it):</p>
+<figure class="code"><figcaption>k8s/platform/envoy-gateway-kind.yaml (trimmed: the comments, and the Envoy pod's resources)</figcaption>
+<pre><code class="language-yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: kind-nodeport
+    namespace: envoy-gateway-system
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: kind-nodeport
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        externalTrafficPolicy: Cluster
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - port: 80
+                  nodePort: 30080
+      envoyDeployment:
+        replicas: 1</code></pre></figure>
+<p>For every Gateway, Envoy Gateway creates an Envoy Deployment and a Service. On a cloud it would be a LoadBalancer; on kind there's no cloud, so this says "NodePort, fixed at 30080". <code>externalTrafficPolicy: Cluster</code> matters: kind's port mapping lands on the control-plane node, but the Envoy pod may run on a worker, and with <code>Local</code> that traffic would be dropped. (That setting was first reasoned from how the pieces work. <a href="27-kubernetes-operate.html#smoke">Chapter 27's smoke test</a> proved it: the Envoy pod ran on <code>fsp-worker2</code> and traffic still arrived.) And the last link in the chain is the cluster config:</p>
+<figure class="code"><figcaption>k8s/kind-config.yaml (trimmed: the header comment; the digest is shortened here only)</figcaption>
+<pre><code class="language-yaml">kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    # pinned node image = Kubernetes v1.37.0 (the default of kind v0.33)
+    image: kindest/node:v1.37.0@sha256:a1ed56cf...580ae5
+    # localhost:8800 on the laptop -&gt; NodePort 30080 -&gt; the Envoy Gateway proxy.
+    # 8800 instead of 80: no root needed and 80 is often taken.
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 8800
+        listenAddress: "127.0.0.1"
+        protocol: TCP
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cf...580ae5
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cf...580ae5</code></pre></figure>
+<p>Three nodes, so spreading, draining and rescheduling are real. <code>listenAddress: "127.0.0.1"</code> keeps the port off your Wi-Fi network. The full image digest in the file pins the exact Kubernetes build, the same "tags lie, digests don't" lesson from Chapter 12.</p>
+<div class="callout senior"><p class="t">Senior's note: why Angular lives at /angular/ and not on its own hostname</p><p>The first idea was <code>angular.localhost</code>. With Envoy, a route with a hostname gets its own virtual host, so <code>angular.localhost/api/v1/...</code> would not have matched our hostname-less API routes, and the Angular app's API calls would have gone nowhere. A path prefix keeps one host and one set of API routes, at the cost of building Angular with <code>--base-href /angular/</code>. Small design choices at the edge ripple into build flags; that's normal, and it's why the edge deserves a design, not just a config.</p></div>
+</li>
+
+<li><h4 id="m-images">The images</h4>
+<p>Kubernetes runs images; it doesn't build them. <code>k8s/scripts/build-images.sh</code> builds four for the <code>local</code> overlay, tagged <code>local</code>, straight into the Docker daemon; <code>up.sh</code> then copies them into every node with <code>kind load docker-image</code>, so no registry is needed.</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Image</th><th>How</th><th>Build time (warm caches)</th><th>Size</th></tr></thead>
+<tbody>
+<tr><td><code>amigoscode/amigoscode-api:local</code></td><td>Jib, <code>compile jib:dockerBuild -Djib.from.platforms=linux/arm64</code></td><td>21 s</td><td>577 MB</td></tr>
+<tr><td><code>amigoscode/notification-service:local</code></td><td>Jib</td><td>10 s</td><td>529 MB</td></tr>
+<tr><td><code>amigoscode/amigoscode-react:local</code></td><td><code>frontend/react/Dockerfile.nginx</code></td><td>23 s</td><td>62 MB</td></tr>
+<tr><td><code>amigoscode/amigoscode-angular:local</code></td><td><code>frontend/angular/Dockerfile</code></td><td>18 s</td><td>63 MB</td></tr>
+</tbody></table></div>
+<p>Those are real numbers from the course machine (Apple Silicon), with Maven dependencies and base images already cached, so a first build is slower. <code>kind load</code> couldn't run on that first attempt, because the cluster had to be deleted; on the live run in <a href="27-kubernetes-operate.html#up">Chapter 27</a> it took 25 s for the api image and 3 s for each nginx image. The other four images (assistant, its corpus, and the two Rust services) are only built with <code>COMPONENTS=full</code>; Chapter 27 <a href="27-kubernetes-operate.html#local-full">builds and runs them</a> too.</p>
+<p>Three things worth knowing about these images:</p>
+<ul>
+  <li><strong>The JVM images are big</strong> (~550 MB) because the poms use <code>eclipse-temurin:25</code>, a full JDK. <code>eclipse-temurin:25-jre</code> would roughly halve that; it's a pom change the repo hasn't made (see the base-image table in Chapter 12).</li>
+  <li><strong>One platform per tag in Docker.</strong> The poms build arm64 and amd64 for Docker Hub, but a Docker daemon stores one platform per tag, so the script builds only the local one with <code>-Djib.from.platforms=linux/$arch</code>, and <code>-Djib.to.tags=local</code> replaces the pom's extra <code>latest</code> tag.</li>
+  <li><strong>A new React image for Kubernetes.</strong> The React Dockerfile used by Compose runs the Vite <em>dev server</em> as root. For Kubernetes there's a new <code>Dockerfile.nginx</code>: build the static bundle, serve it with unprivileged nginx on port 8080 as uid 101. That works with a read-only root filesystem and needs a few MB of memory instead of a dev server's hundreds. The Angular Dockerfile does the same, with <code>--base-href /angular/</code>.</li>
+</ul>
+<figure class="code"><figcaption>frontend/react/Dockerfile.nginx (trimmed: the header comment)</figcaption>
+<pre><code class="language-dockerfile">FROM node:24.24.0-alpine AS build
+ARG api_base_url=
+ARG notification_api_base_url=
+ARG assistant_api_base_url=
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --silent
+COPY . .
+RUN printf "VITE_API_BASE_URL=%s\nVITE_NOTIFICATION_API_BASE_URL=%s\nVITE_ASSISTANT_API_BASE_URL=%s\n" \
+      "${api_base_url}" "${notification_api_base_url}" "${assistant_api_base_url}" &gt; .env \
+    &amp;&amp; npm run build
+
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine
+COPY &lt;&lt;'EOF' /etc/nginx/conf.d/default.conf
+server {
+    listen 8080;
+    root /usr/share/nginx/html;
+    # client-side routing: unknown paths get index.html
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+    # hashed assets never change -&gt; cache them for a year
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+}
+EOF
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 8080</code></pre></figure>
+<p>The base URLs are <strong>empty on purpose</strong>: the browser then calls <code>/api/v1/...</code> on the same host that served the page, which is the Gateway, and the Gateway routes each path. Same origin means no CORS configuration at all. The course checked the built bundles: neither contains a <code>localhost:80xx</code> URL. Both nginx images keep their temp files in <code>/tmp</code>, which is why their pods mount an <code>emptyDir</code> there.</p>
+</li>
+</ol>
+
+<div class="exercise"><p class="t">Exercise: spot what's wrong</p>
+<p>A teammate wrote this for a new "audit" service and says "it applies fine but nothing works". Find at least five problems, and for each one say which safety net would catch it: our policy test, kubeconform, the API server, or only a running cluster.</p>
+<pre><code class="language-yaml">apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: audit
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: audit-service
+    spec:
+      containers:
+        - name: audit
+          image: amigoscode/audit:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audit
+spec:
+  selector:
+    app.kubernetes.io/name: audit
+  ports:
+    - port: 8080
+      targetPort: web</code></pre>
+<details><summary>Hint</summary><p>Read the labels three times: the Deployment's selector, the pod template's labels, the Service's selector. Then the ports by name. Then compare the container with our policy's list: probes, resources, image, security context.</p></details>
+<details><summary>Solution</summary><ol>
+<li><strong>The selector doesn't match the template labels</strong> (<code>audit</code> vs <code>audit-service</code>). The <strong>API server</strong> rejects this Deployment (it validates that the selector matches the template's labels), so "it applies fine" can't be quite true. A server-side dry run would show it; kubeconform checks shape only and wouldn't; our policy test doesn't look at labels. (I didn't run this one; it's the documented validation rule.)</li>
+<li><strong><code>targetPort: web</code></strong> names a port that doesn't exist; the container's port is called <code>http</code>. Nothing rejects it: a Service may legitimately name a port that some pods don't have. Only a <strong>running cluster</strong> shows it, as connections that fail.</li>
+<li><strong><code>image: ...:latest</code></strong>: the <strong>policy test</strong> fails with <code>image 'amigoscode/audit:latest' is not pinned</code>.</li>
+<li><strong>No readiness or startup probe</strong>, and no <code>resources</code>: the <strong>policy test</strong> reports <code>missing readinessProbe</code>, <code>missing startupProbe</code> and the four <code>missing resources...</code> lines. Without a startup probe this JVM's liveness probe (default: 3 failures, 10 s apart) would restart it before it finishes starting on a slow node.</li>
+<li><strong>Liveness on <code>/actuator/health</code></strong>, the aggregate, which includes the database: a DB outage would restart every pod. Use <code>/actuator/health/liveness</code>. No tool catches this; it's a <strong>review</strong> finding.</li>
+<li><strong>No security context</strong>: the <strong>policy test</strong> reports <code>allowPrivilegeEscalation must be false</code> and <code>runAsNonRoot is not set</code>, and in our namespace <strong>Pod Security admission</strong> would reject the pods (with a warning at apply time, thanks to <code>warn: restricted</code>).</li>
+</ol><p>Look at how the nets overlap and where they don't: the cheapest tools (policy test, kubeconform) catch a lot in milliseconds, the API server catches structural rules, and two of these bugs only show up at runtime or in review. That's the next section.</p>
+<p>I ran the two offline tools on this YAML. <code>policy_check.py</code> reported <code>FAIL ... 9 violation(s) in 1 workload(s)</code>, exactly the lines named in points 3, 4 and 6. kubeconform in strict mode said <code>Valid</code> for both objects, which proves the point: the selector mismatch and the wrong <code>targetPort</code> are perfectly well-formed YAML.</p>
+</details></div>
+
+<div class="exercise"><p class="t">Exercise: send 10% of api traffic to a canary</p>
+<p>You've deployed a second api Deployment with a Service called <code>amigoscode-api-canary</code> (port 8080). Change the routing so about 10% of requests to <code>/api/v1/customers</code> and <code>/api/v1/auth</code> go to the canary and the rest to the normal api.</p>
+<details><summary>Hint</summary><p><code>backendRefs</code> is a list, and each entry can have a <code>weight</code>. Think about whether to add a <em>second</em> HTTPRoute or change the existing one: what would the Gateway do with two routes that match exactly the same paths?</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml"># k8s/base/gateway/httproutes.yaml: change the existing amigoscode-api route (exercise, not in the repo)
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: amigoscode-api
+spec:
+  parentRefs:
+    - name: amigoscode
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/v1/customers
+        - path:
+            type: PathPrefix
+            value: /api/v1/auth
+      backendRefs:
+        - name: amigoscode-api
+          port: 8080
+          weight: 90
+        - name: amigoscode-api-canary
+          port: 8080
+          weight: 10</code></pre>
+<p>Change the existing route rather than adding a second one. Two routes with identical matches don't split traffic; Gateway API has precedence rules for that case (roughly: the oldest route wins), and the other one is silently ignored for those paths. Weights are relative (90:10 is the same as 9:1) and apply per request, so one user may bounce between versions; sticky canaries need header or cookie matches instead. I validated the route shape with kubeconform against the Gateway API schema (<code>Valid</code>); the actual split needs a cluster and many requests to observe.</p>
+</details></div>
+
+<h2 id="testing">Testing the manifests, before any cluster</h2>
+<p>The testing thread of this course doesn't stop at YAML. In <a href="08-terraform-foundations.html">Chapter 8</a> we tested Terraform in layers: <code>fmt</code> and <code>validate</code> for syntax, <code>terraform test</code> with a mocked provider for our own logic, then a real apply against LocalStack. Kubernetes manifests get the same treatment, and each layer catches a different kind of mistake for a different price:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Layer</th><th>Tool</th><th>Catches</th><th>Misses</th><th>Cost</th></tr></thead>
+<tbody>
+<tr><td>1. Render</td><td><code>kubectl kustomize</code></td><td>Broken kustomizations: missing files, bad paths, YAML syntax.</td><td>Everything about meaning.</td><td>~0.1 s, no network</td></tr>
+<tr><td>2. Policy (our rules)</td><td><code>k8s/tests/policy_check.py</code> + <code>test_policy.py</code></td><td>Our house rules: probes, requests and limits, pinned images, no privilege, non-root.</td><td>Typos in field names, schema errors.</td><td>~0.5 s, no network</td></tr>
+<tr><td>3. Schema</td><td>kubeconform, strict</td><td>Unknown or misspelled fields, wrong types, against the exact Kubernetes 1.37 schema and the Gateway API CRDs.</td><td>Rules beyond the schema (does the selector match the template labels?), admission policies.</td><td>~1.5 s, downloads schemas once</td></tr>
+<tr><td>4. Server-side dry run</td><td><code>kubectl apply --dry-run=server</code></td><td>Everything the real API server checks: validation, defaults, admission (Pod Security). Nothing is stored.</td><td>Runtime: images, probes, networking, DNS.</td><td>needs an API server</td></tr>
+<tr><td>5. Smoke test</td><td><code>k8s/scripts/smoke.sh</code> on kind</td><td>The system actually works end to end.</td><td>Not much; but slow and heavy.</td><td>minutes, ~3.8 GB of memory (measured in <a href="27-kubernetes-operate.html#plan">Chapter 27</a>)</td></tr>
+</tbody></table></div>
+
+<h3 id="policy-test">Layer 2: a unit test for YAML</h3>
+<p>The policy checker is a small Python script that reads rendered manifests and yields one line per broken rule. The core of it:</p>
+<figure class="code"><figcaption>k8s/tests/policy_check.py (excerpt: the rules; argument parsing and file loading left out)</figcaption>
+<pre><code class="language-python">WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"}
+PROBES = ("readinessProbe", "livenessProbe", "startupProbe")
+RESOURCES = (("requests", "cpu"), ("requests", "memory"), ("limits", "cpu"), ("limits", "memory"))
+
+
+def image_is_pinned(image: str) -&gt; bool:
+    if "@sha256:" in image:
+        return True
+    # the tag is after the last ":" that comes after the last "/" (registry ports have ":" too)
+    last = image.rsplit("/", 1)[-1]
+    if ":" not in last:
+        return False
+    tag = last.rsplit(":", 1)[1]
+    return tag not in ("", "latest")
+
+
+def check_doc(doc: dict) -&gt; Iterator[str]:
+    kind = doc.get("kind")
+    if kind not in WORKLOAD_KINDS:
+        return
+    meta = doc.get("metadata") or {}
+    where = f"{kind}/{meta.get('name', '?')}"
+    spec = pod_spec(doc)
+    pod_sc = spec.get("securityContext") or {}
+    containers = [(c, False) for c in spec.get("containers") or []]
+    containers += [(c, True) for c in spec.get("initContainers") or []]
+    if not containers:
+        yield f"{where}: no containers"
+    for c, is_init in containers:
+        name = f"{where} container {c.get('name', '?')}"
+        image = c.get("image") or ""
+        if not image_is_pinned(image):
+            yield f"{name}: image '{image}' is not pinned (use a version tag or @sha256 digest, never latest)"
+        res = c.get("resources") or {}
+        for section, key in RESOURCES:
+            if not (res.get(section) or {}).get(key):
+                yield f"{name}: missing resources.{section}.{key}"
+        if not is_init:
+            for probe in PROBES:
+                if probe not in c:
+                    yield f"{name}: missing {probe}"
+        sc = c.get("securityContext") or {}
+        if sc.get("privileged"):
+            yield f"{name}: runs privileged"
+        if sc.get("allowPrivilegeEscalation") is not False:
+            yield f"{name}: allowPrivilegeEscalation must be false"
+        if not (sc.get("runAsNonRoot") or pod_sc.get("runAsNonRoot")):
+            yield f"{name}: runAsNonRoot is not set (pod or container)"
+        if sc.get("runAsUser") == 0 or (pod_sc.get("runAsUser") == 0 and "runAsUser" not in sc):
+            yield f"{name}: runs as uid 0"</code></pre></figure>
+<p>Why <code>registry ports have ":" too</code>? Because <code>localhost:5000/app</code> has a colon but no tag, and a naive "is there a colon?" check would call it pinned. That edge case has its own test. The test file has three groups:</p>
+<ul>
+  <li><strong><code>ImagePinning</code></strong>: pure unit tests of <code>image_is_pinned</code> with tricky inputs (a registry port, a digest, <code>:local</code>, the empty string).</li>
+  <li><strong><code>BrokenFixture</code></strong>: a deliberately broken Deployment (<code>k8s/tests/fixtures/broken-deployment.yaml</code>) must trigger every rule. This is the test that tests the tester: a policy check that never fails is worse than none, because it gives you confidence for free.</li>
+  <li><strong><code>RenderedOverlays</code></strong>: render <code>base</code>, <code>local</code> and <code>local-full</code> with <code>kubectl kustomize</code> and assert zero violations and a minimum number of workloads; plus a guard that every Secret value is one of the two dev defaults compose already commits, so nobody can sneak a real password into git through the generator. (Skipped automatically if <code>kubectl</code> isn't installed.)</li>
+</ul>
+<figure class="code"><figcaption>Real run: python3 -m unittest discover -s k8s/tests -v (Python 3.15.2, kubectl v1.37.0), when k8s/ was first built</figcaption>
+<pre><code class="language-text">test_every_rule_fires (test_policy.BrokenFixture.test_every_rule_fires) ... ok
+test_not_pinned (test_policy.ImagePinning.test_not_pinned) ... ok
+test_pinned (test_policy.ImagePinning.test_pinned) ... ok
+test_base (test_policy.RenderedOverlays.test_base) ... ok
+test_local (test_policy.RenderedOverlays.test_local) ... ok
+test_local_full (test_policy.RenderedOverlays.test_local_full) ... ok
+test_no_secret_beyond_compose_defaults (test_policy.RenderedOverlays.test_no_secret_beyond_compose_defaults) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.470s
+
+OK</code></pre></figure>
+<p>Seven tests, half a second, no cluster, no network. The suite has <strong>8 tests</strong> today: the live cluster run in Chapter 27 found a bug none of these could see (objects landing in the <code>default</code> namespace) and added <code>test_everything_lands_in_the_amigoscode_namespace</code>, which you'll meet in <a href="27-kubernetes-operate.html#namespace-bug">that chapter</a>. These 8 are new with Part F; the course's other totals (434 application tests and 19 Terraform runs) don't change. And here's the checker failing on purpose, on the broken fixture:</p>
+<figure class="code"><figcaption>Real run: python3 k8s/tests/policy_check.py k8s/tests/fixtures/broken-deployment.yaml</figcaption>
+<pre><code class="language-text">FAIL k8s/tests/fixtures/broken-deployment.yaml: 17 violation(s) in 1 workload(s)
+  - Deployment/broken container no-probes-latest-privileged: image 'nginx:latest' is not pinned (use a version tag or @sha256 digest, never latest)
+  - Deployment/broken container no-probes-latest-privileged: missing resources.requests.cpu
+  - Deployment/broken container no-probes-latest-privileged: missing resources.requests.memory
+  - Deployment/broken container no-probes-latest-privileged: missing resources.limits.cpu
+  - Deployment/broken container no-probes-latest-privileged: missing resources.limits.memory
+  - Deployment/broken container no-probes-latest-privileged: missing readinessProbe
+  - Deployment/broken container no-probes-latest-privileged: missing livenessProbe
+  - Deployment/broken container no-probes-latest-privileged: missing startupProbe
+  - Deployment/broken container no-probes-latest-privileged: runs privileged
+  - Deployment/broken container no-probes-latest-privileged: allowPrivilegeEscalation must be false
+  - Deployment/broken container no-probes-latest-privileged: runAsNonRoot is not set (pod or container)
+  - Deployment/broken container no-tag-no-limits: image 'nginx' is not pinned (use a version tag or @sha256 digest, never latest)
+  - Deployment/broken container no-tag-no-limits: missing resources.requests.memory
+  - Deployment/broken container no-tag-no-limits: missing resources.limits.cpu
+  - Deployment/broken container no-tag-no-limits: missing resources.limits.memory
+  - Deployment/broken container no-tag-no-limits: allowPrivilegeEscalation must be false
+  - Deployment/broken container no-tag-no-limits: runAsNonRoot is not set (pod or container)
+exit=1</code></pre></figure>
+<p>And on the <em>real</em> overlay, broken the way a junior might break it (readiness probe deleted, <code>:latest</code>, limits removed), from the notes of the run that built <code>k8s/</code>:</p>
+<figure class="code"><figcaption>Real run: kubectl kustomize k8s/overlays/local | &lt;break it&gt; | python3 k8s/tests/policy_check.py -</figcaption>
+<pre><code class="language-text">FAIL -: 4 violation(s) in 6 workload(s)
+  - Deployment/amigoscode-api container api: image 'amigoscode/amigoscode-api:latest' is not pinned (use a version tag or @sha256 digest, never latest)
+  - Deployment/amigoscode-api container api: missing resources.limits.cpu
+  - Deployment/amigoscode-api container api: missing resources.limits.memory
+  - Deployment/amigoscode-api container api: missing readinessProbe</code></pre></figure>
+<p>Exit code 1, one line per problem, with the object and container named. That's what you want from any check: a failure you can act on without opening a debugger.</p>
+
+<h3 id="tdd">TDD: add a policy rule test-first</h3>
+<p>Let's use the loop from <a href="03-testing-mindset.html#tdd">Chapter 3</a> on our own tooling. There's a gap in the policy: Pod Security "restricted" demands <code>capabilities.drop: ["ALL"]</code>, and every container of ours does it, but the policy test doesn't check it. Today only admission would catch a missing drop, which means a cluster, which means late. We want the cheap layer to catch it. I did this for real, <strong>in a scratch copy of <code>k8s/</code></strong>, so the repo's suite stays as it is; do it on a branch if you'd like to keep it. (The scratch copy was made before Chapter 27 added the namespace test, so the counts below are 7 + 1 = 8; in today's repo you'd see 9.)</p>
+<p><strong>RED.</strong> Write the test first. It describes one container that does everything right except the capabilities (it drops only <code>NET_RAW</code>) and expects one specific line:</p>
+<figure class="code"><figcaption>k8s/tests/test_policy.py (scratch copy: a new test class, above RenderedOverlays)</figcaption>
+<pre><code class="language-python">class Capabilities(unittest.TestCase):
+    def test_capabilities_must_drop_all(self):
+        doc = {"kind": "Deployment", "metadata": {"name": "caps"}, "spec": {"template": {"spec": {
+            "securityContext": {"runAsNonRoot": True},
+            "containers": [{"name": "app", "image": "app:1.0",
+                            "securityContext": {"allowPrivilegeEscalation": False,
+                                                "capabilities": {"drop": ["NET_RAW"]}}}]}}}}
+        violations = policy_check.check_docs([doc])
+        self.assertIn("Deployment/caps container app: capabilities.drop must include ALL", violations)</code></pre></figure>
+<figure class="code"><figcaption>Real run: the red step (trimmed: the seven passing tests and the traceback's code-pointer lines; path shortened, long line wrapped to fit)</figcaption>
+<pre><code class="language-text">test_capabilities_must_drop_all (test_policy.Capabilities.test_capabilities_must_drop_all) ... FAIL
+
+======================================================================
+FAIL: test_capabilities_must_drop_all (test_policy.Capabilities.test_capabilities_must_drop_all)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File ".../k8s-copy/tests/test_policy.py", line 53, in test_capabilities_must_drop_all
+    self.assertIn("Deployment/caps container app: capabilities.drop must include ALL", violations)
+AssertionError: 'Deployment/caps container app: capabilities.drop must include ALL' not found in
+['Deployment/caps container app: missing resources.requests.cpu', 'Deployment/caps container app: missing resources.requests.memory',
+'Deployment/caps container app: missing resources.limits.cpu', 'Deployment/caps container app: missing resources.limits.memory',
+'Deployment/caps container app: missing readinessProbe', 'Deployment/caps container app: missing livenessProbe',
+'Deployment/caps container app: missing startupProbe']
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.473s
+
+FAILED (failures=1)</code></pre></figure>
+<p>Read a red test before you rush on. It failed for the <em>right</em> reason: the code ran, and our line wasn't in the list. And the list itself is informative: the other rules fire (no resources, no probes) but nothing complains about capabilities. That's the gap, confirmed. (Using <code>assertIn</code> rather than "exactly these violations" keeps the test about one rule, so it won't break when someone adds an unrelated rule later.)</p>
+<p><strong>GREEN.</strong> The least code that passes, two lines next to the other security-context rules:</p>
+<figure class="code"><figcaption>k8s/tests/policy_check.py (scratch copy: the diff)</figcaption>
+<pre><code class="language-diff">         if sc.get("allowPrivilegeEscalation") is not False:
+             yield f"{name}: allowPrivilegeEscalation must be false"
++        if "ALL" not in ((sc.get("capabilities") or {}).get("drop") or []):
++            yield f"{name}: capabilities.drop must include ALL"
+         if not (sc.get("runAsNonRoot") or pod_sc.get("runAsNonRoot")):</code></pre></figure>
+<figure class="code"><figcaption>Real run: the green step (tail of the output)</figcaption>
+<pre><code class="language-text">test_no_secret_beyond_compose_defaults (test_policy.RenderedOverlays.test_no_secret_beyond_compose_defaults) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.482s
+
+OK</code></pre></figure>
+<p>Eight tests green, and that includes the three overlay tests, so the new rule didn't flag any of our real containers (the assistant's init container included). The broken fixture now reports 19 violations instead of 17: its two containers both gained <code>capabilities.drop must include ALL</code>. Finally, prove the rule bites on real YAML: render the overlay, delete the api container's <code>capabilities</code>, and check it:</p>
+<figure class="code"><figcaption>Real run: the scratch copy's checker against the local overlay with the api's capabilities removed</figcaption>
+<pre><code class="language-text">FAIL -: 1 violation(s) in 6 workload(s)
+  - Deployment/amigoscode-api container api: capabilities.drop must include ALL
+exit=1</code></pre></figure>
+<p><strong>REFACTOR.</strong> Nothing urgent here; the function still reads top to bottom. A natural next step would be to add the capabilities line to <code>BrokenFixture</code>'s expected list too, so the fixture keeps proving that every rule fires, and to update the docstring at the top of <code>policy_check.py</code>, which lists the rules for humans.</p>
+<div class="callout senior"><p class="t">Senior's note: why test YAML at all?</p><p>Because YAML is code that happens to have no compiler. A missing readiness probe doesn't fail any build; it fails a rollout at 5 pm, when a pod that isn't ready yet receives traffic. A policy test turns your team's hard-won lessons ("we always set limits, since the incident in March") into something a pull request can't forget. Bigger organisations use dedicated engines for this (Kyverno, OPA Gatekeeper, Conftest) and enforce the same rules at admission time in the cluster. Forty lines of Python is the same idea at our size, and the unit test around it is what makes it trustworthy.</p></div>
+
+<h3 id="kubeconform">Layer 3: kubeconform, the schema check</h3>
+<p>The policy test only looks for the fields it knows. It has no idea whether you spelled the rest correctly. <strong>kubeconform</strong> validates every object against the official JSON schema for a given Kubernetes version (and, with a second schema location, against the Gateway API and Envoy CRDs). <code>k8s/tests/validate.sh</code> runs all three offline layers in one go:</p>
+<figure class="code"><figcaption>Real run: KUBECONFORM=.../kubeconform k8s/tests/validate.sh (kubeconform v0.8.0; temp paths shortened)</figcaption>
+<pre><code class="language-text">==&gt; render
+    base -&gt; 19 objects
+    overlays/local -&gt; 24 objects
+    overlays/local-full -&gt; 35 objects
+==&gt; policy
+OK   .../base.yaml: 5 workload(s), no violations
+OK   .../overlays-local-full.yaml: 9 workload(s), no violations
+OK   .../overlays-local.yaml: 6 workload(s), no violations
+==&gt; kubeconform (Kubernetes 1.37.0, strict)
+Summary: 80 resources found in 4 files - Valid: 80, Invalid: 0, Errors: 0, Skipped: 0</code></pre></figure>
+<p>80 = 19 + 24 + 35 + the 2 objects in <code>k8s/platform/envoy-gateway-kind.yaml</code>. (<code>kind-config.yaml</code> isn't a Kubernetes object, so it's not in the list.) The whole script took 1.5 seconds. Now break something the policy test can't see. I changed <code>replicas: 2</code> to <code>replica: 2</code> in a copy of the api Deployment:</p>
+<figure class="code"><figcaption>Real run: one typo, two tools (paths shortened)</figcaption>
+<pre><code class="language-text">$ kubeconform -strict -summary -kubernetes-version 1.37.0 typo.yaml
+typo.yaml - Deployment amigoscode-api is invalid: problem validating schema. Check JSON formatting: jsonschema validation
+failed with 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/v1.37.0-standalone-strict/deployment-apps-v1.json#'
+- at '/spec': additional properties 'replica' not allowed
+Summary: 1 resource found in 1 file - Valid: 0, Invalid: 1, Errors: 0, Skipped: 0
+exit=1
+
+$ python3 k8s/tests/policy_check.py typo.yaml
+OK   typo.yaml: 1 workload(s), no violations
+exit=0</code></pre></figure>
+<p>This is why <code>-strict</code> matters: without it, kubeconform skips fields it doesn't know. A current <code>kubectl apply</code> would also refuse the typo, because kubectl asks the API server for strict field validation by default, but that only happens at deploy time, against a cluster. Turn validation off (<code>--validate=false</code>) or use a tool that sends YAML leniently, and the unknown field is dropped without a word: you'd get the <em>default</em> of 1 replica. And this is why we need both offline tools: each one is blind exactly where the other one looks.</p>
+
+<h3 id="dry-run">Layer 4: a server-side dry run, against a real API server without a cluster</h3>
+<p><code>kubectl apply --dry-run=server</code> sends your objects to a real API server, which runs every check it would normally run (validation, defaulting, admission including Pod Security) and then <em>doesn't store anything</em>. It normally needs a cluster. Since the course's kind cluster couldn't stay up, the run that built <code>k8s/</code> used the official <strong>envtest</strong> binaries from the Kubernetes project: a real <code>kube-apiserver</code> v1.37.0 and etcd 3.7.0 running natively on macOS, with no scheduler and no kubelets, so nothing ever runs. Envoy Gateway's CRDs were installed into it for real. The first attempt taught a lesson:</p>
+<figure class="code"><figcaption>Real run: server-side dry run against envtest's API server (repeated lines trimmed)</figcaption>
+<pre><code class="language-text">$ kubectl apply -k k8s/overlays/local --dry-run=server
+Error from server (NotFound): error when creating "k8s/overlays/local": namespaces "amigoscode" not found   (x18)</code></pre></figure>
+<p>A dry run doesn't create anything, <em>including the Namespace</em>, so every object that goes into it fails. Create the namespace first (<code>kubectl apply -f k8s/base/namespace.yaml</code>), then:</p>
+<figure class="code"><figcaption>Real run: the same dry run with the namespace in place (trimmed)</figcaption>
+<pre><code class="language-text">$ kubectl apply -k k8s/overlays/local --dry-run=server
+namespace/amigoscode configured (server dry run)
+configmap/amigoscode-config-9c6ff624bb created (server dry run)
+configmap/postgres-init-kdffm7f7k5 created (server dry run)
+secret/amigoscode-secrets-k2fb7c6dgd created (server dry run)
+service/amigoscode-api created (server dry run)
+...
+deployment.apps/amigoscode-api created (server dry run)
+...
+statefulset.apps/kafka created (server dry run)
+statefulset.apps/postgres created (server dry run)
+poddisruptionbudget.policy/amigoscode-api created (server dry run)
+horizontalpodautoscaler.autoscaling/amigoscode-api created (server dry run)
+gateway.gateway.networking.k8s.io/amigoscode created (server dry run)
+httproute.gateway.networking.k8s.io/amigoscode-api created (server dry run)
+...
+networkpolicy.networking.k8s.io/postgres-allow-app-pods-only created (server dry run)</code></pre></figure>
+<p>All 24 objects of <code>local</code> and all 35 of <code>local-full</code> were accepted. Because Pod Security judges Pods and a dry run of a Deployment never creates pods, every pod template was also turned into a bare Pod and dry-run on its own: all nine (api, react, notification, angular, assistant, event-analytics, event-gateway, kafka, postgres) came back <code>created (server dry run)</code>. The <code>psa-bad</code> rejection you saw in the Pod Security section came from the same API server. Two honest footnotes: envtest has no controller manager, so the <code>default</code> ServiceAccount had to be created by hand, and its API server runs without <code>--allow-privileged</code>, which a real kind cluster allows. Neither changes what was proven.</p>
+<div class="checkpoint"><p class="t">Checkpoint: the offline proof</p>
+<figure class="code"><figcaption>Terminal (repo root; needs kubectl, python3 with PyYAML, and kubeconform for the last line)</figcaption>
+<pre><code class="language-bash">kubectl kustomize k8s/overlays/local | grep -c '^kind:'
+python3 -m unittest discover -s k8s/tests
+k8s/tests/validate.sh</code></pre></figure>
+<p>Expect <code>24</code>, then <code>Ran 8 tests ... OK</code>, then the three <code>OK</code> policy lines and <code>Valid: 80, Invalid: 0</code>, as in the runs above. If <code>validate.sh</code> says <code>kubeconform: command not found</code>, install it or point <code>KUBECONFORM=</code> at the binary. No cluster, no Docker memory needed.</p></div>
+
+<h3 id="ci">In CI</h3>
+<p><code>.github/workflows/k8s-ci.yml</code> runs the same layers on every pull request that touches <code>k8s/</code> or any app. Job <code>manifests</code> installs PyYAML, runs the unit tests, downloads a pinned kubeconform (checked against its SHA-256) and runs <code>validate.sh</code>. Only if that passes does job <code>kind-smoke</code> start a real kind cluster on the runner, build the images, apply, and run <code>smoke.sh</code>, dumping pods, events and logs if anything fails and always deleting the cluster at the end. Same habits as Chapter 24: <code>permissions: contents: read</code>, actions pinned to full commit SHAs, and cheap checks gating expensive ones. An honest note: the workflow is new and hasn't run on GitHub yet. The scripts its kind job calls (<code>up.sh</code>, <code>smoke.sh</code>, <code>down.sh</code>) did run end to end on the course machine in Chapter 27, which also <a href="27-kubernetes-operate.html#ci">goes through the job</a>.</p>
+<div class="quiz" data-answer="a"><p class="q">A pull request changes <code>readinessProbe</code> to <code>readinesProbe</code> (one "s" missing) in the api Deployment. Which layer fails first?</p><div class="opts">
+<button data-k="a" type="button">The policy unit test: the api container now has no <code>readinessProbe</code> key, so it reports <code>missing readinessProbe</code></button>
+<button data-k="b" type="button">Only kubeconform, because the policy test doesn't look at probes</button>
+<button data-k="c" type="button">Nothing fails until the smoke test on kind</button>
+</div><p class="explain">The policy test looks for the exact key <code>readinessProbe</code>; a misspelled key means it's missing. I tried it: the checker printed <code>missing readinessProbe</code>, and kubeconform in strict mode failed too, with <code>additional properties 'readinesProbe' not allowed</code>. The CI order means the unit tests report it first. (On a cluster, <code>kubectl apply</code> would refuse the unknown field too, but that's much later.) If the misspelled key ever slipped through with validation off, it would be dropped without a word: a container with no readiness probe counts as ready as soon as it has started, so the pod would never be taken out of the Service when the database goes away, which is exactly the protection we designed.</p></div>
+
+<h2 id="shortcuts">kubectl habits worth having from day one</h2>
+<p>You'll type <code>kubectl</code> thousands of times. A few habits make it pleasant. Everything here except the first two commands needs a cluster, so try those now and the rest in Chapter 27.</p>
+<div class="callout shortcut"><p class="t">Shortcut: let kubectl write the YAML for you</p><p>Don't type a Deployment from memory. <code>--dry-run=client -o yaml</code> generates one without contacting any cluster (real output, trimmed to the spec):</p>
+<pre><code class="language-text">$ kubectl create deployment hello --image=nginxinc/nginx-unprivileged:1.31.7-alpine \
+    --replicas=2 --port=8080 --dry-run=client -o yaml
+...
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hello
+  strategy: {}
+  template:
+    metadata:
+      labels:
+        app: hello
+    spec:
+      containers:
+      - image: nginxinc/nginx-unprivileged:1.31.7-alpine
+        name: nginx-unprivileged
+        ports:
+        - containerPort: 8080
+        resources: {}</code></pre>
+<p>Pipe it into a file and add what our policy requires (probes, resources, security context). <code>kubectl create service clusterip hello --tcp=80:8080 --dry-run=client -o yaml</code> does the same for a Service. And <code>kubectl kustomize &lt;dir&gt;</code> shows exactly what <code>apply -k</code> would send.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: aliases and short names</p><p><code>alias k=kubectl</code> is universal (our scripts define a <code>k()</code> function that also pins the context). Most kinds have short names: <code>po</code>, <code>deploy</code>, <code>rs</code>, <code>svc</code>, <code>sts</code>, <code>cm</code>, <code>ns</code>, <code>pvc</code>, <code>hpa</code>, <code>pdb</code>, <code>netpol</code>; <code>kubectl api-resources</code> lists them all. Select by label instead of by name: <code>k get po -l app.kubernetes.io/name=amigoscode-api</code>. Set the namespace once with <code>kubectl config set-context --current --namespace=amigoscode</code> instead of typing <code>-n</code> every time.</p></div>
+<div class="callout shortcut"><p class="t">Shortcut: kubectl explain is the manual you always have</p><p><code>kubectl explain deployment.spec.strategy</code> prints the documentation for any field, straight from the API server's schema, for exactly your cluster's version; <code>--recursive</code> shows the whole tree below it. It needs a running cluster (it asks the server), so save it for Chapter 27. For a terminal UI over all of this, many people use <strong>k9s</strong>; it isn't installed on the course machine, so I'll only point you at it.</p></div>
+
+<h2 id="mission">Mission: the realtime pipeline in an overlay of your own</h2>
+<div class="mission"><p class="t">Add the realtime component to a new overlay, and make the tests prove it</p>
+<p>Create <code>k8s/overlays/local-realtime</code>: the base plus the <code>realtime</code> component only (no Angular, no autoscaling, no assistant), with every app image retagged to <code>local</code>. Then extend <code>test_policy.py</code> so your overlay is rendered and must be policy-clean, and make <code>validate.sh</code> check it too. Done means: <code>kubectl kustomize</code> renders it, the policy checker says <code>OK</code>, and the unit tests report 9 tests OK (today's 8 plus yours). No cluster needed.</p>
+<details><summary>Hint</summary><p>Copy <code>overlays/local/kustomization.yaml</code> and change the <code>components</code> list. Which images does your overlay contain? The base has three app images; the component adds <code>event-gateway</code> and <code>event-analytics</code>. In the test, <code>assert_clean(path, min_workloads)</code> takes a minimum count of workloads: base has 5, and the component adds two Deployments. In <code>validate.sh</code>, look at the <code>for k in ...</code> loop.</p></details>
+<details><summary>Solution</summary>
+<pre><code class="language-yaml"># k8s/overlays/local-realtime/kustomization.yaml (mission solution, not in the repo)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# without this, the component's objects land in "default" (see Chapter 27)
+namespace: amigoscode
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/realtime
+
+images:
+  - name: amigoscode/amigoscode-api
+    newTag: local
+  - name: amigoscode/notification-service
+    newTag: local
+  - name: amigoscode/amigoscode-react
+    newTag: local
+  - name: amigoscode/event-gateway
+    newTag: local
+  - name: amigoscode/event-analytics
+    newTag: local</code></pre>
+<pre><code class="language-python"># k8s/tests/test_policy.py, in class RenderedOverlays
+    def test_local_realtime(self):
+        self.assert_clean(K8S / "overlays" / "local-realtime", 7)</code></pre>
+<p>And in <code>validate.sh</code>: <code>for k in base overlays/local overlays/local-full overlays/local-realtime; do</code>. I did this in a scratch copy of <code>k8s/</code>, made before the namespace test existed (so 7 + 1 = 8 tests); real results:</p>
+<pre><code class="language-text">$ kubectl kustomize overlays/local-realtime | grep -c '^kind:'
+27
+$ python3 tests/policy_check.py --kustomize overlays/local-realtime
+OK   overlays/local-realtime: 7 workload(s), no violations
+$ python3 -m unittest discover -s tests
+Ran 8 tests in 0.548s
+
+OK</code></pre>
+<p>(The <code>namespace:</code> line wasn't in the copy I ran; it was added after <a href="27-kubernetes-operate.html#namespace-bug">Chapter 27</a> found that components added by an overlay ignore the base's namespace. It doesn't change the counts. Add <code>"local-realtime"</code> to the overlays in <code>test_everything_lands_in_the_amigoscode_namespace</code> too, so the test guards your overlay.) 27 = the base's 19 objects plus the component's 8 (two Deployments, three Services including the internal <code>event-analytics-grpc</code>, two HTTPRoutes and one NetworkPolicy). Questions to answer for yourself: why does the minimum say 7 and not exactly 7 (so adding a workload to the base doesn't break an unrelated test)? Why does the component work without Kafka-specific changes (it reads <code>KAFKA_BOOTSTRAP_SERVERS</code> from the base's ConfigMap, so it inherits the generated name and its hash)? And what would happen if you forgot an <code>images:</code> entry? (The policy would still pass, since <code>1.0.0</code> is a pinned tag, but on kind the pod would sit in <code>ErrImagePull</code>, because no image with that tag was loaded. A policy can only check what's in the YAML.)</p>
+</details></div>
+
+<h2 id="glossary">Glossary</h2>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Term</th><th>In one sentence</th><th>Ours</th></tr></thead>
+<tbody>
+<tr><td>Cluster</td><td>A control plane plus the nodes it manages.</td><td>kind cluster <code>fsp</code>: 1 control-plane, 2 workers</td></tr>
+<tr><td>Control plane</td><td>The API server, etcd, scheduler and controller manager: stores the desired state and makes decisions.</td><td><code>fsp-control-plane</code></td></tr>
+<tr><td>Node</td><td>A machine (here: a Docker container) that runs pods via its kubelet and container runtime.</td><td><code>fsp-worker</code>, <code>fsp-worker2</code></td></tr>
+<tr><td>Desired state / reconcile loop</td><td>What you wrote in <code>spec</code>, and the controllers' endless observe-compare-act loop that makes reality match it.</td><td>everything</td></tr>
+<tr><td>kubelet</td><td>The node agent: starts the pods assigned to its node, runs probes, reports status.</td><td>one per node</td></tr>
+<tr><td>Pod</td><td>One or more containers sharing an IP and volumes; the smallest unit that runs.</td><td>only as templates</td></tr>
+<tr><td>Deployment / ReplicaSet</td><td>Keep N identical stateless pods running; roll changes out gradually and back.</td><td>api, notification, react, angular...</td></tr>
+<tr><td>StatefulSet</td><td>Pods with stable names, ordered start-up and their own volumes.</td><td><code>postgres</code>, <code>kafka</code></td></tr>
+<tr><td>Label / selector</td><td>Key/value stickers on objects, and queries over them; how objects find each other.</td><td><code>app.kubernetes.io/name</code>, <code>amigoscode.dev/db-client</code></td></tr>
+<tr><td>Service</td><td>A stable name and virtual IP in front of the Ready pods matching a selector.</td><td><code>amigoscode-api:8080</code>...</td></tr>
+<tr><td>Headless Service</td><td>A Service without a virtual IP; DNS returns pod IPs, and StatefulSet pods get their own names.</td><td><code>postgres</code>, <code>kafka</code></td></tr>
+<tr><td>EndpointSlice</td><td>The current list of Ready pod IPs behind a Service.</td><td>maintained automatically</td></tr>
+<tr><td>Namespace</td><td>A folder that scopes names and carries policies.</td><td><code>amigoscode</code></td></tr>
+<tr><td>ConfigMap / Secret</td><td>Configuration outside the image; Secrets are handled more carefully but are only base64-encoded.</td><td><code>amigoscode-config-&lt;hash&gt;</code>, <code>amigoscode-secrets-&lt;hash&gt;</code></td></tr>
+<tr><td>Probes</td><td>startup: finished starting? readiness: send traffic? liveness: restart me?</td><td>every container has all three</td></tr>
+<tr><td>Requests / limits</td><td>A reservation the scheduler honours, and a ceiling the kernel enforces (CPU throttled, memory OOMKilled).</td><td>api: 250m/384Mi, max 1/512Mi</td></tr>
+<tr><td>QoS class</td><td>Guaranteed, Burstable or BestEffort, from requests and limits; decides who's evicted first.</td><td>all Burstable</td></tr>
+<tr><td>PVC / PV / StorageClass</td><td>A request for storage, the actual volume, and the recipe for creating volumes on demand.</td><td><code>data-postgres-0</code>, class <code>standard</code></td></tr>
+<tr><td>Gateway API</td><td>The successor of Ingress: GatewayClass (implementation), Gateway (listeners), HTTPRoute (paths to Services).</td><td><code>eg</code>, <code>amigoscode</code>, one route per app</td></tr>
+<tr><td>HPA</td><td>Changes a Deployment's replica count from a metric such as CPU.</td><td>api, 2–5 pods at 70% CPU</td></tr>
+<tr><td>PDB</td><td>The minimum number of pods that voluntary disruptions (drains) must leave running.</td><td>api, <code>minAvailable: 1</code></td></tr>
+<tr><td>NetworkPolicy</td><td>Which pods may connect to the selected pods; enforced by the CNI.</td><td>Postgres from db-clients only; gRPC from event-gateway only</td></tr>
+<tr><td>Pod Security Standards</td><td>privileged, baseline, restricted; enforced per namespace by Pod Security Admission.</td><td><code>restricted</code></td></tr>
+<tr><td>CNI</td><td>The network plugin that gives pods IPs and connects them.</td><td>kindnet</td></tr>
+<tr><td>Kustomize</td><td>Base, components and overlays of plain YAML, built into kubectl.</td><td><code>k8s/base</code>, <code>components</code>, <code>overlays</code></td></tr>
+<tr><td>kind</td><td>Kubernetes in Docker: each node is a container.</td><td><code>k8s/kind-config.yaml</code></td></tr>
+<tr><td>Server-side dry run</td><td>Send objects to a real API server for all its checks, without storing them.</td><td>via envtest's API server</td></tr>
+</tbody></table></div>
+
+<h2 id="recap">Recap</h2>
+<ul>
+  <li>Kubernetes runs containers on many machines and keeps them in the <strong>desired state</strong> you wrote down. Controllers run a <strong>reconcile loop</strong> forever, where Terraform reconciles once per apply.</li>
+  <li>It's the portable, powerful, more-to-operate option. EKS, GKE and AKS run the control plane for you; the rest is still yours. For a small system, ECS or Compose can be the right answer.</li>
+  <li>The <strong>control plane</strong> (API server, etcd, scheduler, controller manager) decides; the <strong>nodes</strong> (kubelet, containerd, kube-proxy, CNI) do. Everything goes through the API server, and <code>kubectl apply</code> is a chain of watchers: Deployment → ReplicaSet → Pods → scheduler → kubelet → Ready → EndpointSlice.</li>
+  <li>The objects: Pods (mortal), Deployments and ReplicaSets (stateless copies, rolling updates), labels and selectors (the glue), Services and DNS (stable names), Namespaces, ConfigMaps and Secrets (base64 is not encryption), three probes with three consequences, requests and limits (throttling vs OOMKilled, QoS classes), StatefulSets with PVCs, Gateway API, HPA and PDB, NetworkPolicy, Pod Security "restricted".</li>
+  <li>Readiness may include the database; liveness never does. The real plain-docker run showed readiness 503 and liveness 200 with Postgres stopped.</li>
+  <li>Compose translates cleanly, except <code>depends_on</code>, which becomes "probes plus apps that retry". Kustomize gives us one base, opt-in components and per-environment overlays, and its hashed generators make config changes roll out like code.</li>
+  <li>Our manifests: non-root everywhere (Jib images needed <code>runAsUser: 1000</code>), read-only root filesystems, a careful rolling update and shutdown, Kafka's service-links and data-directory gotchas, and Envoy Gateway on a fixed NodePort mapped to <code>localhost:8800</code>.</li>
+  <li>YAML is tested in layers: render (24 objects), a policy unit test (8 tests, and a rule added test-first), kubeconform strict (80 valid), and a server-side dry run against a real v1.37 API server. Each layer is blind where another looks.</li>
+</ul>
+<p>You understand the system; now make it move. In <a href="27-kubernetes-operate.html">Chapter 27: Operating it on kind</a> we start the cluster, deploy, run the smoke test through the Gateway, scale up, down and to zero, let the HPA do it for us, kill pods and watch them heal, roll out and roll back, drain a node, test the NetworkPolicy, prove the data survives, and learn to debug when it doesn't.</p>
+
+</article>
+</div>
+<script src="assets/course.js"></script>
+</body>
+</html>

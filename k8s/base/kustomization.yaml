@@ -1,0 +1,56 @@
+# Base: everything the core app needs, on ANY Kubernetes cluster.
+#   kubectl kustomize k8s/base          # render
+#   kubectl apply -k k8s/overlays/local # what you normally apply (base + components + kind tweaks)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: amigoscode
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: amigoscode
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - postgres/statefulset.yaml
+  - postgres/service.yaml
+  - postgres/networkpolicy.yaml
+  - kafka/statefulset.yaml
+  - kafka/service.yaml
+  - api/deployment.yaml
+  - api/service.yaml
+  - notification/deployment.yaml
+  - notification/service.yaml
+  - react/deployment.yaml
+  - react/service.yaml
+  - gateway/gateway.yaml
+  - gateway/httproutes.yaml
+
+# Non-secret settings shared by the services (the same values docker-compose.yml uses).
+configMapGenerator:
+  - name: amigoscode-config
+    literals:
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - SPRING_DATASOURCE_USERNAME=amigoscode
+      - DEPLOYMENT_ENVIRONMENT=kubernetes
+      - OBSERVABILITY_ENABLED=false
+  # same file as docker/postgres/init.sql (Kustomize can't read files outside this folder)
+  - name: postgres-init
+    files:
+      - postgres/init.sql
+
+# ---------------------------------------------------------------------------
+# !!!  DEV-ONLY VALUES. NOT SECRET. DO NOT REUSE OUTSIDE A LAPTOP CLUSTER.  !!!
+# These are exactly the defaults docker-compose.yml already commits
+# (POSTGRES_PASSWORD=password and the default JWT_SECRET). For a real cluster
+# create the Secret out of band (External Secrets, Sealed Secrets, SOPS, or
+# `kubectl create secret generic amigoscode-secrets --from-literal=...`)
+# and delete this generator.
+# ---------------------------------------------------------------------------
+secretGenerator:
+  - name: amigoscode-secrets
+    literals:
+      - POSTGRES_PASSWORD=password
+      - SPRING_DATASOURCE_PASSWORD=password
+      - JWT_SECRET=foobar_123456789_foobar_123456789_foobar_123456789_foobar_123456789

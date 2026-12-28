@@ -1,0 +1,31 @@
+# Deliberately broken: the policy test must reject every container in here.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broken
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: broken
+  template:
+    metadata:
+      labels:
+        app: broken
+    spec:
+      containers:
+        - name: no-probes-latest-privileged
+          image: nginx:latest
+          securityContext:
+            privileged: true
+        - name: no-tag-no-limits
+          image: nginx
+          resources:
+            requests:
+              cpu: 10m
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+          livenessProbe:
+            httpGet: {path: /, port: 80}
+          startupProbe:
+            httpGet: {path: /, port: 80}

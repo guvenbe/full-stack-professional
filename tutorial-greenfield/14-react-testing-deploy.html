@@ -993,11 +993,16 @@ CMD ["npm", "run", "dev"]</code></pre></figure>
 Dockerfile
 .env
 .dockerignore
-.DS_Store</code></pre></figure>
+.DS_Store
+dist
+coverage
+playwright-report
+test-results</code></pre></figure>
 
 <ul>
 <li><b>Copy the lockfile first, then <code>npm ci</code>, then the code.</b> Docker caches layers; dependencies change rarely, code changes constantly. This order means a code change reuses the cached <code>node_modules</code> layer.</li>
 <li><b><code>npm ci</code>, not <code>npm install</code></b>: installs exactly the lockfile, fails if it disagrees with <code>package.json</code>. Reproducible builds.</li>
+<li><b>Build output and test reports stay out</b> (<code>dist</code>, <code>coverage</code>, the Playwright folders): they're large, they change on every run (which would bust the <code>COPY . .</code> cache), and the image builds its own. Watch for two names merged onto one line, like <code>.DS_Storedist</code>: then neither is ignored. This repo had exactly that typo until Part F found it.</li>
 <li><b><code>.env</code> is ignored and regenerated</b> from a build argument, so the image points at whatever API compose says (<code>--build-arg api_base_url=http://localhost:8088</code> in our compose file).</li>
 </ul>
 

@@ -1,0 +1,24 @@
+# Only pods labelled amigoscode.dev/db-client=true (the Spring services) may open
+# a connection to Postgres. Everything else in the cluster is refused.
+#
+# A NetworkPolicy is only a wish list: the CNI plugin has to enforce it. kind's
+# default CNI (kindnet) enforces NetworkPolicies since kind v0.24; Calico and
+# Cilium do too. Flannel alone does NOT (the policy is accepted and ignored).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-app-pods-only
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              amigoscode.dev/db-client: "true"
+      ports:
+        - protocol: TCP
+          port: 5432

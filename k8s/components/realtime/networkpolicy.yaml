@@ -1,0 +1,23 @@
+# event-analytics: the HTTP port is open (the Gateway's Envoy pods live in another
+# namespace), the gRPC ingest port only accepts event-gateway pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: event-analytics-grpc-from-gateway-only
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: event-analytics
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8084
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: event-gateway
+      ports:
+        - protocol: TCP
+          port: 50051

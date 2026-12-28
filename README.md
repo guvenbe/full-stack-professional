@@ -4,7 +4,7 @@
 >
 > **Two tutorials** (open in a browser, press `?` for Vim keys):
 > - **Course 1, the upgrade tour:** [`tutorial/index.html`](tutorial/index.html) (20 chapters)
-> - **Course 2, Full Stack Greenfield, build it all from an empty folder:** [`tutorial-greenfield/index.html`](tutorial-greenfield/index.html) (25 chapters)
+> - **Course 2, Full Stack Greenfield, build it all from an empty folder:** [`tutorial-greenfield/index.html`](tutorial-greenfield/index.html) (25 chapters, plus Chapters 26–27 on Kubernetes; manifests in [`k8s/`](k8s/README.md))
 
 Enrol [here](https://amigoscode.com/courses/full-stack-professional) with over *50 Hours* of Content with Plenty of Exercises
 

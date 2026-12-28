@@ -1,0 +1,7 @@
+# Opt-in component: the Angular app (Chapter 15) at /angular/ on the same Gateway.
+# Image: frontend/angular/Dockerfile (static build behind unprivileged nginx).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - angular.yaml

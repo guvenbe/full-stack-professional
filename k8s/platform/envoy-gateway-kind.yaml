@@ -1,0 +1,51 @@
+# Cluster-level plumbing for the local kind cluster, applied by scripts/up.sh AFTER
+# Envoy Gateway itself (it needs Envoy Gateway's CRDs). Not part of the app's Kustomize
+# tree because a GatewayClass is cluster-scoped and belongs to whoever runs the cluster.
+#
+# GatewayClass "eg": "Gateways of this class are implemented by Envoy Gateway".
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: kind-nodeport
+    namespace: envoy-gateway-system
+---
+# How Envoy Gateway should run the Envoy proxies for this class on kind:
+# kind has no cloud load balancer, so a LoadBalancer Service would stay <pending>.
+# Instead: a NodePort Service on a FIXED port (30080) that kind-config.yaml maps to
+# localhost:8800 on your laptop.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: kind-nodeport
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: NodePort
+        # Cluster (not Local): the port mapping lands on the control-plane node, while the
+        # Envoy pod may run on a worker; Local would drop that traffic.
+        externalTrafficPolicy: Cluster
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - port: 80
+                  nodePort: 30080
+      envoyDeployment:
+        replicas: 1
+        container:
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi

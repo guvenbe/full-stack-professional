@@ -1,0 +1,13 @@
+# Voluntary disruptions (kubectl drain, node upgrades, cluster-autoscaler scale-down)
+# must leave at least one api pod running. Evictions that would break this are refused
+# and retried, so a drain waits until a replacement pod is Ready somewhere else.
+# Doesn't help with crashes or a node dying: those aren't "voluntary".
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: amigoscode-api
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: amigoscode-api

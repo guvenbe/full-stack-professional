@@ -28,6 +28,8 @@ const CHAPTERS = [
   ['23-rust-realtime.html', 'Rust real-time gateway', 'Actix, Tokio, rdkafka, tonic, Dioxus, anyhow, and Terraform for Rust services'],
   ['24-cicd.html', 'CI/CD for every service', 'GitHub Actions per app, CD, least privilege, injection-safe steps'],
   ['25-link-it-all.html', 'Linking it all together', 'One Terraform apply, one compose up, one sign-up traced through everything'],
+  ['26-kubernetes-basics.html', 'Kubernetes from zero', 'Concepts, architecture and our manifests: Pods to Gateway API, Kustomize, policy tests'],
+  ['27-kubernetes-operate.html', 'Operating it on kind', 'Deploy, scale up, down and to zero, autoscale, self-heal, roll back, drain, debug'],
 ];
 const KEY = 'fspgf2026.done';
 const here = location.pathname.split('/').pop() || 'index.html';

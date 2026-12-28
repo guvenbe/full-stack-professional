@@ -905,6 +905,9 @@ Destroy complete! Resources: 85 destroyed.
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_NUM_PARTITIONS: 3
+      # write the log where the named volume is mounted, or topics and offsets
+      # live in the container's /tmp/kafka-logs and vanish when it's recreated
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
     ports:
       - "9092:9092"
     volumes:
@@ -1561,7 +1564,7 @@ echo "logs in $L"</code></pre></figure>
   <li>434 application tests + 19 Terraform runs = <strong>453 checks</strong>, and the bugs that mattered were caught in the integration layer.</li>
   <li>Most ADRs held. The one I'd change is the shared HS256 key. The known gaps are written down, which is the first step to fixing them.</li>
 </ul>
-<p>That's the course. You started with an empty folder in <a href="02-workstation-repo.html#git-init">Chapter 2</a> and you've ended with a system you can design, build, test, deploy and explain arrow by arrow. Head back to the <a href="index.html">course home</a> for the map, or try <a href="../tutorial/index.html">Course 1, the upgrade tour</a>, which walks the same codebase from the other direction: an existing app, moved to 2026, one change at a time.</p>
+<p>That's the course. You started with an empty folder in <a href="02-workstation-repo.html#git-init">Chapter 2</a> and you've ended with a system you can design, build, test, deploy and explain arrow by arrow. Want to run the same system on Kubernetes? Part F starts with <a href="26-kubernetes-basics.html">Chapter 26: Kubernetes from zero</a>. Or head back to the <a href="index.html">course home</a> for the map, or try <a href="../tutorial/index.html">Course 1, the upgrade tour</a>, which walks the same codebase from the other direction: an existing app, moved to 2026, one change at a time.</p>
 <div class="callout human">
   <p class="t">One last thing</p>
   <p>Don't keep this repo as a trophy. Break it. Pull Kafka out from under it and watch the outbox grow. Delete a migration and read the error. Pick a graduation mission and get it wrong twice. Everything you understand about this system, you understand because something in it failed in front of you and you worked out why. Keep doing that, and you'll be the senior someone else is pairing with.</p>
