@@ -71,7 +71,7 @@
 <li><strong>Continuous Delivery</strong>: every green commit on <code>main</code> is <em>releasable</em>. It's been built, tested and packaged; shipping it is a business decision, typically one button or one approval.</li>
 <li><strong>Continuous Deployment</strong>: every green commit on <code>main</code> goes to production automatically, no human in the loop.</li>
 </ul>
-<p>Our repo has all three flavours. The <code>*-ci.yml</code> workflows are CI. <code>backend-cd.yml</code> is continuous deployment (push to <code>main</code> and Elastic Beanstalk gets a new version). The mission at the end turns a deployment into continuous delivery with an approval gate.</p>
+<p>Our repo has all three flavours. The <code>*-ci.yml</code> workflows are CI. <code>backend-cd.yml</code> was written as continuous deployment (push to <code>main</code> and Elastic Beanstalk gets a new version). In this repo it now runs only when started by hand: after the first merge to <code>main</code> it failed at its first step, because the secrets it needs (Slack, Docker Hub, AWS) and the targets it deploys to belong to the original course. The mission at the end turns a deployment into continuous delivery with an approval gate.</p>
 
 <h3>Anatomy of a GitHub Actions run</h3>
 <figure class="diagram">
@@ -230,13 +230,13 @@ jobs:
 <figure class="code"><figcaption>.github/workflows/backend-cd.yml (trimmed: the Slack notification steps removed)</figcaption>
 <pre><code class="language-yaml">name: CD - Deploy Backend
 
+# Manual only (Actions tab, "Run workflow"). It used to run on every push to main
+# that touched backend/**, but it deploys to the original course's Docker Hub and
+# Elastic Beanstalk and needs secrets (Slack, Docker Hub, AWS) this repo doesn't
+# have, so every push failed at the first step. Add the secrets and point it at your
+# own targets before running it, or bring the push trigger back once they exist.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - backend/**
 
 # Least privilege: read-only by default; the deploy job widens it below.
 permissions:

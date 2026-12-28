@@ -1,12 +1,12 @@
 name: CD - Deploy Backend
 
+# Manual only (Actions tab, "Run workflow"). It used to run on every push to main
+# that touched backend/**, but it deploys to the original course's Docker Hub and
+# Elastic Beanstalk and needs secrets (Slack, Docker Hub, AWS) this repo doesn't
+# have, so every push failed at the first step. Add the secrets and point it at your
+# own targets before running it, or bring the push trigger back once they exist.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - backend/**
 
 # Least privilege: read-only by default; the deploy job widens it below.
 permissions:

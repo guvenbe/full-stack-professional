@@ -72,7 +72,7 @@
   <p><strong>Continuous Integration</strong> is a practice before it's a tool: everyone merges small changes into main often (at least daily), and every merge is verified by an automated build and test run. The point is to find integration problems while they're small. A CI server running tests on a branch that's been open for three weeks is not really CI.</p>
   <p><strong>Continuous Delivery</strong> means every green commit on main is <em>releasable</em>: it's been built, tested and packaged, and shipping it is a business decision, typically one button or one approval.</p>
   <p><strong>Continuous Deployment</strong> goes one step further: every green commit on main goes to production automatically, with no human in the loop.</p>
-  <p>Our repo has all three flavours. The <code>*-ci.yml</code> workflows are CI. <code>backend-cd.yml</code> is continuous <em>deployment</em> (push to main, and Elastic Beanstalk gets a new version). Mission 1 turns a deployment into continuous <em>delivery</em> by adding an approval gate.</p>
+  <p>Our repo has all three flavours. The <code>*-ci.yml</code> workflows are CI. <code>backend-cd.yml</code> was written as continuous <em>deployment</em> (push to main, and Elastic Beanstalk gets a new version). In this repo it's now started by hand, because its secrets and AWS targets belong to the original course. Mission 1 turns a deployment into continuous <em>delivery</em> by adding an approval gate.</p>
 </div>
 
 <h2 id="stages">Pipeline stages follow the test pyramid</h2>
@@ -125,7 +125,7 @@
   <rect class="box" x="20" y="455" width="200" height="40" rx="8"/><text class="lbl" x="35" y="480">rust/**</text>
 
   <rect class="box sky" x="330" y="40" width="250" height="26" rx="6"/><text class="lbl" x="342" y="58">backend-ci · PR → main</text>
-  <rect class="box hl" x="330" y="72" width="250" height="26" rx="6"/><text class="lbl acc" x="342" y="90">backend-cd · push main</text>
+  <rect class="box hl" x="330" y="72" width="250" height="26" rx="6"/><text class="lbl acc" x="342" y="90">backend-cd · manual</text>
   <rect class="box sky" x="330" y="122" width="250" height="26" rx="6"/><text class="lbl" x="342" y="140">notification-service-ci · PR + main</text>
   <rect class="box sky" x="330" y="180" width="250" height="26" rx="6"/><text class="lbl" x="342" y="198">frontend-react-ci · PR (2 jobs)</text>
   <rect class="box" x="330" y="212" width="250" height="26" rx="6" stroke-dasharray="5 4"/><text class="lbl" x="342" y="230">frontend-react-cd · if: false</text>
@@ -450,13 +450,13 @@ jobs:
 <h3 id="backend-cd">backend-cd.yml: from merge to Elastic Beanstalk</h3>
 <p>Now the one that actually ships something. It's long because of Slack notifications; here's the skeleton without them.</p>
 <figure class="code"><figcaption>.github/workflows/backend-cd.yml (trimmed: Slack steps removed)</figcaption>
-<pre><code class="language-yaml">on:
+<pre><code class="language-yaml"># Manual only (Actions tab, "Run workflow"). It used to run on every push to main
+# that touched backend/**, but it deploys to the original course's Docker Hub and
+# Elastic Beanstalk and needs secrets (Slack, Docker Hub, AWS) this repo doesn't
+# have, so every push failed at the first step. Add the secrets and point it at your
+# own targets before running it, or bring the push trigger back once they exist.
+on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - backend/**
 
 # Least privilege: read-only by default; the deploy job widens it below.
 permissions:
